@@ -1859,3 +1859,66 @@ fn web_launch_multi_task_isolated_worktree_end_to_end() {
         );
     }
 }
+
+#[test]
+fn web_restart_does_not_kill_running_worker_and_pwa_assets_are_served() {
+    let s = Scratch::new("detached-pwa");
+    s.start_paused("r1", "slow|docs/two.txt|x");
+    let srv1 = s.serve();
+    let a1 = srv1.addr.clone();
+
+    // PWA assets and CSP directives are served cleanly.
+    let mf = get(&a1, "/manifest.json");
+    assert_eq!(mf.status, 200, "{}", mf.body);
+    assert_eq!(mf.json()["display"], "standalone");
+    assert!(
+        mf.header("content-security-policy")
+            .unwrap()
+            .contains("manifest-src 'self'")
+    );
+    assert!(
+        mf.header("content-security-policy")
+            .unwrap()
+            .contains("worker-src 'self'")
+    );
+    let sw = get(&a1, "/sw.js");
+    assert_eq!(sw.status, 200, "{}", sw.body);
+    assert_eq!(sw.header("service-worker-allowed"), Some("/"));
+    for icon in [
+        "/favicon.png",
+        "/apple-touch-icon.png",
+        "/icon-192.png",
+        "/icon-512.png",
+        "/icon-maskable-512.png",
+    ] {
+        let r = get(&a1, icon);
+        assert_eq!(r.status, 200, "{icon}");
+    }
+
+    // Resume in a detached worker process and wait until the worker is live.
+    let res = post(&a1, "/api/runs/r1/resume", json!({}));
+    assert_eq!(res.status, 202, "{}", res.body);
+    let t = Instant::now();
+    while get(&a1, "/api/runs/r1").json()["actions"]["stop_now"]["available"] != true {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "worker never started"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Kill the web server completely and start a fresh one on the same state root.
+    drop(srv1);
+    let srv2 = s.serve();
+    let a2 = srv2.addr.clone();
+
+    // The worker survived the web server restart and is still owned and controllable.
+    let v = get(&a2, "/api/runs/r1").json();
+    assert_eq!(v["phase"], "worker", "{v}");
+    assert_eq!(v["owner_lost"], false, "{v}");
+    assert_eq!(v["actions"]["stop_now"]["available"], true, "{v}");
+
+    let stop = post(&a2, "/api/runs/r1/control", json!({"control": "stop_now"}));
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    wait_phase(&a2, "r1", "stopped");
+}

@@ -176,6 +176,12 @@ impl Registry {
                 "the project's policy changed since it was reviewed; reload and review again",
             ));
         }
+        if policy.worktree.is_none() && serial::checkout_busy(&policy.repo)? {
+            return Err(Error::new(
+                "busy",
+                "another run holds this checkout; nothing was started",
+            ));
+        }
         ready(root, e, &policy, true).map_err(|r| Error::new("ineligible", r))?;
         let policy = serial::with_objective(policy, objective).map_err(|m| usage(&m))?;
         let shot = Shot {
@@ -271,6 +277,14 @@ pub struct Shot {
 }
 
 impl Shot {
+    pub fn parts(&self) -> (&str, bool) {
+        (&self.id, self.one_shot)
+    }
+
+    pub fn from_parts(root: PathBuf, id: String, one_shot: bool) -> Self {
+        Self { root, id, one_shot }
+    }
+
     /// Runs with the checkout guard held, before the run is published: re-check the claim and the
     /// checkout (it may have changed since `prepare`), then take the claim. A refusal spends
     /// nothing; once taken, the claim is kept whatever follows. Typed `ineligible` errors.

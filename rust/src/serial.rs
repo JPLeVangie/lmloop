@@ -1406,6 +1406,14 @@ fn checkout(repo: &Path) -> Result<std::result::Result<Option<lease::Lease>, ()>
     Ok(lease::claim_checkout(&git_dir)?.map(Some).ok_or(()))
 }
 
+/// True when another live process currently holds the Git checkout guard for `repo`.
+pub fn checkout_busy(repo: &Path) -> Result<bool> {
+    let Some(git_dir) = git::checkout_dir(repo)? else {
+        return Ok(false);
+    };
+    lease::checkout_held(&git_dir)
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }

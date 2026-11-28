@@ -86,6 +86,15 @@ enum Cmd {
     Tui,
     /// Local JSON/HTTP operator API and UI over the same run store (127.0.0.1 only; fixture evidence).
     Web(WebArgs),
+    /// Internal detached runner invoked by `lmloop web` so runs survive web restarts.
+    #[command(hide = true, name = "_worker")]
+    InternalWorker(InternalWorkerArgs),
+}
+
+#[derive(Args)]
+struct InternalWorkerArgs {
+    /// Handshake token created by `lmloop web` under <state-root>/v1/handshakes/
+    token: String,
 }
 
 #[derive(Args)]
@@ -248,6 +257,13 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
             let store = Store::new(&state::resolve_root(cli.state_root)?);
             match state::validate_run_id(&a.run_id) {
                 Ok(id) => finish(&id, serial::resume(&store, &id)?),
+                Err(m) => Ok(usage_error(&m)),
+            }
+        }
+        Cmd::InternalWorker(a) => {
+            let root = state::resolve_root(cli.state_root)?;
+            match state::validate_run_id(&a.token) {
+                Ok(tok) => crate::web::run_worker(&root, &tok),
                 Err(m) => Ok(usage_error(&m)),
             }
         }

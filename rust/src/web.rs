@@ -43,8 +43,9 @@
 
 use crate::lease::LeaseState;
 use crate::operator::{Control, Decision, Operator, RunKind, RunSummary};
-use crate::project::Registry;
-use crate::state::{Error, Result as StateResult};
+use crate::project::{Registry, Shot};
+use crate::serial;
+use crate::state::{self, Error, Result as StateResult};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -54,11 +55,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::fs::OpenOptions;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path as FsPath, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -67,14 +70,18 @@ pub const DEFAULT_PORT: u16 = 8083;
 const MAX_INFLIGHT: usize = 32;
 const MAX_BODY: usize = 8 * 1024;
 const DEFAULT_LOG_BYTES: usize = 16 * 1024;
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
-
-/// One resume per process: the engine's signal scope is process-global.
-static RESUMING: AtomicBool = AtomicBool::new(false);
+const MANIFEST_JSON: &str = include_str!("../web/manifest.json");
+const SW_JS: &str = include_str!("../web/sw.js");
+const FAVICON_PNG: &[u8] = include_bytes!("../web/favicon.png");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../web/apple-touch-icon.png");
+const ICON_192_PNG: &[u8] = include_bytes!("../web/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("../web/icon-512.png");
+const ICON_MASKABLE_512_PNG: &[u8] = include_bytes!("../web/icon-maskable-512.png");
 
 struct Ctx {
     root: PathBuf,
@@ -267,6 +274,31 @@ fn router(ctx: Arc<Ctx>) -> Router {
             "/app.js",
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
         )
+        .route(
+            "/manifest.json",
+            get(|| async { asset("application/manifest+json; charset=utf-8", MANIFEST_JSON) }),
+        )
+        .route("/sw.js", get(|| async { sw_asset() }))
+        .route(
+            "/favicon.png",
+            get(|| async { bin_asset("image/png", FAVICON_PNG) }),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get(|| async { bin_asset("image/png", APPLE_TOUCH_ICON_PNG) }),
+        )
+        .route(
+            "/icon-192.png",
+            get(|| async { bin_asset("image/png", ICON_192_PNG) }),
+        )
+        .route(
+            "/icon-512.png",
+            get(|| async { bin_asset("image/png", ICON_512_PNG) }),
+        )
+        .route(
+            "/icon-maskable-512.png",
+            get(|| async { bin_asset("image/png", ICON_MASKABLE_512_PNG) }),
+        )
         .route("/health", get(health))
         .route(
             "/api/config",
@@ -287,6 +319,21 @@ fn router(ctx: Arc<Ctx>) -> Router {
 
 fn asset(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind)], body).into_response()
+}
+
+fn bin_asset(kind: &'static str, body: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, kind)], body).into_response()
+}
+
+fn sw_asset() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (HeaderName::from_static("service-worker-allowed"), "/"),
+        ],
+        SW_JS,
+    )
+        .into_response()
 }
 
 /// The single header value, or `None` if absent, repeated or not text.
@@ -597,12 +644,228 @@ async fn decision(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes
     blocking(move || Operator::new(&c.root).decide(&id, b.decision, &b.note)).await
 }
 
-/// Frees `RESUMING` when the resume thread ends, even if the client has gone.
-struct ResumeFlag;
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WorkerJob {
+    Resume {
+        run_id: String,
+    },
+    Launch {
+        run_id: String,
+        policy: Box<serial::Policy>,
+        project_id: String,
+        one_shot: bool,
+    },
+}
 
-impl Drop for ResumeFlag {
-    fn drop(&mut self) {
-        RESUMING.store(false, Ordering::SeqCst);
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum WorkerReady {
+    Ok,
+    Err { kind: String, message: String },
+}
+
+fn handshake_dir(root: &FsPath) -> StateResult<PathBuf> {
+    let base = state::Store::new(root).base().to_path_buf();
+    let dir = base.join("handshakes");
+    state::ensure_private_dir(&base, true)?;
+    state::ensure_private_dir(&dir, false)?;
+    Ok(dir)
+}
+
+fn new_worker_token() -> String {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!(
+        "w-{ms}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn write_private_json<T: Serialize>(path: &FsPath, val: &T) -> StateResult<()> {
+    let io = |e: std::io::Error| Error::new("io", format!("{}: {e}", path.display()));
+    let bytes = serde_json::to_vec(val)
+        .map_err(|e| Error::new("io", format!("serialize handshake: {e}")))?;
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(io)?;
+    f.write_all(&bytes).map_err(io)?;
+    f.sync_all().map_err(io)?;
+    drop(f);
+    fs::rename(&tmp, path).map_err(io)?;
+    Ok(())
+}
+
+fn read_ready(path: &FsPath) -> Option<WorkerReady> {
+    let text = state::read_bounded(path).ok().flatten()?;
+    let _ = fs::remove_file(path);
+    serde_json::from_str(&text).ok()
+}
+
+fn static_err(kind: &str, message: String) -> Error {
+    let k = match kind {
+        "usage" => "usage",
+        "note_required" => "note_required",
+        "no_run" => "no_run",
+        "no_log" => "no_log",
+        "no_project" => "no_project",
+        "unavailable" => "unavailable",
+        "ineligible" => "ineligible",
+        "stale_revision" => "stale_revision",
+        "busy" => "busy",
+        "unsafe_path" => "unsafe_path",
+        "io" => "io",
+        _ => "internal",
+    };
+    Error::new(k, message)
+}
+
+fn use_systemd_run() -> bool {
+    std::env::var_os("INVOCATION_ID").is_some()
+        && std::env::var_os("LMLOOP_NO_SYSTEMD_RUN").is_none()
+        && FsPath::new("/usr/bin/systemd-run").is_file()
+        && std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|d| PathBuf::from(d).join("bus").exists())
+}
+
+/// Spawn a detached `lmloop --state-root <root> _worker <token>` process so active runs
+/// survive `lmloop web` restarts. Under a systemd user service, puts the worker in its own
+/// transient unit; elsewhere, detaches via `setsid` with a reaper thread.
+fn spawn_detached_worker(root: &FsPath, token: &str) -> StateResult<Option<Arc<AtomicBool>>> {
+    let io = |e: std::io::Error| Error::new("io", format!("spawn worker: {e}"));
+    let exe = std::env::current_exe().map_err(io)?;
+    if use_systemd_run() {
+        let unit = format!("lmloop-run-{token}");
+        let status = Command::new("/usr/bin/systemd-run")
+            .args([
+                "--user",
+                "--collect",
+                "--no-block",
+                &format!("--unit={unit}"),
+                "--description=lmloop detached run",
+                "--property=UMask=0077",
+                "--property=NoNewPrivileges=true",
+                "--",
+            ])
+            .arg(&exe)
+            .arg("--state-root")
+            .arg(root)
+            .args(["_worker", token])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(io)?;
+        if !status.success() {
+            return Err(Error::new(
+                "io",
+                format!("systemd-run exited with {status}"),
+            ));
+        }
+        return Ok(None);
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--state-root")
+        .arg(root)
+        .args(["_worker", token])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    // SAFETY: `setsid` is async-signal-safe and places the child in a new session so stopping
+    // `lmloop web` (or its process group) never terminates active workers.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(io)?;
+    let exited = Arc::new(AtomicBool::new(false));
+    let flag = exited.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        flag.store(true, Ordering::SeqCst);
+    });
+    Ok(Some(exited))
+}
+
+/// Entrypoint for hidden `lmloop _worker <token>`: runs a web-initiated resume or launch
+/// in its own process, writing its pre-flight readiness/refusal back through the handshake file.
+pub fn run_worker(root: &FsPath, token: &str) -> StateResult<u8> {
+    let dir = handshake_dir(root)?;
+    let req_path = dir.join(format!("{token}.req"));
+    let res_path = dir.join(format!("{token}.res"));
+    let text = state::read_bounded(&req_path)?
+        .ok_or_else(|| Error::new("usage", "worker handshake request not found"))?;
+    let _ = fs::remove_file(&req_path);
+    let job: WorkerJob = serde_json::from_str(&text)
+        .map_err(|e| Error::new("usage", format!("invalid worker handshake: {e}")))?;
+
+    match job {
+        WorkerJob::Resume { run_id } => {
+            let ready = AtomicBool::new(false);
+            let res = Operator::new(root).resume_with_ready(&run_id, || {
+                ready.store(true, Ordering::SeqCst);
+                let _ = write_private_json(&res_path, &WorkerReady::Ok);
+            });
+            if !ready.load(Ordering::SeqCst) {
+                let (kind, message) = match res {
+                    Err(e) => (e.kind.to_string(), e.message),
+                    Ok(o) => {
+                        let kind = match o.outcome {
+                            "checkout_busy" | "owned_elsewhere" => "busy",
+                            "no_run" => "no_run",
+                            _ => "unavailable",
+                        };
+                        (kind.to_string(), o.message)
+                    }
+                };
+                let _ = write_private_json(&res_path, &WorkerReady::Err { kind, message });
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        WorkerJob::Launch {
+            run_id,
+            policy,
+            project_id,
+            one_shot,
+        } => {
+            let shot = Shot::from_parts(root.to_path_buf(), project_id, one_shot);
+            let res = Operator::new(root).launch_pilot_guarded(&run_id, *policy, |p| shot.claim(p));
+            let published = state::Store::new(root)
+                .run_dir(&run_id, false)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.join("run.json").exists());
+            if !published {
+                let (kind, message) = match res {
+                    Ok(o) if o.outcome == "checkout_busy" => (
+                        "busy".to_string(),
+                        "another run holds this checkout; nothing was started".to_string(),
+                    ),
+                    Ok(o) => (
+                        o.outcome.to_string(),
+                        "the launch was refused before a run was created".to_string(),
+                    ),
+                    Err(e) => (e.kind.to_string(), e.message),
+                };
+                let _ = write_private_json(&res_path, &WorkerReady::Err { kind, message });
+                return Ok(1);
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -610,69 +873,70 @@ async fn resume(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes) 
     if let Err(r) = parse::<Empty>(&body) {
         return r;
     }
-    if RESUMING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return problem(
-            StatusCode::CONFLICT,
-            "busy",
-            "a launch or resume is already running in this server",
-        );
-    }
-    let flag = ResumeFlag;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<StateResult<()>>(1);
     let (c2, id2) = (c.clone(), id.clone());
-    std::thread::spawn(move || {
-        let mut flag = Some(flag);
-        let ready = std::sync::atomic::AtomicBool::new(false);
-        let res = Operator::new(&c2.root).resume_with_ready(&id2, || {
-            ready.store(true, Ordering::SeqCst);
-            let _ = tx.send(Ok(()));
-        });
-        if !ready.load(Ordering::SeqCst) {
-            drop(flag.take());
-            let err = match res {
-                Err(e) => e,
-                Ok(o) => {
-                    let kind = match o.outcome {
-                        "checkout_busy" | "owned_elsewhere" => "busy",
-                        "no_run" => "no_run",
-                        _ => "unavailable",
-                    };
-                    Error::new(kind, o.message)
+    let token = new_worker_token();
+    let tok2 = token.clone();
+    let t0 = std::time::Instant::now();
+    let spawned =
+        tokio::task::spawn_blocking(move || -> StateResult<(PathBuf, Option<Arc<AtomicBool>>)> {
+            let view = Operator::new(&c2.root).view(&id2)?;
+            if !view.actions.resume.available {
+                return Err(Error::new("unavailable", view.actions.resume.reason));
+            }
+            let dir = handshake_dir(&c2.root)?;
+            let req_path = dir.join(format!("{tok2}.req"));
+            let res_path = dir.join(format!("{tok2}.res"));
+            write_private_json(&req_path, &WorkerJob::Resume { run_id: id2 })?;
+            match spawn_detached_worker(&c2.root, &tok2) {
+                Ok(exited) => Ok((res_path, exited)),
+                Err(e) => {
+                    let _ = fs::remove_file(&req_path);
+                    Err(e)
                 }
-            };
-            let _ = tx.send(Err(err));
+            }
+        })
+        .await;
+    let (res_path, exited) = match spawned {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return fail(e),
+        Err(_) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "resume failed",
+            );
         }
-    });
-    match tokio::time::timeout(
-        LAUNCH_VISIBLE,
-        tokio::task::spawn_blocking(move || rx.recv()),
-    )
-    .await
-    {
-        Ok(Ok(Ok(Ok(())))) => (
-            StatusCode::ACCEPTED,
-            axum::Json(json!({
-                "id": id,
-                "outcome": "resuming",
-                "message": "run resumed in the background",
-            })),
-        )
-            .into_response(),
-        Ok(Ok(Ok(Err(e)))) => fail(e),
-        Ok(Ok(Err(_))) | Ok(Err(_)) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "resume failed",
-        ),
-        Err(_) => problem(
-            StatusCode::GATEWAY_TIMEOUT,
-            "resume_pending",
-            "the resume is still starting; check the run list before retrying",
-        ),
+    };
+    while t0.elapsed() < LAUNCH_VISIBLE {
+        let done = exited.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+        if let Some(reply) = read_ready(&res_path) {
+            return match reply {
+                WorkerReady::Ok => (
+                    StatusCode::ACCEPTED,
+                    axum::Json(json!({
+                        "id": id,
+                        "outcome": "resuming",
+                        "message": "run resumed in the background",
+                    })),
+                )
+                    .into_response(),
+                WorkerReady::Err { kind, message } => fail(static_err(&kind, message)),
+            };
+        }
+        if done {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "resume failed",
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    problem(
+        StatusCode::GATEWAY_TIMEOUT,
+        "resume_pending",
+        "the resume is still starting; check the run list before retrying",
+    )
 }
 
 /// Review data for "New run": project, allowed scopes and budget only (no argv, paths, prompt).
@@ -698,10 +962,9 @@ struct LaunchBody {
 /// (the launch may still create it later).
 const LAUNCH_VISIBLE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Start one registry-template pilot through `serial::start_pilot`. Shares `RESUMING`, so at
-/// most one launch or resume runs per process. Answers 202 `{id}` once the run exists at
-/// `/api/runs/<id>`; the pilot then runs detached from the request, and only STOP-NOW
-/// (`/api/runs/<id>/control`) controls it.
+/// Start one registry-template pilot in a detached worker process (`lmloop _worker`). Answers
+/// 202 `{id}` once the run exists at `/api/runs/<id>`; the worker then runs independently of
+/// this web server so web restarts never interrupt active runs.
 async fn launch(State(c): State<Arc<Ctx>>, body: Bytes) -> Response {
     if c.launch.is_none() {
         return problem(
@@ -714,38 +977,41 @@ async fn launch(State(c): State<Arc<Ctx>>, body: Bytes) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
-    if RESUMING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return problem(
-            StatusCode::CONFLICT,
-            "busy",
-            "a launch or resume is already running in this server",
-        );
-    }
-    let flag = ResumeFlag; // dropped with the closure if the launch is refused before it starts
     let id = new_run_id();
-    let (c2, id2) = (c.clone(), id.clone());
-    // One deadline covers registry/Git preparation and the wait for run.json. On timeout the
-    // blocking task is not cancelled: it may still start the pilot (the slot stays held until
-    // that thread ends), so the 504 below is "unknown, possibly a run later", never "refused".
+    let token = new_worker_token();
+    let (c2, id2, tok2) = (c.clone(), id.clone(), token.clone());
     let t0 = std::time::Instant::now();
     let started = tokio::time::timeout(
         LAUNCH_VISIBLE,
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StateResult<(PathBuf, Option<Arc<AtomicBool>>)> {
             let registry = c2.launch.as_ref().expect("checked");
             let (policy, shot) =
                 registry.prepare(&c2.root, &b.project, &b.objective, &b.revision)?;
-            Ok(std::thread::spawn(move || {
-                let _flag = flag;
-                Operator::new(&c2.root).launch_pilot_guarded(&id2, policy, |p| shot.claim(p))
-            }))
+            let (project_id, one_shot) = shot.parts();
+            let dir = handshake_dir(&c2.root)?;
+            let req_path = dir.join(format!("{tok2}.req"));
+            let res_path = dir.join(format!("{tok2}.res"));
+            write_private_json(
+                &req_path,
+                &WorkerJob::Launch {
+                    run_id: id2,
+                    policy: Box::new(policy),
+                    project_id: project_id.to_owned(),
+                    one_shot,
+                },
+            )?;
+            match spawn_detached_worker(&c2.root, &tok2) {
+                Ok(exited) => Ok((res_path, exited)),
+                Err(e) => {
+                    let _ = fs::remove_file(&req_path);
+                    Err(e)
+                }
+            }
         }),
     )
     .await;
-    let thread = match started {
-        Ok(Ok(Ok(t))) => t,
+    let (res_path, exited) = match started {
+        Ok(Ok(Ok(v))) => v,
         Ok(Ok(Err(e))) => return fail(e),
         Ok(Err(_)) => {
             return problem(
@@ -764,32 +1030,23 @@ async fn launch(State(c): State<Arc<Ctx>>, body: Bytes) -> Response {
             .is_some_and(|d| d.join("run.json").exists())
     };
     while t0.elapsed() < LAUNCH_VISIBLE {
-        // Read `finished` before the check: once the thread is done, run.json is final, so a run
-        // published just before an early error or reconciliation is still accepted.
-        let finished = thread.is_finished();
+        let done = exited.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
         if run_json() {
+            let _ = fs::remove_file(&res_path);
             return accepted(&id);
         }
-        if finished {
-            // Ended without ever publishing run.json: a true pre-publication refusal.
-            return match thread.join() {
-                Ok(Ok(o)) if o.outcome == "checkout_busy" => problem(
-                    StatusCode::CONFLICT,
-                    "busy",
-                    "another run holds this checkout; nothing was started",
-                ),
-                Ok(Ok(o)) => problem(
-                    StatusCode::CONFLICT,
-                    o.outcome,
-                    "the launch was refused before a run was created",
-                ),
-                Ok(Err(e)) => fail(e),
-                Err(_) => problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "launch failed",
-                ),
+        if let Some(reply) = read_ready(&res_path) {
+            return match reply {
+                WorkerReady::Ok => accepted(&id),
+                WorkerReady::Err { kind, message } => fail(static_err(&kind, message)),
             };
+        }
+        if done {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "launch failed",
+            );
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }

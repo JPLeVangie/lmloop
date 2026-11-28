@@ -1343,6 +1343,9 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 if (typeof setInterval === "function") setInterval(tickLive, 1000);
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
 
 renderSync("loading");
 setState("runs-state", "loading", "Loading runs…");

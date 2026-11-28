@@ -87,11 +87,16 @@ LEGACY_COOKIE = "lmloop_session"   # the Python dashboard's name; never read her
 BEARER = re.compile(r"Bearer ([\x21-\x7e]{1,512})")
 TOKEN = re.compile(r"[\x21-\x7e]{32,256}")
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-# The sign-in page mirrors tracked web/static/login.html (crescent drawn in CSS) minus its inline script,
-# manifest and PWA tags, which the CSP and this edge's closed route set would refuse anyway.
+# The sign-in page mirrors tracked web/static/login.html (crescent drawn in CSS) minus its inline script.
 _SIGN_IN = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
-            '<meta name="theme-color" content="#0c0c0f"><link rel="icon" href="/favicon.png" sizes="32x32">'
+            '<meta name="theme-color" content="#0c0c0f">'
+            '<meta name="apple-mobile-web-app-capable" content="yes">'
+            '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">'
+            '<meta name="apple-mobile-web-app-title" content="lmloop">'
+            '<link rel="manifest" href="/manifest.json">'
+            '<link rel="icon" href="/favicon.png" sizes="32x32">'
+            '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
             '<title>lmloop \u2014 sign in</title><link rel="stylesheet" href="/login.css"></head><body>'
             '<main class="card"><div class="sky" aria-hidden="true"><div class="moon"><span></span></div>'
             '<i class="star s1"></i><i class="star s2"></i><i class="star s3"></i><i class="star s4"></i></div>'
@@ -101,13 +106,23 @@ _SIGN_IN = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
 SIGN_IN = (_SIGN_IN % "Sign in to start, watch and steer your runs.").encode()
 SIGNED_OUT = (_SIGN_IN % "You are signed out.").encode()
 _STATIC = Path(__file__).resolve().parents[2] / "web" / "static"
-# Exact anonymous public files (no query, nothing else under web/static): path -> (content type, bytes read once at start)
-PUBLIC = {p: (t, (_STATIC / p[1:]).read_bytes())
-          for p, t in (("/login.css", "text/css; charset=utf-8"), ("/favicon.png", "image/png"))}
+_RUST_WEB = Path(__file__).resolve().parents[1] / "web"
+# Exact anonymous public files (no query): path -> (content type, bytes read once at start)
+PUBLIC = {
+    "/login.css": ("text/css; charset=utf-8", (_STATIC / "login.css").read_bytes()),
+    "/favicon.png": ("image/png", (_RUST_WEB / "favicon.png").read_bytes()),
+    "/apple-touch-icon.png": ("image/png", (_RUST_WEB / "apple-touch-icon.png").read_bytes()),
+    "/icon-192.png": ("image/png", (_RUST_WEB / "icon-192.png").read_bytes()),
+    "/icon-512.png": ("image/png", (_RUST_WEB / "icon-512.png").read_bytes()),
+    "/icon-maskable-512.png": ("image/png", (_RUST_WEB / "icon-maskable-512.png").read_bytes()),
+    "/manifest.json": ("application/manifest+json; charset=utf-8", (_RUST_WEB / "manifest.json").read_bytes()),
+    "/sw.js": ("text/javascript; charset=utf-8", (_RUST_WEB / "sw.js").read_bytes()),
+}
 SINGLETONS = ("Host", "Origin", "Cookie", "Authorization", "Content-Type", "Content-Length",
               "X-CSRF-Token", "Sec-Fetch-Site")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-       "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+       "img-src 'self' data:; manifest-src 'self'; worker-src 'self'; "
+       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 SECURITY = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
             ("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", CSP))
 JSON, HTML = "application/json", "text/html; charset=utf-8"
@@ -540,7 +555,10 @@ class Handler(BaseHTTPRequestHandler):
         if kind in ("signin", "logout"):
             return self.signin(kind == "logout") if not query else self.err(404, "not_found")
         if kind == "public":
-            return self.send(200, PUBLIC[path][1], PUBLIC[path][0]) if not query else self.err(404, "not_found")
+            if query:
+                return self.err(404, "not_found")
+            extra = [("Service-Worker-Allowed", "/")] if path == "/sw.js" else ()
+            return self.send(200, PUBLIC[path][1], PUBLIC[path][0], extra=extra)
         if kind == "callback":
             return self.callback(query)
         if kind in ("control", "decision", "resume", "launch"):

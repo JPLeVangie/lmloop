@@ -686,16 +686,32 @@ class TestLogin(EdgeCase):
         self.assertNotIn(b"<script", d)
         self.assertNotIn(b"http", d.replace(b"http://www.w3.org", b""))   # no third-party asset, no absolute URL
         self.assertIn("style-src 'self'", r.getheader("Content-Security-Policy"))
+        self.assertIn("manifest-src 'self'", r.getheader("Content-Security-Policy"))
+        self.assertIn("worker-src 'self'", r.getheader("Content-Security-Policy"))
+        self.assertIn(b'rel="manifest" href="/manifest.json"', d)
         self.assertIn(b"signed out", self.call("GET", "/logout")[2])
         static = Path(gateway.__file__).resolve().parents[2] / "web" / "static"
-        for path, ctype, name in (("/login.css", "text/css; charset=utf-8", "login.css"), ("/favicon.png", "image/png", "favicon.png")):
+        rust_web = Path(gateway.__file__).resolve().parents[1] / "web"
+        public_cases = (
+            ("/login.css", "text/css; charset=utf-8", static / "login.css"),
+            ("/favicon.png", "image/png", rust_web / "favicon.png"),
+            ("/apple-touch-icon.png", "image/png", rust_web / "apple-touch-icon.png"),
+            ("/icon-192.png", "image/png", rust_web / "icon-192.png"),
+            ("/icon-512.png", "image/png", rust_web / "icon-512.png"),
+            ("/icon-maskable-512.png", "image/png", rust_web / "icon-maskable-512.png"),
+            ("/manifest.json", "application/manifest+json; charset=utf-8", rust_web / "manifest.json"),
+            ("/sw.js", "text/javascript; charset=utf-8", rust_web / "sw.js"),
+        )
+        for path, ctype, src in public_cases:
             s, r, d = self.call("GET", path)   # no cookie: anonymous
-            self.assertEqual((s, r.getheader("Content-Type"), d), (200, ctype, (static / name).read_bytes()))
+            self.assertEqual((s, r.getheader("Content-Type"), d), (200, ctype, src.read_bytes()))
             self.assertEqual((r.getheader("X-Content-Type-Options"), r.getheader("Set-Cookie")), ("nosniff", None))
+            if path == "/sw.js":
+                self.assertEqual(r.getheader("Service-Worker-Allowed"), "/")
             self.assertEqual(self.call("GET", path + "?v=1")[0], 404)
             self.assertEqual(self.call("POST", path, self.post_headers(), b"{}")[0], 404)
-        for p in ("/style.css", "/app.js.map", "/static/login.css", "/login.html", "/manifest.json", "/sw.js", "/icon.svg",
-                  "/apple-touch-icon.png", "/login.css/", "/LOGIN.CSS", "/%6cogin.css", "/../web/static/login.css"):
+        for p in ("/style.css", "/app.js.map", "/static/login.css", "/login.html", "/icon.svg",
+                  "/login.css/", "/LOGIN.CSS", "/%6cogin.css", "/../web/static/login.css"):
             self.assertIn(self.call("GET", p)[0], (404, 400, 401), p)
         self.assertEqual(self.call("GET", "/login.css", host="evil.example")[0], 421)
         self.assertEqual(Backend.seen, [])

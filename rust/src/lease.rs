@@ -93,6 +93,28 @@ pub fn claim_checkout(git_dir: &Path) -> Result<Option<Lease>> {
     }
 }
 
+/// Read-only check for whether another process currently holds the checkout lock.
+/// Never creates `lmloop-checkout.lock` if absent.
+pub fn checkout_held(git_dir: &Path) -> Result<bool> {
+    let path = git_dir.join("lmloop-checkout.lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(&path)(e)),
+    };
+    check_file(&file, &path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(io_err(&path)(e)),
+    }
+}
+
 /// Try to become the owner of `run_dir`. A loser changes nothing.
 pub fn claim(run_dir: &Path, command: &str) -> Result<Claim> {
     let path = run_dir.join(FILE);
