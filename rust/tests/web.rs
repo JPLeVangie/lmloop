@@ -314,9 +314,19 @@ fn reads_actions_decisions_and_headers_on_a_fixture() {
         ],
         b"",
     );
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json()["outcome"], "complete");
-    assert_eq!(get(a, "/api/runs/r1").json()["complete"], true);
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.json()["outcome"], "resuming");
+    let t = Instant::now();
+    loop {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "resume did not complete"
+        );
+        if get(a, "/api/runs/r1").json()["complete"] == true {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(post(a, "/api/runs/r1/resume", json!({})).status, 409);
 
     // A decision records one file and never moves Git or run state.
@@ -384,8 +394,20 @@ fn long_resume_does_not_block_reads_or_stop() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["action"], "STOP-NOW");
     let done = resume.join().unwrap();
-    assert_eq!(done.status, 200, "{}", done.body);
-    assert_eq!(done.json()["outcome"], "stopped");
+    assert_eq!(done.status, 202, "{}", done.body);
+    assert_eq!(done.json()["outcome"], "resuming");
+    let t = Instant::now();
+    loop {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "stop_now did not finish"
+        );
+        let v = get(&a, "/api/runs/r1").json();
+        if v["phase"] == "stopped" && v["actions"]["resume"]["available"] == true {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let v = get(&a, "/api/runs/r1").json();
     assert_eq!(v["phase"], "stopped");
     assert_eq!(v, serde_json::to_value(op.view("r1").unwrap()).unwrap());
@@ -395,8 +417,7 @@ fn long_resume_does_not_block_reads_or_stop() {
         "stop committed something"
     );
 
-    // The flag is released: a stopped run's resume is now the engine's refusal, not "busy".
-    assert_eq!(post(&a, "/api/runs/r1/resume", json!({})).status, 409);
+    // A stopped run with remaining tasks is resumable until a final decision is recorded.
     let r = post(
         &a,
         "/api/runs/r1/decision",
@@ -404,6 +425,7 @@ fn long_resume_does_not_block_reads_or_stop() {
     );
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(s.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(post(&a, "/api/runs/r1/resume", json!({})).status, 409);
 }
 
 #[test]
@@ -674,8 +696,8 @@ fn optional_auth_and_public_origin_gate_every_route_and_mutation() {
         ],
         b"{}",
     );
-    assert_eq!(ok.status, 200, "{}", ok.body);
-    assert_eq!(ok.json()["outcome"], "complete");
+    assert_eq!(ok.status, 202, "{}", ok.body);
+    assert_eq!(ok.json()["outcome"], "resuming");
 }
 
 #[test]
@@ -1757,7 +1779,7 @@ fn a_resume_on_a_held_checkout_is_a_typed_409_busy_that_leaves_run_state_alone()
 
     drop(held);
     let r = post(a, "/api/runs/r1/resume", json!({}));
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 202, "{}", r.body);
 }
 
 #[test]

@@ -505,18 +505,29 @@ impl Operator {
         })
     }
 
-    /// Continue a paused (or owner-lost between tasks) fixture run through the engine.
+    /// Continue a paused, stopped, or owner-lost run through the engine.
     /// BLOCKING for the whole resumed run; see the module note.
     pub fn resume(&self, run_id: &str) -> Result<ResumeOutcome> {
+        self.resume_with_ready(run_id, || {})
+    }
+
+    /// Like `resume`, calling `on_ready` right after ownership, checkout guard, stopped-worktree
+    /// reset and journal recovery succeed — just before task execution begins.
+    pub fn resume_with_ready(
+        &self,
+        run_id: &str,
+        on_ready: impl FnOnce(),
+    ) -> Result<ResumeOutcome> {
         let (id, dir) = self.dir(run_id)?;
         let ins = self.inspect(&id, &dir, lease::peek(&dir)?)?;
         if !ins.actions.resume.available {
             return Err(Error::new("unavailable", ins.actions.resume.reason));
         }
+        let pilot = matches!(ins.loaded, Loaded::Serial(ref st) if st.pilot);
         Ok(outcome(
             id.clone(),
-            serial::resume(&self.store, &id)?,
-            false,
+            serial::resume_with_ready(&self.store, &id, on_ready)?,
+            pilot,
         ))
     }
 
@@ -657,9 +668,15 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     );
     let resume = if held {
         Available::no("owned by a live process")
+    } else if decided {
+        Available::no("a decision is already recorded")
     } else {
         match phase {
             Paused => Available::yes("continues from the persisted manifest"),
+            Stopped if st.next_task < st.policy.tasks.len() => Available::yes(
+                "discards any uncommitted work from the interrupted task and redoes it from the last committed step",
+            ),
+            Stopped => Available::no("stopped with no remaining tasks"),
             Idle => Available::yes("the owner exited between tasks; the engine continues"),
             Committing => Available::yes(
                 "the engine completes a landed commit, or refuses without changing anything",
@@ -667,7 +684,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             Worker | Gate => Available::no(
                 "the owner was lost mid-task and the worktree may hold unverified work; needs manual reconciliation",
             ),
-            Failed | Stopped => Available::no("terminal; the worktree is preserved for inspection"),
+            Failed => Available::no("terminal; the worktree is preserved for inspection"),
             Complete => Available::no("already complete"),
         }
     };
@@ -696,27 +713,22 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     } else {
         Available::yes("records the request only; nothing is changed, discarded or relaunched")
     };
-    // A pilot is one-shot and never resumable: no pause or resume. Single-task pilots have no
-    // task boundary to stop at either; multi-task pilots allow graceful task-boundary STOP.
-    let one_shot = |a: Available| {
-        if st.pilot && a.available {
+    // Single-task pilots have no task boundary to pause or stop at; multi-task pilots allow
+    // graceful task-boundary PAUSE/STOP, and any stopped/paused run can be resumed.
+    let single_task_pilot = |a: Available| {
+        if st.pilot && st.policy.tasks.len() <= 1 && a.available {
             Available::no(
-                "one-shot pilot run: it cannot be paused, stopped at a boundary or resumed; Stop now interrupts it",
+                "single-task pilot run: no task boundary to pause or stop at; Stop now interrupts it",
             )
         } else {
             a
         }
     };
-    let pilot_stop = if st.pilot && st.policy.tasks.len() > 1 {
-        stop
-    } else {
-        one_shot(stop)
-    };
     Actions {
-        pause: one_shot(pause),
-        stop: pilot_stop,
+        pause: single_task_pilot(pause),
+        stop: single_task_pilot(stop),
         stop_now,
-        resume: one_shot(resume),
+        resume,
         approve,
         request_changes,
     }
@@ -1409,9 +1421,21 @@ mod tests {
         assert!(!one.resume.available);
 
         let two = actions(&mk(2), true, &[], false);
-        assert!(!two.pause.available);
+        assert!(two.pause.available);
         assert!(two.stop.available);
         assert!(two.stop_now.available);
         assert!(!two.resume.available);
+
+        let mut stopped = mk(2);
+        if let Loaded::Serial(st) = &mut stopped {
+            st.phase = RunPhase::Stopped;
+            st.next_task = 1;
+        }
+        assert!(actions(&stopped, false, &[], false).resume.available);
+        assert!(!actions(&stopped, false, &[], true).resume.available);
+        if let Loaded::Serial(st) = &mut stopped {
+            st.next_task = 2;
+        }
+        assert!(!actions(&stopped, false, &[], false).resume.available);
     }
 }

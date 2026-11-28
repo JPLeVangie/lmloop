@@ -524,6 +524,7 @@ struct Ctx<'a> {
     dir: &'a Path,
     log: EventLog,
     st: RunState,
+    fresh_run: bool,
 }
 
 impl Ctx<'_> {
@@ -1121,7 +1122,13 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     )?;
 
     let mut dog = match &policy.worker.watchdog {
-        Some(cfg) => match Dog::start(c.dir, &active_repo, &t, cfg, c.st.next_task == 0) {
+        Some(cfg) => match Dog::start(
+            c.dir,
+            &active_repo,
+            &t,
+            cfg,
+            c.fresh_run && c.st.next_task == 0,
+        ) {
             Ok(d) => Some(d),
             Err(e) => return c.fail(id, "watchdog_unavailable", &e.message),
         },
@@ -1537,6 +1544,7 @@ fn begin(
             pilot,
             worktree: worktree_state,
         },
+        fresh_run: true,
     };
     c.save()?;
     c.emit("run_started", None, started_data)?;
@@ -1544,26 +1552,28 @@ fn begin(
 }
 
 pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
+    resume_with_ready(store, run_id, || {})
+}
+
+/// Continue a paused, stopped, idle, or committing run. `on_ready` fires once ownership,
+/// checkout guard, state checks, optional stopped-worktree reset, and journal recovery have
+/// all succeeded — right before `drive` begins executing tasks.
+pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -> Result<Finish> {
     let Some(dir) = store.run_dir(run_id, false)? else {
         return Ok(Finish::NoRun);
     };
-    let Ok(_lease) = claim(&dir, "fixture-resume")? else {
+    let Ok(_lease) = claim(&dir, "resume")? else {
         return Ok(Finish::OwnedElsewhere);
     };
     let _signals = gate::SignalScope::install();
     let Some(st) = read_state(&dir, run_id)? else {
         return Ok(Finish::NoRun);
     };
-    if st.pilot {
-        return Ok(Finish::NeedsReconciliation(format!(
-            "run {run_id}: a pilot run is one-shot and cannot be resumed (its worktree is preserved); nothing was changed"
-        )));
-    }
-    // Only a resume that may go on to write takes the checkout; complete/failed/stopped/lost
-    // runs stay read-only refusals even while another process holds it.
+    // Only a resume that may go on to write takes the checkout; complete/failed/lost runs stay
+    // read-only refusals even while another process holds it.
     let _checkout = if matches!(
         st.phase,
-        RunPhase::Paused | RunPhase::Idle | RunPhase::Committing
+        RunPhase::Paused | RunPhase::Stopped | RunPhase::Idle | RunPhase::Committing
     ) {
         match checkout(st.active_repo())? {
             Ok(Some(g)) => Some(g),
@@ -1583,11 +1593,27 @@ pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
             "run {run_id}: {why}; nothing was changed"
         )))
     };
+    let expected_head = || {
+        st.done
+            .last()
+            .map(|d| d.commit.as_str())
+            .or_else(|| st.worktree.as_ref().map(|w| w.base_head.as_str()))
+    };
     // Only resumable phases reach the journal; every refusal below writes nothing.
     match st.phase {
         RunPhase::Complete => return Ok(Finish::Complete),
         RunPhase::Failed => return refuse("the run already failed (its worktree is preserved)"),
-        RunPhase::Stopped => return refuse("the run was stopped (its worktree is preserved)"),
+        RunPhase::Stopped => {
+            if st.next_task >= st.policy.tasks.len() {
+                return refuse("the run was stopped with no remaining tasks");
+            }
+            if let Err(e) = Repo::verify_resettable(st.active_repo(), expected_head()) {
+                return refuse(&format!(
+                    "cannot safely reset stopped worktree ({}): {}",
+                    e.kind, e.message
+                ));
+            }
+        }
         RunPhase::Worker | RunPhase::Gate => {
             return refuse(
                 "the previous owner was lost mid-task; the worktree may hold unverified work",
@@ -1622,7 +1648,12 @@ pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
         Err(f) => return Ok(f),
     };
     let phase = st.phase;
-    let mut c = Ctx { dir: &dir, log, st };
+    let mut c = Ctx {
+        dir: &dir,
+        log,
+        st,
+        fresh_run: false,
+    };
     match phase {
         RunPhase::Paused => {
             // Resuming is the operator's answer to PAUSE; a leftover file must not re-pause us.
@@ -1631,6 +1662,37 @@ pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
             c.st.failure = None;
             c.save()?;
             c.emit("run_resumed", None, json!({ "next_task": c.st.next_task }))?;
+        }
+        RunPhase::Stopped => {
+            // Resuming a stopped run discards any uncommitted edits from an interrupted task so
+            // it restarts cleanly from the last committed step.
+            let exp =
+                c.st.done
+                    .last()
+                    .map(|d| d.commit.clone())
+                    .or_else(|| c.st.worktree.as_ref().map(|w| w.base_head.clone()));
+            let discarded = match Repo::discard_uncommitted(c.st.active_repo(), exp.as_deref()) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Ok(Finish::NeedsReconciliation(format!(
+                        "run {run_id}: cannot reset stopped worktree ({}): {}",
+                        e.kind, e.message
+                    )));
+                }
+            };
+            archive_controls(&dir, &["PAUSE", "STOP", "STOP-NOW"])?;
+            c.st.phase = RunPhase::Idle;
+            c.st.failure = None;
+            c.save()?;
+            c.emit(
+                "run_resumed",
+                None,
+                json!({
+                    "from": "stopped",
+                    "next_task": c.st.next_task,
+                    "discarded_worktree": discarded,
+                }),
+            )?;
         }
         RunPhase::Committing => {
             let i =
@@ -1649,6 +1711,7 @@ pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
         }
         _ => {}
     }
+    on_ready();
     drive(&mut c)
 }
 
@@ -1670,9 +1733,7 @@ pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
             "serial fixture runner"
         },
         st.phase,
-        if owner_lost && st.pilot {
-            " (owner lost: needs reconciliation; a pilot cannot be resumed)"
-        } else if owner_lost {
+        if owner_lost {
             " (owner lost: needs reconciliation or resume)"
         } else {
             ""

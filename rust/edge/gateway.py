@@ -167,6 +167,7 @@ ROUTES = [
     ("GET", rf"/api/runs/{RID}/logs/{LOG}", "log"),
     ("POST", rf"/api/runs/{RID}/control", "control"),
     ("POST", rf"/api/runs/{RID}/decision", "decision"),
+    ("POST", rf"/api/runs/{RID}/resume", "resume"),
 ]
 ROUTES = [(m, re.compile(p), k) for m, p, k in ROUTES]
 
@@ -294,6 +295,14 @@ def _no_dup_keys(pairs):
 
 def parse_write(kind, raw):
     """The re-serialised, validated body for a write route, or None."""
+    if kind == "resume":
+        if not raw.strip():
+            return b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_keys)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return None
+        return b"{}" if isinstance(data, dict) and not data else None
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_keys)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -415,6 +424,10 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"lmloop edge: audit actor={actor} launch project={body['project']} status={status}",
                       file=sys.stderr, flush=True)
                 return
+            if kind == "resume":
+                print(f"lmloop edge: audit actor={actor} run={path.split('/')[3]} resume status={status}",
+                      file=sys.stderr, flush=True)
+                return
             extra = f" note_bytes={len(body['note'].encode())}" if "note" in body else ""
             print(f"lmloop edge: audit actor={actor} run={path.split('/')[3]} {kind}={body[kind]}{extra} status={status}",
                   file=sys.stderr, flush=True)
@@ -530,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, PUBLIC[path][1], PUBLIC[path][0]) if not query else self.err(404, "not_found")
         if kind == "callback":
             return self.callback(query)
-        if kind in ("control", "decision", "launch"):
+        if kind in ("control", "decision", "resume", "launch"):
             return self.write(kind, path, body) if not query else (self.lerr if kind == "launch" else self.err)(404, "not_found")
 
         # reads
@@ -646,6 +659,10 @@ class Handler(BaseHTTPRequestHandler):
             status, out = launch_reply(status, data)
             self.audit(session, kind, path, status, clean)
             return self.send(status, out)
+        if kind == "resume":   # detached 202 like launch; waits only for pre-flight checks & start
+            status, data = self.forward("POST", path, JSON, JSON, clean, LAUNCH_STATUSES, LAUNCH_TIMEOUT)
+            self.audit(session, kind, path, status, clean)
+            return self.send(status, data)
         status, data = self.forward("POST", path, JSON, JSON, clean)
         self.audit(session, kind, path, status, clean)
         self.send(status, data)

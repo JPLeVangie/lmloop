@@ -382,10 +382,12 @@ class TestWrites(EdgeCase):
 
     def test_target_grammar_for_writes(self):
         h = self.post_headers()
-        for p in ("/api/runs/r1/resume", "/api/runs/r1/control?x=1", "/api/runs/r1/decision?x=1", "/api/runs/../control",
+        for p in ("/api/runs/r1/resume?x=1", "/api/runs/r1/control?x=1", "/api/runs/r1/decision?x=1", "/api/runs/../control",
                   "/api/runs/lmloop/r1/control", "/api/runs/r1/control/", "/api/runs/r%31/control", "/api/runs/", "/api/runs?x=1", "/api/projects",
                   "/api/runs/r1/preview", "/api/system-prompt", "/api/push/subscribe", "/api/runs/-r1/control"):
             self.assertEqual(self.call("POST", p, h, self.CTL)[0], 404, p)
+        # /api/runs/r1/resume rejects non-empty JSON bodies with 400
+        self.assertEqual(self.call("POST", "/api/runs/r1/resume", h, self.CTL)[0], 400)
         self.assertEqual(Backend.seen, [])
 
     def test_valid_writes_are_rebuilt_and_forwarded_once(self):
@@ -631,9 +633,10 @@ class TestLaunch(EdgeCase):
         for leak in ("topsecretobjective", REV, OPERATOR):
             self.assertNotIn(leak, text)
 
-    def test_resume_and_other_routes_stay_closed(self):
-        for p in ("/api/runs/web-1/resume", "/api/runs/web-1", "/api/launch-options"):
+    def test_other_routes_stay_closed_and_resume_rejects_launch_body(self):
+        for p in ("/api/runs/web-1", "/api/launch-options"):
             self.assertEqual(self.call("POST", p, self.post_headers(), LAUNCH)[0], 404, p)
+        self.assertEqual(self.call("POST", "/api/runs/web-1/resume", self.post_headers(), LAUNCH)[0], 400)
         self.assertEqual(self.call("GET", "/api/launch-options/x", self.session_headers())[0], 404)
         self.assertEqual(Backend.seen, [])
 
@@ -894,10 +897,12 @@ class TestRealRust(EdgeCase):
         s, _, d = self.call("POST", "/api/runs/r1/decision", self.post_headers(), b'{"decision":"approved","note":"fixture"}')
         self.assertEqual((s, json.loads(d)["error"]["kind"]), (409, "unavailable"), d)
         self.assertEqual(self.call("POST", "/api/runs/r1/decision", self.post_headers(), b'{"decision":"changes_requested"}')[0], 400)
-        self.assertEqual(self.call("POST", "/api/runs/r1/resume", self.post_headers(), b"{}")[0], 404)
         self.assertEqual(self.call("POST", "/api/runs/r1/decision", self.post_headers(Authorization=f"Bearer {DEVICE}"),
                                    b'{"decision":"approved"}')[0], 401)
         self.assertEqual(sorted(p.name for p in (self.state / "v1/runs/r1").iterdir()), before)
+        # resume is forwarded through the edge and accepted (202) by Rust in the background
+        s, _, d = self.call("POST", "/api/runs/r1/resume", self.post_headers(), b"{}")
+        self.assertEqual((s, json.loads(d)["outcome"]), (202, "resuming"), d)
         # a control write is accepted by Rust (control file only), through the edge
         s, _, d = self.call("POST", "/api/runs/r1/control", self.post_headers(), b'{"control":"stop"}')
         self.assertIn(s, (200, 409), d)

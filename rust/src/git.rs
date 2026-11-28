@@ -447,7 +447,7 @@ pub fn checkout_dir(cwd: &Path) -> Result<Option<PathBuf>> {
 
 impl Repo {
     /// Validate an ordinary attached branch with a clean, fully-visible baseline.
-    pub fn open(path: &Path) -> Result<Self> {
+    fn open_header(path: &Path) -> Result<Self> {
         let probe = text(&ok(
             path,
             None,
@@ -492,14 +492,24 @@ impl Repo {
                 return Err(err("git_busy", format!("operation in progress: {state}")));
             }
         }
-        if let Some((x, y, p)) = status(&root, None)?.first() {
+        Ok(Self {
+            root,
+            git_dir,
+            ref_name,
+            head,
+        })
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let repo = Self::open_header(path)?;
+        if let Some((x, y, p)) = status(&repo.root, None)?.first() {
             return Err(err(
                 "git_dirty",
                 format!("baseline is not clean: {}{} {p}", *x as char, *y as char),
             ));
         }
         // assume-unchanged / skip-worktree / sparse entries hide changes from status.
-        let tags = ok(&root, None, &["ls-files", "-v", "-z"], None)?;
+        let tags = ok(&repo.root, None, &["ls-files", "-v", "-z"], None)?;
         if tags
             .split(|b| *b == 0)
             .any(|e| !e.is_empty() && !e.starts_with(b"H "))
@@ -509,12 +519,57 @@ impl Repo {
                 "index has assume-unchanged or skip-worktree entries",
             ));
         }
-        Ok(Self {
-            root,
-            git_dir,
-            ref_name,
-            head,
-        })
+        Ok(repo)
+    }
+
+    /// Read-only check that a stopped run's checkout is still on its expected commit and safe to
+    /// reset if uncommitted work from an interrupted task remains.
+    pub fn verify_resettable(path: &Path, expected_head: Option<&str>) -> Result<()> {
+        let repo = Self::open_header(path)?;
+        if repo.git_dir.join("index.lock").exists() {
+            return Err(err("git_busy", "index.lock exists"));
+        }
+        if let Some(exp) = expected_head
+            && repo.head != exp
+        {
+            return Err(err(
+                "head_mismatch",
+                format!("HEAD is {}, expected {exp}", repo.head),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Discard uncommitted tracked and untracked changes left by a hard-stopped task, returning
+    /// `true` if anything was discarded. Refuses if HEAD moved away from `expected_head`.
+    pub fn discard_uncommitted(path: &Path, expected_head: Option<&str>) -> Result<bool> {
+        let repo = Self::open_header(path)?;
+        if repo.git_dir.join("index.lock").exists() {
+            return Err(err("git_busy", "index.lock exists"));
+        }
+        if let Some(exp) = expected_head
+            && repo.head != exp
+        {
+            return Err(err(
+                "head_mismatch",
+                format!("HEAD is {}, expected {exp}", repo.head),
+            ));
+        }
+        if status(&repo.root, None)?.is_empty() {
+            return Ok(false);
+        }
+        ok(&repo.root, None, &["reset", "--hard", "HEAD"], None)?;
+        ok(&repo.root, None, &["clean", "-fd"], None)?;
+        if let Some((x, y, p)) = status(&repo.root, None)?.first() {
+            return Err(err(
+                "git_dirty",
+                format!(
+                    "worktree still dirty after reset: {}{} {p}",
+                    *x as char, *y as char
+                ),
+            ));
+        }
+        Ok(true)
     }
 
     fn git(&self, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {

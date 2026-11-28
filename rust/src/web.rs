@@ -617,19 +617,62 @@ async fn resume(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes) 
         return problem(
             StatusCode::CONFLICT,
             "busy",
-            "a resume is already running in this server",
+            "a launch or resume is already running in this server",
         );
     }
     let flag = ResumeFlag;
-    blocking(move || {
-        let _flag = flag;
-        let o = Operator::new(&c.root).resume(&id)?;
-        if o.outcome == "checkout_busy" {
-            return Err(Error::new("busy", o.message));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<StateResult<()>>(1);
+    let (c2, id2) = (c.clone(), id.clone());
+    std::thread::spawn(move || {
+        let mut flag = Some(flag);
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        let res = Operator::new(&c2.root).resume_with_ready(&id2, || {
+            ready.store(true, Ordering::SeqCst);
+            let _ = tx.send(Ok(()));
+        });
+        if !ready.load(Ordering::SeqCst) {
+            drop(flag.take());
+            let err = match res {
+                Err(e) => e,
+                Ok(o) => {
+                    let kind = match o.outcome {
+                        "checkout_busy" | "owned_elsewhere" => "busy",
+                        "no_run" => "no_run",
+                        _ => "unavailable",
+                    };
+                    Error::new(kind, o.message)
+                }
+            };
+            let _ = tx.send(Err(err));
         }
-        Ok(o)
-    })
+    });
+    match tokio::time::timeout(
+        LAUNCH_VISIBLE,
+        tokio::task::spawn_blocking(move || rx.recv()),
+    )
     .await
+    {
+        Ok(Ok(Ok(Ok(())))) => (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({
+                "id": id,
+                "outcome": "resuming",
+                "message": "run resumed in the background",
+            })),
+        )
+            .into_response(),
+        Ok(Ok(Ok(Err(e)))) => fail(e),
+        Ok(Ok(Err(_))) | Ok(Err(_)) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "resume failed",
+        ),
+        Err(_) => problem(
+            StatusCode::GATEWAY_TIMEOUT,
+            "resume_pending",
+            "the resume is still starting; check the run list before retrying",
+        ),
+    }
 }
 
 /// Review data for "New run": project, allowed scopes and budget only (no argv, paths, prompt).

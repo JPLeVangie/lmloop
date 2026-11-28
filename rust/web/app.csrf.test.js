@@ -89,10 +89,12 @@ test("oidc: missing csrf fails closed, no POST", async () => {
   }
 });
 
-test("oidc: resume refused client-side", async () => {
+test("oidc: resume sends CSRF token to /resume", async () => {
   const t = load({ auth: "oidc", csrf: "tok", read_only: false });
-  await assert.rejects(t.request("r1", "resume"), { kind: "forbidden" });
-  assert.equal(t.mutations().length, 0);
+  await t.request("r1", "resume");
+  assert.equal(t.mutations().length, 1);
+  assert.equal(t.mutations()[0].url, "/api/runs/r1/resume");
+  assert.equal(t.mutations()[0].opts.headers["X-CSRF-Token"], "tok");
 });
 
 test("read_only config blocks mutation", async () => {

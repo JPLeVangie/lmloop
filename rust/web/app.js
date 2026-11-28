@@ -136,7 +136,6 @@ async function api(path, { expect, ...opts } = {}) {
 // Standalone Basic config has no `auth`/`csrf`. The OIDC edge adds `auth: "oidc"`
 // and a per-session `csrf`; the token is read per mutation and never stored or put
 // in a URL, so an expired session fails at /api/config instead of using a stale one.
-const OIDC_NO_RESUME = "resume is not offered through the OIDC edge; use the standalone console";
 const edge = () => state.auth === "oidc";
 
 async function post(path, body, action, expect) {
@@ -145,7 +144,6 @@ async function post(path, body, action, expect) {
   const headers = { "Content-Type": "application/json" };
   if (cfg.read_only === true) throw new ApiError("read_only", "This console is read-only.");
   if (edge()) {
-    if (action === "resume") throw new ApiError("forbidden", OIDC_NO_RESUME);
     if (typeof cfg.csrf !== "string" || !cfg.csrf) throw new ApiError("csrf_missing", "The session has no CSRF token; reload and sign in again.");
   }
   if (typeof cfg.csrf === "string" && cfg.csrf) headers["X-CSRF-Token"] = cfg.csrf;
@@ -578,7 +576,6 @@ function busyFor(id, action) {
 }
 
 function actionInfo(v, a) {
-  if (a === "resume" && edge()) return { available: false, reason: OIDC_NO_RESUME };
   return (v.actions && v.actions[a]) || { available: false, reason: "not reported by the server" };
 }
 
@@ -604,7 +601,7 @@ function renderActions(v) {
   b.hidden = !mine.length;
   if (mine.length) {
     b.textContent = mine.includes("resume")
-      ? "Resume request is open until the resumed run ends. The page keeps polling and Pause, Stop and Stop now stay available while the server reports them as available."
+      ? "Starting resumed run in the background…"
       : `Sending ${mine.map((m) => LABEL[m]).join(", ")}…`;
   }
   const hasFlash = state.flashes.has(v.run_id);
@@ -814,14 +811,14 @@ async function loadLog(name, quiet) {
 /* ───── actions and confirmation ───── */
 const CONFIRM = {
   pause: { title: "Pause run", ok: "Pause run", warn: "" },
-  stop: { title: "Stop run", ok: "Stop run", warn: "A stopped run is terminal and cannot be resumed." },
+  stop: { title: "Stop run", ok: "Stop run", warn: "Completed tasks stay committed; you can resume later from the next task." },
   stop_now: {
     title: "Stop now",
     ok: "Stop now",
-    warn: "A stopped run is terminal and cannot be resumed.",
-    ack: "I understand the in-flight task is abandoned and the run cannot be continued.",
+    warn: "Completed tasks stay committed. Resuming later discards any uncommitted work from the interrupted task and redoes it.",
+    ack: "I understand this stops the active worker or gate now and any uncommitted work from the current task will be redone on resume.",
   },
-  resume: { title: "Resume run", ok: "Resume run", warn: "The request stays open until the resumed run ends. Only one resume runs at a time; Stop stays available meanwhile." },
+  resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, uncommitted edits from that task are discarded first." },
   approve: {
     title: "Approve run",
     ok: "Record approval",
@@ -944,11 +941,6 @@ async function confirmDialog() {
     return;
   }
   const note = $("dlg-note").value;
-  if (d.action === "resume") {
-    closeDialog();
-    runAction(d.id, d.action, note); // deliberately not awaited: it blocks for the whole run
-    return;
-  }
   $("dlg").dataset.sending = "1";
   $("dlg-ok").textContent = "Sending…";
   $("dlg-ok").setAttribute("aria-disabled", "true");

@@ -419,9 +419,11 @@ fn stop_waits_for_the_task_boundary_and_commits_the_running_task() {
         1
     );
     assert!(kinds(&s.events("r1")).contains(&"run_stopped"));
-    // Stopped is terminal without a human.
-    assert_eq!(code(&s.lmloop(&["fixture-resume", "r1"], None)), 8);
-    assert_eq!(s.commits(), 2);
+    // Stopped with remaining tasks can be resumed from the last committed step.
+    assert_eq!(code(&s.lmloop(&["resume", "r1"], None)), 0);
+    assert_eq!(s.commits(), 3);
+    assert!(s.repo().join("docs/two.txt").exists());
+    assert_eq!(s.status("r1")["run"]["phase"], "complete");
 }
 
 #[test]
@@ -1166,11 +1168,12 @@ fn fixture_refuses_the_opencode_launcher_but_a_pilot_commits_with_the_gate() {
     let text = s.lmloop(&["status", "p1"], None).stdout;
     assert!(String::from_utf8_lossy(&text).contains("pilot"));
 
-    // One-shot: neither the fixture resume path nor a re-run touches a pilot.
+    // Completed pilot: resume is a clean no-op and re-running the same id is refused.
     let head = s.head();
-    assert_eq!(code(&s.lmloop(&["fixture-resume", "p1"], None)), 8);
+    assert_eq!(code(&s.lmloop(&["resume", "p1"], None)), 0);
     assert_eq!(code(&pilot(&s, "p1", &m)), 2);
     assert_eq!(s.head(), head);
+    assert_eq!(s.commits(), 2);
 }
 
 #[test]
@@ -1360,8 +1363,9 @@ fn a_three_task_pilot_commits_in_order_with_a_fresh_session_each() {
     (0..3).for_each(|_| want.extend(stage));
     want.push("run_completed");
     assert_eq!(kinds(&s.events("p1")), want);
-    assert_eq!(code(&s.lmloop(&["fixture-resume", "p1"], None)), 8);
+    assert_eq!(code(&s.lmloop(&["resume", "p1"], None)), 0);
     assert_eq!(code(&pilot(&s, "p1", &m)), 2);
+    assert_eq!(s.commits(), 4);
 }
 
 /// Event kinds for task `id` only.
@@ -1461,11 +1465,17 @@ fn a_pilot_honours_pause_and_stop_only_at_task_boundaries_and_cannot_resume() {
         assert_eq!(st["run"]["phase"], phase);
         assert_eq!(st["run"]["next_task"], 1);
         assert!(task_kinds(&s.events("p1"), "t2").is_empty());
-        // One-shot: no resume, and the message never points at fixture-resume.
-        let again = s.lmloop(&["fixture-resume", "p1"], None);
-        assert_eq!(code(&again), 8, "{ctl}");
         assert!(!String::from_utf8_lossy(&out.stderr).contains("fixture-resume"));
-        assert_eq!(s.commits(), 2);
+        // Paused or stopped pilots with remaining tasks resume cleanly from the next task.
+        let again = s.lmloop(&["resume", "p1"], None);
+        assert_eq!(
+            code(&again),
+            0,
+            "{ctl}: {}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert_eq!(s.commits(), 4, "{ctl}");
+        assert_eq!(s.status("p1")["run"]["phase"], "complete");
     }
 }
 
@@ -1871,11 +1881,12 @@ fn run_with_a_private_manifest_uses_the_pilot_engine_and_its_labels() {
     );
     assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop pilot: t1");
     assert_eq!(s.status("r1")["kind"], "serial_pilot");
-    // One-shot: neither a repeat nor fixture-resume touches it.
+    // Completed pilot: re-run is refused and resume is a clean no-op.
     let head = s.head();
     assert_eq!(code(&run_manifest(&s, &m, &["--run-id", "r1"])), 2);
-    assert_eq!(code(&s.lmloop(&["fixture-resume", "r1"], None)), 8);
+    assert_eq!(code(&s.lmloop(&["resume", "r1"], None)), 0);
     assert_eq!(s.head(), head);
+    assert_eq!(s.commits(), 2);
 }
 
 #[test]
@@ -2445,4 +2456,123 @@ fn watchdog_only_multi_task_pilot_completes_without_total_timeout() {
         .unwrap();
     assert!(view.complete);
     assert_eq!(view.tasks.len(), 2);
+}
+
+#[test]
+fn stop_now_in_worktree_resumes_cleanly_after_discarding_uncommitted_work() {
+    let s = Scratch::new("stopnow-resume-wt");
+    let wt_root = s.0.join("worktrees");
+    fs::create_dir_all(&wt_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wt_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let pidfile = s.0.join("pid");
+    // A tiny wrapper worker: on first attempt for t2 it dirties tracked+untracked files and hangs
+    // until STOP-NOW; on resume (when a marker exists) it completes t2 cleanly.
+    let worker = s.0.join("worker.sh");
+    let marker = s.0.join("resumed-marker");
+    fs::write(
+        &worker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+prompt="$1"
+case "$prompt" in
+  *TASK1*)
+    mkdir -p src
+    printf 'from-t1\n' > src/one.txt
+    printf '{{"type":"step_start","sessionID":"ses-t1","part":{{"reason":""}}}}\n'
+    printf '{{"type":"step_finish","sessionID":"ses-t1","part":{{"reason":"stop"}}}}\n'
+    exit 0
+    ;;
+esac
+if [ ! -f "{marker}" ]; then
+  : > "{marker}"
+  printf 'dirty-t1\n' > src/one.txt
+  mkdir -p docs
+  printf 'partial-untracked\n' > docs/partial.txt
+  printf '{{"type":"step_start","sessionID":"ses-t2a","part":{{"reason":""}}}}\n'
+  sleep 60 &
+  printf '%s\n' "$!" > "{pidfile}"
+  sleep 60
+  exit 0
+fi
+mkdir -p docs
+printf 'clean-t2\n' > docs/two.txt
+printf '{{"type":"step_start","sessionID":"ses-t2b","part":{{"reason":""}}}}\n'
+printf '{{"type":"step_finish","sessionID":"ses-t2b","part":{{"reason":"stop"}}}}\n'
+"#,
+            marker = marker.display(),
+            pidfile = pidfile.display()
+        ),
+    )
+    .unwrap();
+    chmod(&worker, 0o700);
+    let manifest = s.0.join("wt-stop-resume.json");
+    fs::write(
+        &manifest,
+        json!({
+            "manifest_version": 1,
+            "repo": s.repo(),
+            "worktree": { "root": wt_root, "branch_prefix": "lmloop" },
+            "worker": { "argv": [worker], "timeout_secs": 30 },
+            "gate": { "argv": [fixture("gate-no-fail")], "timeout_secs": 30 },
+            "tasks": [
+                { "id": "t1", "prompt": "TASK1", "scopes": ["src/one.txt"] },
+                { "id": "t2", "prompt": "TASK2", "scopes": ["docs/two.txt"] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+        .arg("--state-root")
+        .arg(s.0.join("state"))
+        .args(["pilot-run", "p-stop", "--manifest"])
+        .arg(&manifest)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _pid = pid_of(&pidfile);
+    s.control("p-stop", "STOP-NOW");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 11, "{}", String::from_utf8_lossy(&out.stderr));
+
+    let wt = wt_root.join("p-stop");
+    let st = s.status("p-stop");
+    assert_eq!(st["run"]["phase"], "stopped");
+    assert_eq!(st["run"]["next_task"], 1);
+    assert_eq!(st["run"]["done"].as_array().unwrap().len(), 1);
+    // Uncommitted partial edits from interrupted t2 are preserved while stopped.
+    assert_eq!(
+        fs::read_to_string(wt.join("src/one.txt")).unwrap(),
+        "dirty-t1\n"
+    );
+    assert!(wt.join("docs/partial.txt").exists());
+
+    // Resuming discards t2's uncommitted work, preserves t1's commit, and redoes t2 cleanly.
+    let res = s.lmloop(&["resume", "p-stop"], None);
+    assert_eq!(code(&res), 0, "{}", String::from_utf8_lossy(&res.stderr));
+    let st = s.status("p-stop");
+    assert_eq!(st["run"]["phase"], "complete");
+    assert_eq!(st["run"]["done"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(wt.join("src/one.txt")).unwrap(),
+        "from-t1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("docs/two.txt")).unwrap(),
+        "clean-t2\n"
+    );
+    assert!(!wt.join("docs/partial.txt").exists());
+    let resumed_ev = s
+        .events("p-stop")
+        .into_iter()
+        .find(|e| e["kind"] == "run_resumed")
+        .expect("run_resumed event");
+    assert_eq!(resumed_ev["data"]["from"], "stopped");
+    assert_eq!(resumed_ev["data"]["discarded_worktree"], true);
 }

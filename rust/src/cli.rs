@@ -78,6 +78,8 @@ enum Cmd {
     FixtureRun(FixtureRunArgs),
     /// FIXTURE ONLY: continue a fixture run; recovers a completed commit, refuses ambiguous states.
     FixtureResume(FixtureResumeArgs),
+    /// Resume a paused or stopped run from its last committed task (discards uncommitted work from a hard-stopped task).
+    Resume(FixtureResumeArgs),
     /// PILOT: one operator-manifest task through the serial gate-checked commit; needs an explicit --state-root. Not production.
     PilotRun(FixtureRunArgs),
     /// Interactive operator console over the native run store (press ? for keys). Quitting never stops a worker.
@@ -242,7 +244,7 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
             )?;
             Ok(0)
         }
-        Cmd::FixtureResume(a) => {
+        Cmd::FixtureResume(a) | Cmd::Resume(a) => {
             let store = Store::new(&state::resolve_root(cli.state_root)?);
             match state::validate_run_id(&a.run_id) {
                 Ok(id) => finish(&id, serial::resume(&store, &id)?),
@@ -336,7 +338,7 @@ fn pilot_finish(id: &str, f: Finish) -> Result<u8, Error> {
         return Ok(0);
     }
     if matches!(f, Finish::Paused) {
-        eprintln!("lmloop: pilot run {id} paused; a pilot run is one-shot and cannot be resumed");
+        eprintln!("lmloop: pilot run {id} paused at a task boundary; `resume {id}` continues");
         return Ok(EXIT_PAUSED);
     }
     finish(id, f)
