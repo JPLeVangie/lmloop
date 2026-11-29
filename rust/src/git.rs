@@ -70,7 +70,8 @@ pub struct Repo {
 
 /// An exact tree plus a clean export of it. Holding one proves nothing about
 /// the gate; the caller must run and verify the gate against `export`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub ref_name: String,
     pub head: String,
@@ -518,6 +519,43 @@ impl Repo {
                 "git_hidden",
                 "index has assume-unchanged or skip-worktree entries",
             ));
+        }
+        Ok(repo)
+    }
+
+    /// Validate failed-task partial work without permitting staged or out-of-scope edits.
+    pub fn open_failed_retry(path: &Path, expected_head: &str, scopes: &[&str]) -> Result<Self> {
+        let repo = Self::open_header(path)?;
+        if repo.git_dir.join("index.lock").exists() {
+            return Err(err("git_busy", "index.lock exists"));
+        }
+        if repo.head != expected_head {
+            return Err(err(
+                "head_mismatch",
+                format!("HEAD is {}, expected {expected_head}", repo.head),
+            ));
+        }
+        scopes.iter().try_for_each(|s| check_scope(s))?;
+        let tags = ok(&repo.root, None, &["ls-files", "-v", "-z"], None)?;
+        if tags
+            .split(|b| *b == 0)
+            .any(|e| !e.is_empty() && !e.starts_with(b"H "))
+        {
+            return Err(err(
+                "git_hidden",
+                "index has assume-unchanged or skip-worktree entries",
+            ));
+        }
+        for (x, _, p) in status(&repo.root, None)? {
+            if x != b' ' && x != b'?' {
+                return Err(err("git_staged", format!("staged change: {p}")));
+            }
+            if !scopes
+                .iter()
+                .any(|s| p == *s || p.starts_with(&format!("{s}/")))
+            {
+                return Err(err("git_dirty", format!("change outside task scopes: {p}")));
+            }
         }
         Ok(repo)
     }

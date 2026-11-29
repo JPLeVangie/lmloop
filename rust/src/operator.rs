@@ -1417,6 +1417,8 @@ mod tests {
                 done: Vec::new(),
                 intent: None,
                 failure: None,
+                partial_retry: None,
+                resume_pending: None,
                 updated_at_unix: 0,
                 pilot: true,
                 worktree: None,

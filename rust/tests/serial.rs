@@ -292,8 +292,194 @@ fn failed_six_task_pilot_resumes_same_identity_and_preserves_evidence() {
 }
 
 #[test]
+fn failed_partial_retry_preserves_snapshot_and_continues_six_task_run() {
+    let s = Scratch::new("partial-resume-six");
+    fs::create_dir(s.repo().join("src")).unwrap();
+    fs::write(s.repo().join("src/five.txt"), "original\n").unwrap();
+    s.git(&["add", "src/five.txt"]);
+    s.git(&["commit", "-qm", "tracked baseline"]);
+    let fifth = format!("partial|src/five.txt|{}", s.0.join("attempted").display());
+    let m = s.manifest(
+        &[
+            ("t1", "ok|src/one.txt|1"),
+            ("t2", "ok|src/two.txt|2"),
+            ("t3", "ok|src/three.txt|3"),
+            ("t4", "ok|src/four.txt|4"),
+            ("t5", &fifth),
+            ("t6", "ok|src/six.txt|6"),
+        ],
+        30,
+    );
+    let mut policy: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    policy["tasks"][4]["scopes"] = json!(["src"]);
+    fs::write(&m, policy.to_string()).unwrap();
+    assert_eq!(code(&pilot(&s, "r1", &m)), 10);
+    let before = s.status("r1")["run"].clone();
+    let dir = s.run_dir("r1");
+    let events = fs::read(dir.join("events.jsonl")).unwrap();
+    s.control("r1", "PAUSE");
+    // A new pause after accepted resume persists the retry marker across a task boundary.
+    let store = lmloop::state::Store::new(&s.0.join("state"));
+    let paused =
+        lmloop::serial::resume_with_ready(&store, "r1", || s.control("r1", "PAUSE")).unwrap();
+    assert!(matches!(paused, lmloop::serial::Finish::Paused));
+    assert_eq!(s.status("r1")["run"]["partial_retry"]["task"], "t5");
+    let op = lmloop::operator::Operator::new(&s.0.join("state"));
+    let out = op.resume("r1").unwrap();
+    assert_eq!(out.outcome, "complete");
+    let after = s.status("r1")["run"].clone();
+    assert_eq!(after["next_task"], 6);
+    assert_eq!(
+        &after["done"].as_array().unwrap()[..4],
+        before["done"].as_array().unwrap()
+    );
+    assert!(after.get("partial_retry").is_none());
+    assert!(!dir.join("PAUSE").exists());
+    assert_eq!(
+        fs::read_to_string(s.repo().join("src/five.txt")).unwrap(),
+        "partial-tracked\ncontinued\n"
+    );
+    assert_eq!(
+        fs::read_to_string(s.repo().join("src/five.txt.extra")).unwrap(),
+        "partial-new\n"
+    );
+    assert!(
+        fs::read(dir.join("events.jsonl"))
+            .unwrap()
+            .starts_with(&events)
+    );
+    let archive_path = fs::read_dir(dir.join("failed-attempts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive: Value = serde_json::from_slice(&fs::read(archive_path).unwrap()).unwrap();
+    let snap: lmloop::git::Snapshot =
+        serde_json::from_value(archive["partial_work"]["snapshot"].clone()).unwrap();
+    assert_eq!(snap.head, before["done"][3]["commit"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(snap.export.join("src/five.txt")).unwrap(),
+        "partial-tracked\n"
+    );
+    assert_eq!(
+        fs::read_to_string(snap.export.join("src/five.txt.extra")).unwrap(),
+        "partial-new\n"
+    );
+    assert_eq!(
+        s.git(&["show", &format!("{}:src/five.txt", snap.tree)]),
+        "partial-tracked"
+    );
+    assert_eq!(s.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn failed_partial_retry_recovers_interrupted_publication_without_replacing_snapshot() {
+    for at in ["retry_prepared", "retry_controls", "retry_event"] {
+        let s = Scratch::new(at);
+        let second = format!("partial|src/two.txt|{}", s.0.join("attempted").display());
+        let m = s.manifest(&[("t1", "ok|src/one.txt|1"), ("t2", &second)], 30);
+        let mut policy: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+        policy["tasks"][1]["scopes"] = json!(["src"]);
+        fs::write(&m, policy.to_string()).unwrap();
+        assert_eq!(code(&s.run("r1", &m, None)), 10);
+        let dir = s.run_dir("r1");
+        let failed = s.status("r1")["run"].clone();
+        let head = s.head();
+        s.control("r1", "PAUSE");
+        assert_eq!(code(&s.lmloop(&["fixture-resume", "r1"], Some(at))), 86);
+        let prepared = s.status("r1")["run"].clone();
+        assert_eq!(prepared["phase"], "failed");
+        assert_eq!(prepared["failure"], failed["failure"]);
+        assert_eq!(s.head(), head);
+        assert_eq!(prepared["partial_retry"]["task"], "t2");
+        let evidence = prepared["resume_pending"]["evidence"].as_str().unwrap();
+        let archive: Value =
+            serde_json::from_slice(&fs::read(dir.join(evidence)).unwrap()).unwrap();
+        assert_eq!(archive["partial_work"], prepared["partial_retry"]);
+        let snap = PathBuf::from(
+            prepared["partial_retry"]["snapshot"]["export"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            fs::read_to_string(snap.join("src/two.txt")).unwrap(),
+            "partial-tracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(snap.join("src/two.txt.extra")).unwrap(),
+            "partial-new\n"
+        );
+        let out = s.lmloop(&["fixture-resume", "r1"], None);
+        assert_eq!(
+            code(&out),
+            0,
+            "{at}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let complete = s.status("r1")["run"].clone();
+        assert_eq!(complete["next_task"], 2);
+        assert_eq!(complete["done"][0], failed["done"][0]);
+        assert!(complete.get("resume_pending").is_none());
+        assert!(complete.get("partial_retry").is_none());
+        assert_eq!(
+            fs::read_dir(dir.join("failed-attempts")).unwrap().count(),
+            1
+        );
+        assert!(!dir.join("PAUSE").exists());
+        assert_eq!(
+            fs::read_to_string(s.repo().join("src/two.txt")).unwrap(),
+            "partial-tracked\ncontinued\n"
+        );
+        assert_eq!(s.git(&["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn failed_partial_retry_refuses_oversized_export_with_diagnostic_and_no_state_changes() {
+    let s = Scratch::new("retry-bound");
+    let second = format!("partial|src/two.txt|{}", s.0.join("attempted").display());
+    let m = s.manifest(&[("t1", "ok|src/one.txt|1"), ("t2", &second)], 30);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    policy["tasks"][1]["scopes"] = json!(["src"]);
+    fs::write(&m, policy.to_string()).unwrap();
+    assert_eq!(code(&s.run("r1", &m, None)), 10);
+    for n in 0..5001 {
+        fs::write(s.repo().join(format!("src/extra-{n}")), "x").unwrap();
+    }
+    let dir = s.run_dir("r1");
+    s.control("r1", "PAUSE");
+    let state = fs::read(dir.join("run.json")).unwrap();
+    let events = fs::read(dir.join("events.jsonl")).unwrap();
+    let head = s.head();
+    let out = s.lmloop(&["fixture-resume", "r1"], None);
+    assert_eq!(code(&out), 8, "{}", String::from_utf8_lossy(&out.stderr));
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        message.contains("diagnostic snapshot retained at"),
+        "{message}"
+    );
+    assert_eq!(fs::read(dir.join("run.json")).unwrap(), state);
+    assert_eq!(fs::read(dir.join("events.jsonl")).unwrap(), events);
+    assert_eq!(s.head(), head);
+    assert!(dir.join("PAUSE").exists());
+    assert!(!dir.join("failed-attempts").exists());
+    assert_eq!(
+        fs::read_to_string(s.repo().join("src/two.txt")).unwrap(),
+        "partial-tracked\n"
+    );
+}
+
+#[test]
 fn failed_resume_refuses_dirty_moved_and_unsafe_evidence_without_changing_history() {
-    for case in ["dirty", "moved", "intent", "archive", "watchdog"] {
+    for case in [
+        "dirty", "moved", "branch", "staged", "hidden", "lock", "symlink", "intent", "archive",
+        "watchdog",
+    ] {
         let s = Scratch::new(&format!("failed-refuse-{case}"));
         let fifth = format!("once|src/two.txt|{}", s.0.join("attempted").display());
         let m = s.manifest(&[("t1", "ok|src/one.txt|1"), ("t2", &fifth)], 30);
@@ -301,6 +487,25 @@ fn failed_resume_refuses_dirty_moved_and_unsafe_evidence_without_changing_histor
         let dir = s.run_dir("r1");
         match case {
             "dirty" => fs::write(s.repo().join("README"), "keep dirty").unwrap(),
+            "branch" => {
+                let mut st = s.status("r1")["run"].clone();
+                st["worktree"] = json!({"path": s.repo(), "branch": "main", "base_ref": "refs/heads/main", "base_head": s.head()});
+                fs::write(dir.join("run.json"), st.to_string()).unwrap();
+                s.git(&["checkout", "-qb", "other"]);
+            }
+            "staged" => {
+                fs::write(s.repo().join("src/two.txt"), "staged").unwrap();
+                s.git(&["add", "src/two.txt"]);
+            }
+            "hidden" => {
+                s.git(&["update-index", "--assume-unchanged", "README"]);
+            }
+            "lock" => {
+                fs::write(s.repo().join(".git/index.lock"), "held").unwrap();
+            }
+            "symlink" => {
+                std::os::unix::fs::symlink("../README", s.repo().join("src/two.txt")).unwrap();
+            }
             "moved" => {
                 s.git(&["commit", "--allow-empty", "-qm", "outside change"]);
             }
@@ -1569,7 +1774,9 @@ fn a_pilot_stops_at_the_first_failure_and_launches_nothing_later() {
     let ev = s.events("p1");
     assert!(task_kinds(&ev, "t3").is_empty(), "no t3 event");
     assert_eq!(kinds(&ev).last(), Some(&"task_failed"));
-    assert_eq!(code(&s.lmloop(&["fixture-resume", "p1"], None)), 8);
+    // Partial failed task is resumable, but its unchanged bad candidate still fails the gate.
+    assert_eq!(code(&s.lmloop(&["fixture-resume", "p1"], None)), 10);
+    assert!(!s.repo().join("docs/three.txt").exists());
 
     // A repeated sessionID is refused: task one is the session task two would reuse.
     let s = Scratch::new("pilot3sid");

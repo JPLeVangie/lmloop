@@ -75,8 +75,14 @@ const WATCHDOG_FILE: &str = "watchdog.json";
 
 /// Preserve replaceable evidence before retrying. Logs keep their unique filenames and the
 /// journal remains append-only; neither needs copying. Incomplete archive files are never reused.
-fn archive_failed_attempt(dir: &Path) -> Result<String> {
+fn archive_failed_attempt(dir: &Path, partial: Option<&PartialRetry>) -> Result<String> {
     let mut evidence = serde_json::Map::new();
+    if let Some(partial) = partial {
+        evidence.insert(
+            "partial_work".into(),
+            serde_json::to_value(partial).map_err(|e| Error::new("archive", e.to_string()))?,
+        );
+    }
     for name in ["run.json", WATCHDOG_FILE, "handoff.md"] {
         let path = dir.join(name);
         if let Some(text) = state::read_bounded(&path)? {
@@ -251,6 +257,28 @@ pub struct Failure {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PartialRetry {
+    pub task: String,
+    pub snapshot: git::Snapshot,
+}
+
+// Flush the retained export before publishing its reference in failure evidence/run.json.
+fn sync_export(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(io_err(path))? {
+            sync_export(&entry.map_err(io_err(path))?.path())?;
+        }
+    } else if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::new("unsafe_path", "unsafe retry export"));
+    }
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(io_err(path))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunState {
     pub schema_version: u32,
     pub run_id: String,
@@ -260,6 +288,10 @@ pub struct RunState {
     pub done: Vec<Done>,
     pub intent: Option<Intent>,
     pub failure: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_retry: Option<PartialRetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_pending: Option<Value>,
     pub updated_at_unix: u64,
     /// Set by `pilot-run` only, never by a manifest; absent in older state means fixture.
     #[serde(default)]
@@ -1144,12 +1176,60 @@ impl<'a> Dog<'a> {
     }
 }
 
+fn retry_repo(st: &RunState, dir: &Path, retry: &PartialRetry) -> Result<Repo> {
+    let t = st
+        .policy
+        .tasks
+        .get(st.next_task)
+        .ok_or_else(|| Error::new("retry_mismatch", "retry has no remaining task"))?;
+    let scopes: Vec<&str> = t.scopes.iter().map(String::as_str).collect();
+    let expected = st
+        .done
+        .last()
+        .map(|d| d.commit.as_str())
+        .or_else(|| st.worktree.as_ref().map(|w| w.base_head.as_str()));
+    if retry.task != t.id || expected != Some(retry.snapshot.head.as_str()) {
+        return Err(Error::new(
+            "retry_mismatch",
+            "partial retry does not match task checkpoint",
+        ));
+    }
+    let repo = Repo::open_failed_retry(st.active_repo(), &retry.snapshot.head, &scopes)?;
+    let scratch = dir.join("scratch");
+    state::ensure_private_dir(&scratch, true)?;
+    let export = &retry.snapshot.export;
+    if fs::canonicalize(export).map_err(io_err(export))? != *export
+        || !export.starts_with(fs::canonicalize(&scratch).map_err(io_err(&scratch))?)
+        || repo.ref_name != retry.snapshot.ref_name
+    {
+        return Err(Error::new(
+            "retry_mismatch",
+            "partial retry export or branch changed",
+        ));
+    }
+    fingerprint(export)?;
+    repo.verify_snapshot_export(&retry.snapshot)?;
+    let current = repo.capture(&scopes, &scratch)?;
+    if current.tree != retry.snapshot.tree {
+        return Err(Error::new(
+            "retry_mismatch",
+            "partial edits changed since resume was accepted",
+        ));
+    }
+    Ok(repo)
+}
+
 fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     let policy = c.st.policy.clone();
     let t = policy.tasks[c.st.next_task].clone();
     let id = t.id.as_str();
     let active_repo = c.st.active_repo().to_path_buf();
-    let repo = match Repo::open(&active_repo) {
+    let opened = if let Some(retry) = &c.st.partial_retry {
+        retry_repo(&c.st, c.dir, retry)
+    } else {
+        Repo::open(&active_repo)
+    };
+    let repo = match opened {
         Ok(r) => r,
         Err(e) => return c.fail(id, e.kind, &e.message),
     };
@@ -1174,8 +1254,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         },
         None => None,
     };
-    let mut argv = policy.worker.argv.clone();
-    let prompt = if c.st.done.is_empty() {
+    let mut prompt = if c.st.done.is_empty() {
         t.prompt.clone()
     } else {
         format!(
@@ -1184,6 +1263,10 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             render_handoff(&c.st.done, &repo.head, &t.scopes)
         )
     };
+    if c.st.partial_retry.is_some() {
+        prompt.push_str("\n\nThis task is being retried in a fresh session. Its existing uncommitted partial edits are preserved and snapshotted. Inspect and continue that work; do not reset, clean, or discard it. Verify the complete task before finishing.\n");
+    }
+    let mut argv = policy.worker.argv.clone();
     argv.push(prompt);
     let watched = dog.is_some();
     let mut watch = |out: &[u8]| dog.as_mut().and_then(|d| d.observe(out));
@@ -1348,6 +1431,7 @@ fn finish_commit(c: &mut Ctx) -> Result<()> {
         changed: i.changed.clone(),
     });
     c.st.next_task += 1;
+    c.st.partial_retry = None;
     c.st.phase = RunPhase::Idle;
     c.save()?;
     let head =
@@ -1588,6 +1672,8 @@ fn begin(
             done: Vec::new(),
             intent: None,
             failure: None,
+            partial_retry: None,
+            resume_pending: None,
             updated_at_unix: 0,
             pilot,
             worktree: worktree_state,
@@ -1672,7 +1758,8 @@ pub fn resume_with_idle(
             .map(|d| d.commit.as_str())
             .or_else(|| st.worktree.as_ref().map(|w| w.base_head.as_str()))
     };
-    // Only resumable phases reach the journal; every refusal below writes nothing.
+    let mut partial_retry = None;
+    // Only resumable phases reach the journal; every refusal below preserves live state and Git.
     match st.phase {
         RunPhase::Complete => return Ok(Finish::Complete),
         RunPhase::Failed => {
@@ -1692,9 +1779,17 @@ pub fn resume_with_idle(
             {
                 return refuse("the failed run has no trustworthy committed checkpoint");
             }
-            let clean = Repo::open(st.active_repo())
-                .and_then(|_| Repo::verify_resettable(st.active_repo(), expected_head()));
-            if let Err(e) = clean {
+            let scopes: Vec<&str> = st.policy.tasks[st.next_task]
+                .scopes
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let checked = Repo::open_failed_retry(
+                st.active_repo(),
+                expected_head().expect("checked"),
+                &scopes,
+            );
+            if let Err(e) = &checked {
                 return refuse(&format!(
                     "cannot safely resume failed worktree ({}): {}",
                     e.kind, e.message
@@ -1724,6 +1819,65 @@ pub fn resume_with_idle(
             }
             if st.pilot && st.policy.tasks.len() <= 1 {
                 return refuse("single-task pilot is one-shot");
+            }
+            if st.resume_pending.is_some() {
+                if let Some(retry) = &st.partial_retry {
+                    if let Err(e) = retry_repo(&st, &dir, retry) {
+                        return refuse(&format!("interrupted retry cannot be recovered: {e}"));
+                    }
+                    partial_retry = Some(retry.clone());
+                } else if let Err(e) = Repo::open(st.active_repo()) {
+                    return refuse(&format!("interrupted clean retry changed: {e}"));
+                }
+            } else {
+                match Repo::open(st.active_repo()) {
+                    Ok(_) => {}
+                    Err(e) if e.kind == "git_dirty" => {
+                        let repo = checked.expect("checked above");
+                        let scratch = dir.join("scratch");
+                        state::ensure_private_dir(&scratch, false)?;
+                        let snapshot = match repo.capture(&scopes, &scratch) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return refuse(&format!(
+                                    "partial work cannot be snapshotted ({}): {}",
+                                    e.kind, e.message
+                                ));
+                            }
+                        };
+                        // Bound/validate before syncing. Snapshot is evidence, not a successful task.
+                        if let Err(e) = fingerprint(&snapshot.export)
+                            .and_then(|_| repo.verify_snapshot_export(&snapshot))
+                        {
+                            return Ok(Finish::NeedsReconciliation(format!(
+                                "run {run_id}: partial snapshot validation failed ({}): {}; worktree, controls and run state were not changed; diagnostic snapshot retained at {}",
+                                e.kind,
+                                e.message,
+                                snapshot.export.display()
+                            )));
+                        }
+                        sync_export(&snapshot.export)?;
+                        for p in [
+                            snapshot.export.parent().expect("snapshot parent"),
+                            &scratch,
+                            &dir,
+                        ] {
+                            File::open(p)
+                                .and_then(|f| f.sync_all())
+                                .map_err(io_err(p))?;
+                        }
+                        partial_retry = Some(PartialRetry {
+                            task: st.policy.tasks[st.next_task].id.clone(),
+                            snapshot,
+                        });
+                    }
+                    Err(e) => {
+                        return refuse(&format!(
+                            "unsafe retry baseline ({}): {}",
+                            e.kind, e.message
+                        ));
+                    }
+                }
             }
         }
         RunPhase::Stopped => {
@@ -1818,18 +1972,35 @@ pub fn resume_with_idle(
             )?;
         }
         RunPhase::Failed => {
-            let archive = archive_failed_attempt(&dir)?;
-            let previous_idle = c.st.policy.worker.watchdog.as_ref().map(|w| w.idle_secs);
-            let retry = json!({ "from": "failed", "next_task": c.st.next_task,
-                "evidence": archive, "previous_idle_secs": previous_idle, "idle_secs": idle_secs.or(previous_idle) });
+            let retry = if let Some(pending) = c.st.resume_pending.clone() {
+                pending
+            } else {
+                let archive = archive_failed_attempt(&dir, partial_retry.as_ref())?;
+                let previous_idle = c.st.policy.worker.watchdog.as_ref().map(|w| w.idle_secs);
+                let retry = json!({ "from": "failed", "next_task": c.st.next_task,
+                    "evidence": archive, "previous_idle_secs": previous_idle, "idle_secs": idle_secs.or(previous_idle) });
+                c.st.partial_retry = partial_retry;
+                c.st.resume_pending = Some(retry.clone());
+                c.save()?; // durable intent and snapshot before controls or events change
+                retry
+            };
+            crash_point("retry_prepared");
+            // Recovery may repeat audit events with the same evidence ID, never task execution.
             c.emit("run_resume_requested", None, retry.clone())?;
-            if let (Some(w), Some(idle)) = (&mut c.st.policy.worker.watchdog, idle_secs) {
+            archive_controls(&dir, &["PAUSE", "STOP", "STOP-NOW"])?;
+            crash_point("retry_controls");
+            c.emit("run_resumed", None, retry.clone())?;
+            crash_point("retry_event");
+            if let (Some(w), Some(idle)) = (
+                &mut c.st.policy.worker.watchdog,
+                retry["idle_secs"].as_u64(),
+            ) {
                 w.idle_secs = idle;
             }
             c.st.phase = RunPhase::Idle;
             c.st.failure = None;
+            c.st.resume_pending = None;
             c.save()?;
-            c.emit("run_resumed", None, retry)?;
         }
         RunPhase::Committing => {
             let i =
