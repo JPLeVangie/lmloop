@@ -126,8 +126,11 @@ struct FixtureRunArgs {
 
 #[derive(Args)]
 struct FixtureResumeArgs {
-    /// Existing fixture run id
+    /// Existing run id
     run_id: String,
+    /// Explicit worker idle watchdog override for a failed run (1-3600 seconds).
+    #[arg(long)]
+    idle_secs: Option<u64>,
 }
 
 #[derive(Args)]
@@ -256,7 +259,10 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
         Cmd::FixtureResume(a) | Cmd::Resume(a) => {
             let store = Store::new(&state::resolve_root(cli.state_root)?);
             match state::validate_run_id(&a.run_id) {
-                Ok(id) => finish(&id, serial::resume(&store, &id)?),
+                Ok(id) => finish(
+                    &id,
+                    serial::resume_with_idle(&store, &id, a.idle_secs, || {})?,
+                ),
                 Err(m) => Ok(usage_error(&m)),
             }
         }

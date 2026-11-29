@@ -684,7 +684,15 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             Worker | Gate => Available::no(
                 "the owner was lost mid-task and the worktree may hold unverified work; needs manual reconciliation",
             ),
-            Failed => Available::no("terminal; the worktree is preserved for inspection"),
+            Failed
+                if st.next_task < st.policy.tasks.len()
+                    && (!st.pilot || st.policy.tasks.len() > 1) =>
+            {
+                Available::yes(
+                    "request retry in the same run; checkpoint, branch, progress and ownership are checked on request and unsafe work is refused",
+                )
+            }
+            Failed => Available::no("terminal; this run is one-shot or has no remaining tasks"),
             Complete => Available::no("already complete"),
         }
     };

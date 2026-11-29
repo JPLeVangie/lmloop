@@ -9,6 +9,8 @@ ev() { printf '{"type":"%s","sessionID":"%s","part":{"reason":"%s"}}\n' "$1" "$s
 write() { mkdir -p "$(dirname "$path")" && printf '%s\n' "$content" > "$path"; }
 case "$mode" in
   ok)        ev step_start ""; write; ev tool_use ""; ev step_finish stop ;;
+  # Outside-checkout sentinel makes the first attempt fail cleanly; retry gets a fresh session.
+  once)      ev step_start ""; if [ ! -f "$content" ]; then : > "$content"; exit 1; fi; write; ev step_finish stop ;;
   samesid)   sid=ses_fixed; ev step_start ""; write; ev step_finish stop ;;
   nostop)    ev step_start ""; write; ev step_finish tool-calls ;;
   nosession) write; printf '{"type":"step_finish","part":{"reason":"stop"}}\n' ;;

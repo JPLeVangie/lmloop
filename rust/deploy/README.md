@@ -1,4 +1,10 @@
-# Rust preview: user-systemd packaging (lm-1x4)
+# Rust user-systemd packaging (lm-1x4)
+
+**Current deployment:** Rust runs from an immutable release through `lmloop-rust-web` and `lmloop-rust-edge`. A deployment drop-in enables browser launch; the base unit alone does not. The scratch-only rollout notes below record earlier checkpoints.
+
+## Resume a settled failed run
+
+Use `~/lmloop-rust/current/rust/target/release/lmloop --state-root ~/.local/state/lmloop-rust resume RUN_ID --idle-secs 600` to retry a failed multi-task run with an explicit idle limit. Browser/operator resume keeps the saved limit. Both paths check ownership and the clean recorded checkpoint before retrying; dirty, moved or ambiguous work is refused. Failure snapshots are archived before live state changes; incomplete archives retain `.pending`. An archival or journal I/O failure can retain evidence without completing resume: inspect `run.json` before retrying. Logs and earlier events are preserved; no merge or deploy occurs.
 
 Two user units, `lmloop-rust-web` (Rust backend, 127.0.0.1) and `lmloop-rust-edge`
 (OIDC edge, 127.0.0.1), run from an immutable release. Both bind loopback only and
@@ -88,7 +94,7 @@ run](../README.md#native-pilot-run), [Basic TUI](../README.md#basic-tui),
 - Launch goes through the edge's authenticated browser session. Nothing else can start a run. (A direct call to the backend uses Basic auth instead.)
 - `202` means the run was published. `504` means the outcome is uncertain. Check the run list. Nothing retries automatically.
 - STOP-NOW takes effect immediately, except while a commit is being published.
-- Failed or stopped edits are kept. There is no resume, merge or deploy.
+- Failed edits are kept. Multi-task pilot runs can resume after a settled task failure under the same run ID; single-task pilots remain launch-only. No merge or deploy is performed.
 - One run slot per server process. Separately, an advisory, nonblocking lock (`lmloop-checkout.lock` in the worktree's own Git directory) excludes a second run on the same Git worktree across Rust processes and state roots. Linked worktrees have separate Git directories, so they are independent.
 - A busy checkout returns a typed `409` (`busy`) before launch, with no run directory created. A standalone resume that may write also returns `409` when the checkout is held. The run's own lease metadata may still be updated on a busy resume.
 - The lock file is never unlinked or truncated, and a symlinked or hard-linked one is refused.

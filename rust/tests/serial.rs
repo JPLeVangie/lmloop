@@ -168,6 +168,166 @@ fn kinds(events: &[Value]) -> Vec<&str> {
 }
 
 #[test]
+fn failed_six_task_pilot_resumes_same_identity_and_preserves_evidence() {
+    let s = Scratch::new("failed-resume-six");
+    let sentinel = s.0.join("attempted");
+    let fifth = format!("once|src/five.txt|{}", sentinel.display());
+    let m = s.manifest(
+        &[
+            ("t1", "ok|src/one.txt|1"),
+            ("t2", "ok|src/two.txt|2"),
+            ("t3", "ok|src/three.txt|3"),
+            ("t4", "ok|src/four.txt|4"),
+            ("t5", &fifth),
+            ("t6", "ok|src/six.txt|6"),
+        ],
+        30,
+    );
+    let progress = s.0.join("progress");
+    fs::write(&progress, "").unwrap();
+    private(&progress);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    policy["worker"]["watchdog"] =
+        json!({"progress_file": progress, "startup_secs": 300, "idle_secs": 300});
+    fs::create_dir(s.0.join("worktrees")).unwrap();
+    chmod(&s.0.join("worktrees"), 0o700);
+    policy["worktree"] = json!({"root": s.0.join("worktrees"), "branch_prefix": "lmloop"});
+    fs::write(&m, policy.to_string()).unwrap();
+    let out = s.lmloop(
+        &["pilot-run", "r1", "--manifest", m.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code(&out), 10, "{}", String::from_utf8_lossy(&out.stderr));
+    let before = s.status("r1")["run"].clone();
+    assert_eq!(before["next_task"], 4);
+    let dir = s.run_dir("r1");
+    let original = fs::read_to_string(dir.join("run.json")).unwrap();
+    let watchdog = fs::read_to_string(dir.join("watchdog.json")).unwrap();
+    let events = fs::read(dir.join("events.jsonl")).unwrap();
+    let logs: Vec<_> = fs::read_dir(dir.join("logs"))
+        .unwrap()
+        .map(|e| {
+            let p = e.unwrap().path();
+            let b = fs::read(&p).unwrap();
+            (p, b)
+        })
+        .collect();
+    for idle in ["0", "3601"] {
+        assert_eq!(
+            code(&s.lmloop(&["resume", "r1", "--idle-secs", idle], None)),
+            2
+        );
+        assert_eq!(fs::read_to_string(dir.join("run.json")).unwrap(), original);
+    }
+    // A second failed attempt must preserve both snapshots rather than overwrite the first.
+    fs::remove_file(&sentinel).unwrap();
+    assert_eq!(code(&s.lmloop(&["resume", "r1"], None)), 10);
+    assert_eq!(
+        fs::read_dir(dir.join("failed-attempts")).unwrap().count(),
+        1
+    );
+    let out = s.lmloop(&["resume", "r1", "--idle-secs", "600"], None);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        fs::read_dir(dir.join("failed-attempts")).unwrap().count(),
+        2
+    );
+    let after = s.status("r1")["run"].clone();
+    assert_eq!(after["phase"], "complete");
+    assert_eq!(after["run_id"], "r1");
+    assert_eq!(after["worktree"], before["worktree"]);
+    assert_eq!(after["policy"]["tasks"], before["policy"]["tasks"]);
+    assert_eq!(after["done"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        &after["done"].as_array().unwrap()[..4],
+        before["done"].as_array().unwrap()
+    );
+    assert_eq!(after["policy"]["worker"]["watchdog"]["idle_secs"], 600);
+    assert!(
+        fs::read(dir.join("events.jsonl"))
+            .unwrap()
+            .starts_with(&events)
+    );
+    for (p, b) in logs {
+        assert_eq!(fs::read(p).unwrap(), b);
+    }
+    for entry in fs::read_dir(dir.join("failed-attempts")).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(path.extension().unwrap(), "json");
+        let _: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    }
+    let ev = s.events("r1");
+    let requested = ev
+        .iter()
+        .find(|e| e["kind"] == "run_resume_requested")
+        .unwrap();
+    let resumed = ev.iter().find(|e| e["kind"] == "run_resumed").unwrap();
+    assert!(requested["seq"].as_u64().unwrap() < resumed["seq"].as_u64().unwrap());
+    assert_eq!(requested["data"], resumed["data"]);
+    assert_eq!(resumed["data"]["previous_idle_secs"], 300);
+    let archive: Value = serde_json::from_slice(
+        &fs::read(dir.join(resumed["data"]["evidence"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(archive["run.json"], original);
+    assert_eq!(archive["watchdog.json"], watchdog);
+    let tasks: Vec<_> = ev
+        .iter()
+        .filter(|e| e["kind"] == "task_started")
+        .map(|e| e["task"].clone())
+        .collect();
+    assert_eq!(
+        tasks,
+        vec![
+            json!("t1"),
+            json!("t2"),
+            json!("t3"),
+            json!("t4"),
+            json!("t5"),
+            json!("t5"),
+            json!("t5"),
+            json!("t6")
+        ]
+    );
+}
+
+#[test]
+fn failed_resume_refuses_dirty_moved_and_unsafe_evidence_without_changing_history() {
+    for case in ["dirty", "moved", "intent", "archive", "watchdog"] {
+        let s = Scratch::new(&format!("failed-refuse-{case}"));
+        let fifth = format!("once|src/two.txt|{}", s.0.join("attempted").display());
+        let m = s.manifest(&[("t1", "ok|src/one.txt|1"), ("t2", &fifth)], 30);
+        assert_eq!(code(&s.run("r1", &m, None)), 10);
+        let dir = s.run_dir("r1");
+        match case {
+            "dirty" => fs::write(s.repo().join("README"), "keep dirty").unwrap(),
+            "moved" => {
+                s.git(&["commit", "--allow-empty", "-qm", "outside change"]);
+            }
+            "intent" => {
+                let mut st = s.status("r1")["run"].clone();
+                st["intent"] = json!({"task":"t2", "session_id":"ses_x", "head":s.head(), "tree":s.git(&["rev-parse","HEAD^{tree}"]), "commit":s.head(), "ref_name":"refs/heads/main", "gate_log":"logs/x", "changed":[]});
+                fs::write(dir.join("run.json"), st.to_string()).unwrap();
+            }
+            "archive" => std::os::unix::fs::symlink(&s.0, dir.join("failed-attempts")).unwrap(),
+            "watchdog" => {
+                fs::write(s.0.join("watchdog"), "keep").unwrap();
+                std::os::unix::fs::symlink(s.0.join("watchdog"), dir.join("watchdog.json"))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let st = fs::read(dir.join("run.json")).unwrap();
+        let ev = fs::read(dir.join("events.jsonl")).unwrap();
+        let head = s.head();
+        assert_ne!(code(&s.lmloop(&["resume", "r1"], None)), 0, "{case}");
+        assert_eq!(fs::read(dir.join("run.json")).unwrap(), st, "{case}");
+        assert_eq!(fs::read(dir.join("events.jsonl")).unwrap(), ev, "{case}");
+        assert_eq!(s.head(), head, "{case}");
+    }
+}
+
+#[test]
 fn two_fresh_tasks_commit_exact_head_serially() {
     let s = Scratch::new("two");
     let base = s.head();
@@ -260,7 +420,7 @@ fn gate_failure_commits_nothing_and_preserves_work() {
     assert_eq!(st["run"]["phase"], "failed");
     assert_eq!(st["run"]["failure"]["reason"], "gate_failed");
     assert_eq!(st["run"]["next_task"], 0);
-    // A failed run is not resumable without a human.
+    // Failed fixture runs may now resume; this single-task pilot remains one-shot.
     assert_eq!(code(&s.lmloop(&["fixture-resume", "r1"], None)), 8);
     assert_eq!(s.head(), base);
 }
@@ -972,9 +1132,15 @@ fn a_bad_complete_record_is_refused_with_the_log_controls_and_state_untouched() 
 
 #[test]
 fn only_resumable_phases_are_repaired_and_unsafe_artifacts_are_refused() {
-    // A failed run is refused (exit 8) before the journal is looked at.
+    // A failed run must be refused before an invalid/torn journal is touched.
     let s = Scratch::new("torn-failed");
-    let m = s.manifest(&[("t1", "ok|src/one.txt|FAIL here")], 30);
+    let m = s.manifest(
+        &[
+            ("t1", "ok|src/one.txt|FAIL here"),
+            ("t2", "ok|src/two.txt|done"),
+        ],
+        30,
+    );
     assert_eq!(code(&s.run("r1", &m, None)), 10);
     append_bytes(&log_path(&s), b"torn");
     let log = fs::read(log_path(&s)).unwrap();

@@ -72,6 +72,46 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 /// than that, and a truncated stream is still refused, never read as partial evidence.
 const WORKER_STREAM_BYTES: usize = 8 << 20;
 const WATCHDOG_FILE: &str = "watchdog.json";
+
+/// Preserve replaceable evidence before retrying. Logs keep their unique filenames and the
+/// journal remains append-only; neither needs copying. Incomplete archive files are never reused.
+fn archive_failed_attempt(dir: &Path) -> Result<String> {
+    let mut evidence = serde_json::Map::new();
+    for name in ["run.json", WATCHDOG_FILE, "handoff.md"] {
+        let path = dir.join(name);
+        if let Some(text) = state::read_bounded(&path)? {
+            if fs::symlink_metadata(&path).map_err(io_err(&path))?.nlink() != 1 {
+                return Err(Error::new("unsafe_path", "linked failure evidence"));
+            }
+            evidence.insert(name.into(), Value::String(text));
+        }
+    }
+    let archive = dir.join("failed-attempts");
+    state::ensure_private_dir(&archive, false)?;
+    let name = format!("{}-{}.json", state::now_nanos(), std::process::id());
+    let body = serde_json::to_vec(&evidence).map_err(|e| Error::new("archive", e.to_string()))?;
+    let path = archive.join(format!("{name}.pending"));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(io_err(&path))?;
+    out.write_all(&body)
+        .and_then(|_| out.sync_all())
+        .map_err(io_err(&path))?;
+    // Exclusive publication: incomplete writes retain .pending and never look like complete JSON.
+    let published = archive.join(&name);
+    fs::hard_link(&path, &published).map_err(io_err(&published))?;
+    fs::remove_file(&path).map_err(io_err(&path))?;
+    for parent in [&archive, &dir.to_path_buf()] {
+        File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(io_err(parent))?;
+    }
+    Ok(format!("failed-attempts/{name}"))
+}
 const WATCH_WRITE_EVERY: Duration = Duration::from_secs(1);
 const MAX_TOOL_LINE: usize = 1 << 20;
 /// The advisory scoped-file fingerprint runs on the supervising thread, so it is tiny: a few
@@ -1567,6 +1607,21 @@ pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
 /// checkout guard, state checks, optional stopped-worktree reset, and journal recovery have
 /// all succeeded — right before `drive` begins executing tasks.
 pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -> Result<Finish> {
+    resume_with_idle(store, run_id, None, on_ready)
+}
+
+/// Only the worker idle limit may be changed; the previous policy is retained in failure evidence.
+pub fn resume_with_idle(
+    store: &Store,
+    run_id: &str,
+    idle_secs: Option<u64>,
+    on_ready: impl FnOnce(),
+) -> Result<Finish> {
+    if idle_secs.is_some_and(|n| n == 0 || n > MAX_TIMEOUT_SECS) {
+        return Ok(Finish::Usage(format!(
+            "idle-secs must be 1-{MAX_TIMEOUT_SECS}"
+        )));
+    }
     let Some(dir) = store.run_dir(run_id, false)? else {
         return Ok(Finish::NoRun);
     };
@@ -1577,11 +1632,21 @@ pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -
     let Some(st) = read_state(&dir, run_id)? else {
         return Ok(Finish::NoRun);
     };
-    // Only a resume that may go on to write takes the checkout; complete/failed/lost runs stay
+    if idle_secs.is_some() && (st.phase != RunPhase::Failed || st.policy.worker.watchdog.is_none())
+    {
+        return Ok(Finish::Usage(
+            "idle-secs requires a failed run with a worker watchdog".into(),
+        ));
+    }
+    // Only a resume that may go on to write takes the checkout; complete/lost runs stay
     // read-only refusals even while another process holds it.
     let _checkout = if matches!(
         st.phase,
-        RunPhase::Paused | RunPhase::Stopped | RunPhase::Idle | RunPhase::Committing
+        RunPhase::Paused
+            | RunPhase::Stopped
+            | RunPhase::Idle
+            | RunPhase::Committing
+            | RunPhase::Failed
     ) {
         match checkout(st.active_repo())? {
             Ok(Some(g)) => Some(g),
@@ -1610,7 +1675,57 @@ pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -
     // Only resumable phases reach the journal; every refusal below writes nothing.
     match st.phase {
         RunPhase::Complete => return Ok(Finish::Complete),
-        RunPhase::Failed => return refuse("the run already failed (its worktree is preserved)"),
+        RunPhase::Failed => {
+            if st.next_task >= st.policy.tasks.len() {
+                return refuse("the run failed with no remaining tasks");
+            }
+            if st.intent.is_some() {
+                return refuse("the failed run has an unresolved commit intent");
+            }
+            if expected_head().is_none()
+                || st.done.len() != st.next_task
+                || st
+                    .done
+                    .iter()
+                    .zip(&st.policy.tasks)
+                    .any(|(d, t)| d.task != t.id)
+            {
+                return refuse("the failed run has no trustworthy committed checkpoint");
+            }
+            let clean = Repo::open(st.active_repo())
+                .and_then(|_| Repo::verify_resettable(st.active_repo(), expected_head()));
+            if let Err(e) = clean {
+                return refuse(&format!(
+                    "cannot safely resume failed worktree ({}): {}",
+                    e.kind, e.message
+                ));
+            }
+            if let Some(w) = &st.worktree {
+                let expected_ref = format!("refs/heads/{}", w.branch);
+                if git(st.active_repo(), &["symbolic-ref", "-q", "HEAD"])
+                    .ok()
+                    .as_deref()
+                    != Some(expected_ref.as_str())
+                {
+                    return refuse("the failed worktree is on another branch");
+                }
+            }
+            if let Some(w) = &st.policy.worker.watchdog {
+                let progress = match w.writer_gid {
+                    Some(gid) => Progress::open_shared(&w.progress_file, st.active_repo(), gid),
+                    None => Progress::open(&w.progress_file, st.active_repo()),
+                };
+                if let Err(e) = progress {
+                    return refuse(&format!(
+                        "worker progress is unusable ({}): {}",
+                        e.kind, e.message
+                    ));
+                }
+            }
+            if st.pilot && st.policy.tasks.len() <= 1 {
+                return refuse("single-task pilot is one-shot");
+            }
+        }
         RunPhase::Stopped => {
             if st.next_task >= st.policy.tasks.len() {
                 return refuse("the run was stopped with no remaining tasks");
@@ -1701,6 +1816,20 @@ pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -
                     "discarded_worktree": discarded,
                 }),
             )?;
+        }
+        RunPhase::Failed => {
+            let archive = archive_failed_attempt(&dir)?;
+            let previous_idle = c.st.policy.worker.watchdog.as_ref().map(|w| w.idle_secs);
+            let retry = json!({ "from": "failed", "next_task": c.st.next_task,
+                "evidence": archive, "previous_idle_secs": previous_idle, "idle_secs": idle_secs.or(previous_idle) });
+            c.emit("run_resume_requested", None, retry.clone())?;
+            if let (Some(w), Some(idle)) = (&mut c.st.policy.worker.watchdog, idle_secs) {
+                w.idle_secs = idle;
+            }
+            c.st.phase = RunPhase::Idle;
+            c.st.failure = None;
+            c.save()?;
+            c.emit("run_resumed", None, retry)?;
         }
         RunPhase::Committing => {
             let i =
