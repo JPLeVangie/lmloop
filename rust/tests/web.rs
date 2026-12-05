@@ -1537,7 +1537,16 @@ fn assert_spent(a: &str, s: &Scratch, runs: usize, reason: &str) {
         (p["eligible"].as_bool(), p["reason"].as_str()),
         (Some(false), Some(reason))
     );
-    let r = launch_demo(a, p["revision"].as_str().unwrap());
+    // Complete is saved before the engine releases its checkout guard.
+    let started = std::time::Instant::now();
+    let r = loop {
+        let r = launch_demo(a, p["revision"].as_str().unwrap());
+        assert_eq!(s.run_count(), runs, "a refused launch published a run");
+        if r.kind() != "busy" || started.elapsed() > Duration::from_secs(5) {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(
         (r.status, r.kind().as_str()),
         (409, "ineligible"),

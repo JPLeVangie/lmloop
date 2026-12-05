@@ -44,6 +44,37 @@ pub fn parse(bytes: &[u8]) -> Result<&str, &'static str> {
 /// or hardlink is accepted, and opening never blocks. `Ok(None)` means the file is absent.
 /// `private` additionally demands mode 0600 (engine-owned files).
 pub fn read_in(dir: &Path, name: &str, private: bool) -> Result<Option<Vec<u8>>, &'static str> {
+    read_in_cap(dir, name, private, MAX_PLAN_BYTES)
+}
+
+pub const MAX_FINDINGS_BYTES: usize = 4096;
+
+/// Retained loop findings: UTF-8, non-empty after trimming, at most 4 KiB raw, no controls but
+/// tab/newline. Returns the trimmed text; the whole file is rejected otherwise.
+pub fn parse_findings(bytes: &[u8]) -> Result<&str, &'static str> {
+    if bytes.len() > MAX_FINDINGS_BYTES {
+        return Err("oversize");
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "not_utf8")?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("control_characters");
+    }
+    match text.trim() {
+        "" => Err("empty"),
+        t => Ok(t),
+    }
+}
+
+/// `read_in` with an explicit byte cap (reads at most `cap + 1` bytes).
+pub fn read_in_cap(
+    dir: &Path,
+    name: &str,
+    private: bool,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, &'static str> {
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };
     let pinned = std::fs::OpenOptions::new()
@@ -82,7 +113,7 @@ pub fn read_in(dir: &Path, name: &str, private: bool) -> Result<Option<Vec<u8>>,
         return Err("unsafe_file");
     }
     let mut buf = Vec::new();
-    file.take(MAX_PLAN_BYTES as u64 + 1)
+    file.take(cap as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|_| "unsafe_file")?;
     Ok(Some(buf))

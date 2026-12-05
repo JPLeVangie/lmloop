@@ -1111,6 +1111,8 @@ mod tests {
             owner_lost: false,
             tasks_done: done,
             tasks_total: 2,
+            sessions_started: None,
+            max_sessions: None,
             failure: failure.map(Into::into),
             pending_controls: ctl.iter().map(|c| c.to_string()).collect(),
             problem: None,

@@ -30,6 +30,38 @@ fn valid_session(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Valid IDs observed from complete JSON lines, even when the stream is otherwise unusable.
+/// The caller supplies a small durable bound; overflow must fail closed rather than forgetting an
+/// observed ID that a later clean worker could reuse.
+pub fn observed_session_ids(
+    stdout: &[u8],
+    maximum: usize,
+) -> std::result::Result<Vec<String>, &'static str> {
+    let mut ids = Vec::new();
+    for line in stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = v
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|id| valid_session(id))
+        else {
+            continue;
+        };
+        if !ids.iter().any(|seen| seen == id) {
+            if ids.len() == maximum {
+                return Err("too many valid session IDs");
+            }
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
 /// `Err` carries the reason the stream is not acceptable evidence of a clean stop.
 pub fn parse(stdout: &str) -> std::result::Result<Summary, String> {
     let mut session: Option<String> = None;

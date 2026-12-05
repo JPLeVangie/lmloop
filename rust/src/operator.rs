@@ -139,6 +139,11 @@ pub struct RunSummary {
     pub owner_lost: bool,
     pub tasks_done: usize,
     pub tasks_total: usize,
+    /// Objective loop only: sessions started and the budget (`tasks_total` repeats the budget).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_started: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
     pub failure: Option<String>,
     /// Control files waiting for the owner: PAUSE, STOP, STOP-NOW.
     pub pending_controls: Vec<String>,
@@ -359,7 +364,9 @@ impl Operator {
         let (tasks, complete, evidence, branch) = match &ins.loaded {
             Loaded::Serial(st) => (
                 tasks(st),
-                st.phase == RunPhase::Complete && st.done.len() == st.policy.tasks.len(),
+                st.phase == RunPhase::Complete
+                    && st.policy.loop_.is_none()
+                    && st.done.len() == st.policy.tasks.len(),
                 if st.pilot {
                     PILOT_EVIDENCE
                 } else {
@@ -680,7 +687,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     } else {
         match phase {
             Paused => Available::yes("continues from the persisted manifest"),
-            Stopped if st.next_task < st.policy.tasks.len() => Available::yes(
+            Stopped if st.has_remaining() => Available::yes(
                 "keeps the interrupted task's uncommitted work, snapshots it and continues it in a fresh session; unsafe or out-of-scope work is refused",
             ),
             Stopped => Available::no("stopped with no remaining tasks"),
@@ -692,8 +699,8 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
                 "the owner was lost mid-task and the worktree may hold unverified work; needs manual reconciliation",
             ),
             Failed
-                if st.next_task < st.policy.tasks.len()
-                    && (!st.pilot || st.policy.tasks.len() > 1) =>
+                if st.has_remaining()
+                    && (!st.pilot || st.policy.loop_.is_some() || st.policy.tasks.len() > 1) =>
             {
                 Available::yes(
                     "request retry in the same run; checkpoint, branch, progress and ownership are checked on request and unsafe work is refused",
@@ -712,7 +719,11 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     };
     let approve = if let Some(b) = blocked {
         Available::no(b)
-    } else if phase != Complete || st.done.len() != st.policy.tasks.len() || st.failure.is_some() {
+    } else if phase != Complete
+        || st.policy.loop_.is_some()
+        || st.done.len() != st.policy.tasks.len()
+        || st.failure.is_some()
+    {
         Available::no("run is not complete: approval needs every task committed")
     } else {
         Available::yes(if st.pilot {
@@ -731,7 +742,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     // Single-task pilots have no task boundary to pause or stop at; multi-task pilots allow
     // graceful task-boundary PAUSE/STOP, and any stopped/paused run can be resumed.
     let single_task_pilot = |a: Available| {
-        if st.pilot && st.policy.tasks.len() <= 1 && a.available {
+        if st.pilot && st.policy.loop_.is_none() && st.policy.tasks.len() <= 1 && a.available {
             Available::no(
                 "single-task pilot run: no task boundary to pause or stop at; Stop now interrupts it",
             )
@@ -813,6 +824,8 @@ fn invalid_summary(id: &str, e: &Error) -> RunSummary {
         owner_lost: false,
         tasks_done: 0,
         tasks_total: 0,
+        sessions_started: None,
+        max_sessions: None,
         failure: None,
         pending_controls: Vec::new(),
         problem: Some(clean(&e.to_string(), false)),
@@ -875,7 +888,7 @@ fn summarize(id: &str, dir: &Path, ins: &Inspected) -> RunSummary {
                 },
                 snake(&st.phase),
                 st.done.len(),
-                st.policy.tasks.len(),
+                st.policy.task_count(),
                 st.failure
                     .as_ref()
                     .map(|f| clean(&format!("{}: {} ({})", f.task, f.reason, f.detail), false)),
@@ -905,6 +918,14 @@ fn summarize(id: &str, dir: &Path, ins: &Inspected) -> RunSummary {
         owner_lost: ins.owner_lost,
         tasks_done: done,
         tasks_total: total,
+        sessions_started: match &ins.loaded {
+            Loaded::Serial(st) => st.loop_state.as_ref().map(|l| l.sessions_started),
+            Loaded::Diagnostic(_) => None,
+        },
+        max_sessions: match &ins.loaded {
+            Loaded::Serial(st) => st.policy.loop_.as_ref().map(|l| l.max_sessions),
+            Loaded::Diagnostic(_) => None,
+        },
         failure,
         pending_controls: ins.pending.clone(),
         problem: None,
@@ -1420,6 +1441,7 @@ mod tests {
                     worktree: None,
                     objective: None,
                     plan: None,
+                    loop_: None,
                 },
                 phase: RunPhase::Idle,
                 next_task: 0,
@@ -1432,6 +1454,7 @@ mod tests {
                 pilot: true,
                 worktree: None,
                 plan: None,
+                loop_state: None,
             })
         };
         let one = actions(&mk(1), true, &[], false);

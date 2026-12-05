@@ -1,0 +1,561 @@
+//! lm-1x4.8.8: bounded objective loop (real git, disposable fake worker, no model).
+//! Worker `$1`=plan path, `$2`=findings path, last arg=prompt. Session N saves the prompt to
+//! `prompt.N`, then sources `act.N` (if any); `sid.N` overrides its session ID.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Env(PathBuf);
+
+impl Env {
+    fn new(name: &str) -> Self {
+        let base = std::env::var_os("LMLOOP_TEST_TMP")
+            .map_or_else(|| PathBuf::from("/tmp/opencode"), PathBuf::from);
+        let d = base.join(format!("lmloop-loop-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for s in ["repo", "state"] {
+            fs::create_dir_all(d.join(s)).unwrap();
+        }
+        fs::set_permissions(d.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(d.join("plans"))
+            .unwrap();
+        let e = Self(d);
+        for a in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+        ] {
+            e.git(a);
+        }
+        fs::create_dir_all(e.0.join("repo/src")).unwrap();
+        for f in ["README", "src/a.txt", "src/b.txt"] {
+            fs::write(e.0.join("repo").join(f), "base\n").unwrap();
+        }
+        e.git(&["add", "-A"]);
+        e.git(&["commit", "-q", "-m", "base"]);
+        e
+    }
+    fn git(&self, args: &[&str]) {
+        let o = Command::new("git")
+            .current_dir(self.0.join("repo"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}");
+    }
+    fn worker(&self) -> PathBuf {
+        let t = self.0.display();
+        let p = self.0.join("worker");
+        let body = format!(
+            "#!/bin/sh\nT={t}\nplan=$1; findings=$2; shift 2\nn=1; while [ -e $T/prompt.$n ]; do n=$((n+1)); done\n\
+             printf '%s' \"$1\" > $T/prompt.$n\nmkdir -p src\n[ -e $T/act.$n ] && . $T/act.$n\n\
+             sid=ses_$$; [ -e $T/sid.$n ] && sid=$(cat $T/sid.$n)\n\
+             printf '{{\"type\":\"step_start\",\"sessionID\":\"%s\"}}\\n' $sid\n\
+             printf '{{\"type\":\"step_finish\",\"sessionID\":\"%s\",\"part\":{{\"reason\":\"stop\"}}}}\\n' $sid\n\
+             exit 0\n"
+        );
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+    fn act(&self, n: u32, script: &str) {
+        fs::write(self.0.join(format!("act.{n}")), script).unwrap();
+    }
+    fn manifest(&self, max: u32) -> PathBuf {
+        let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gate-no-fail");
+        let m = json!({"manifest_version": 1, "repo": self.0.join("repo"),
+            "worker": {"argv": [self.worker(), "{plan_file}", "{findings_file}"], "timeout_secs": 30},
+            "gate": {"argv": [gate], "timeout_secs": 30}, "tasks": [],
+            "objective": "ship the feature",
+            "loop": {"max_sessions": max, "prompt": "continue the objective", "scopes": ["src/a.txt", "src/b.txt"]},
+            "plan": {"dir": fs::canonicalize(self.0.join("plans")).unwrap()}});
+        let p = self.0.join("manifest.json");
+        fs::write(&p, m.to_string()).unwrap();
+        p
+    }
+    fn lmloop(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_lmloop"))
+            .env_remove("LMLOOP_RUST_STATE_ROOT")
+            .arg("--state-root")
+            .arg(self.0.join("state"))
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap()
+    }
+    fn run(&self, max: u32) -> Output {
+        let m = self.manifest(max);
+        self.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()])
+    }
+    fn dir(&self) -> PathBuf {
+        self.0.join("state/v1/runs/r1")
+    }
+    fn run_json(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.dir().join("run.json")).unwrap()).unwrap()
+    }
+    fn kinds(&self, kind: &str) -> Vec<Value> {
+        fs::read_to_string(self.dir().join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|e| e["kind"] == kind || e["type"] == kind)
+            .collect()
+    }
+    fn prompt(&self, n: u32) -> String {
+        fs::read_to_string(self.0.join(format!("prompt.{n}"))).unwrap()
+    }
+    fn head_tree(&self, rev: &str) -> String {
+        let o = Command::new("git")
+            .current_dir(self.0.join("repo"))
+            .args(["rev-parse", rev])
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const PLAN: &str = "printf -- '- [ ] step\\n' > $plan\n";
+
+#[test]
+fn planning_then_two_commits_then_budget_stop_is_not_complete() {
+    let e = Env::new("budget");
+    e.act(1, &format!("{PLAN}printf 'learned one' > $findings\n"));
+    e.act(2, "echo 2 > src/a.txt\nprintf -- '- [x] step\\n- [ ] more\\n' > $plan\nprintf 'learned two' > $findings\n");
+    e.act(3, "echo 3 > src/b.txt\n");
+    let o = e.run(3);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "stopped", "{o:?} {}", st["failure"]);
+    assert_eq!(st["failure"]["reason"], "budget");
+    assert_eq!(st["loop_state"]["sessions_started"], 3);
+    assert_eq!(st["done"].as_array().unwrap().len(), 2);
+    assert_eq!(st["done"][0]["task"], "s2");
+    assert_eq!(st["done"][1]["task"], "s3");
+    assert_eq!(e.kinds("planning_checkpoint").len(), 1);
+    assert_eq!(e.kinds("budget_exhausted").len(), 1);
+    assert!(e.kinds("run_completed").is_empty());
+    // Each commit's tree is exactly its gated tree; the head is the last commit.
+    for d in st["done"].as_array().unwrap() {
+        assert_eq!(
+            e.head_tree(&format!("{}^{{tree}}", d["commit"].as_str().unwrap())),
+            d["tree"]
+        );
+    }
+    assert_eq!(e.head_tree("HEAD"), st["done"][1]["commit"]);
+    let snapshots = e.kinds("snapshot_captured");
+    let gates = e.kinds("gate_finished");
+    for (i, d) in st["done"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(snapshots[i]["data"]["tree"], d["tree"]);
+        assert_eq!(gates[i]["data"]["outcome"], "passed");
+    }
+    // Every prompt carries objective, plan block, findings path and a trusted receipt.
+    for n in 1..=3 {
+        let p = e.prompt(n);
+        assert!(p.contains("Objective:\nship the feature"), "{n}");
+        assert!(p.contains("Maintain a Markdown checklist"), "{n}");
+        assert!(p.contains("Retain findings"), "{n}");
+        assert!(p.contains("Engine receipt (trusted"), "{n}");
+        assert!(
+            p.contains("Current clean HEAD") || p.contains("Start from current clean HEAD"),
+            "{n}"
+        );
+    }
+    assert!(!e.prompt(1).contains("Worker plan v"));
+    assert!(e.prompt(2).contains("Worker plan v1") && e.prompt(2).contains("learned one"));
+    assert!(e.prompt(3).contains("- [ ] more") && e.prompt(3).contains("learned two"));
+    assert!(e.prompt(3).contains("2. ") || e.prompt(3).contains("1. s2"));
+    // Resume at an exhausted budget refuses and changes nothing.
+    let before = fs::read(e.dir().join("run.json")).unwrap();
+    let events = fs::read(e.dir().join("events.jsonl")).unwrap();
+    let o = e.lmloop(&["fixture-resume", "r1"]);
+    assert!(!o.status.success());
+    assert_eq!(before, fs::read(e.dir().join("run.json")).unwrap());
+    assert_eq!(events, fs::read(e.dir().join("events.jsonl")).unwrap());
+}
+
+#[test]
+fn bad_findings_keep_last_good_and_no_progress_fails_then_resumes() {
+    let e = Env::new("findings");
+    e.act(1, &format!("{PLAN}printf 'good notes' > $findings\n"));
+    e.act(
+        2,
+        "printf -- '- [x] step\\n' > $plan\nhead -c 5000 /dev/zero | tr '\\0' x > $findings\n",
+    );
+    e.act(
+        3,
+        "printf -- '- [x] step\\n- [ ] b\\n' > $plan\nrm -f $findings\n",
+    );
+    // Session 4: no diff, no new plan: no_progress.
+    let o = e.run(5);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed", "{o:?}");
+    assert_eq!(st["failure"]["reason"], "no_progress");
+    assert_eq!(st["loop_state"]["findings_version"], 1);
+    assert_eq!(e.kinds("findings_rejected").len(), 3);
+    assert!(e.dir().join("findings.v1.md").exists() && !e.dir().join("findings.v2.md").exists());
+    // Resume: budget remains (4 of 5 spent), a fresh session s5 runs with the last good findings.
+    e.act(5, "echo 4 > src/a.txt\n");
+    e.lmloop(&["fixture-resume", "r1"]);
+    let st = e.run_json();
+    assert_eq!(st["loop_state"]["sessions_started"], 5);
+    assert_eq!(st["done"][0]["task"], "s5");
+    assert!(e.prompt(5).contains("good notes"));
+}
+
+#[test]
+fn observed_session_id_from_failed_worker_is_durable_before_retry() {
+    let e = Env::new("failed-observed-id");
+    fs::write(e.0.join("sid.2"), "ses_partial").unwrap();
+    e.act(
+        1,
+        "printf '{\"type\":\"step_start\",\"sessionID\":\"ses_partial\"}\\n'; exit 1\n",
+    );
+    e.run(3);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed");
+    assert_eq!(st["failure"]["reason"], "worker_rejected");
+    assert_eq!(st["loop_state"]["sessions_started"], 1);
+    assert_eq!(st["loop_state"]["seen_session_ids"], json!(["ses_partial"]));
+    e.act(2, "echo should-not-commit > src/a.txt\n");
+    e.lmloop(&["fixture-resume", "r1"]);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed");
+    assert_eq!(st["failure"]["reason"], "worker_rejected");
+    assert_eq!(st["loop_state"]["sessions_started"], 2);
+    assert_eq!(st["loop_state"]["seen_session_ids"], json!(["ses_partial"]));
+    assert!(st["done"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn observed_session_id_from_cancelled_worker_is_durable_before_retry() {
+    use std::time::{Duration, Instant};
+
+    let e = Env::new("cancelled-observed-id");
+    fs::write(e.0.join("sid.2"), "ses_cancelled").unwrap();
+    e.act(
+        1,
+        "printf '{\"type\":\"step_start\",\"sessionID\":\"ses_cancelled\"}\\n'; : > $T/ready; sleep 30\n",
+    );
+    let m = e.manifest(3);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+        .args([
+            "--state-root",
+            e.0.join("state").to_str().unwrap(),
+            "fixture-run",
+            "r1",
+            "--manifest",
+            m.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !e.0.join("ready").exists() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(e.dir().join("STOP-NOW"), "").unwrap();
+    child.wait().unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "stopped");
+    assert_eq!(st["loop_state"]["sessions_started"], 1);
+    assert_eq!(
+        st["loop_state"]["seen_session_ids"],
+        json!(["ses_cancelled"])
+    );
+    e.act(2, "echo should-not-commit > src/a.txt\n");
+    e.lmloop(&["fixture-resume", "r1"]);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed");
+    assert_eq!(st["failure"]["reason"], "worker_rejected");
+    assert_eq!(st["loop_state"]["sessions_started"], 2);
+    assert_eq!(
+        st["loop_state"]["seen_session_ids"],
+        json!(["ses_cancelled"])
+    );
+    assert!(st["done"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn reused_session_id_after_planning_is_rejected() {
+    let e = Env::new("reuse");
+    fs::write(e.0.join("sid.1"), "ses_same").unwrap();
+    fs::write(e.0.join("sid.2"), "ses_same").unwrap();
+    e.act(1, PLAN);
+    e.act(2, "echo 2 > src/a.txt\n");
+    e.run(3);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed");
+    assert_eq!(st["failure"]["reason"], "worker_rejected");
+    assert!(st["done"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn gate_failure_retains_work_and_budget_and_stored_counter_tamper_refuses() {
+    let e = Env::new("gate");
+    e.act(1, &format!("{PLAN}echo FAIL > src/a.txt\n"));
+    e.run(3);
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed");
+    assert_eq!(st["failure"]["reason"], "gate_failed");
+    assert_eq!(st["loop_state"]["sessions_started"], 1);
+    assert_eq!(
+        fs::read_to_string(e.0.join("repo/src/a.txt")).unwrap(),
+        "FAIL\n"
+    );
+    // Tamper: a counter below the committed sessions is refused.
+    e.act(2, "echo ok > src/a.txt\n");
+    e.lmloop(&["fixture-resume", "r1"]);
+    let good = e.run_json();
+    assert_eq!(good["done"][0]["task"], "s2");
+    let mut bad = good.clone();
+    bad["loop_state"]["sessions_started"] = 1.into();
+    fs::write(e.dir().join("run.json"), bad.to_string()).unwrap();
+    let o = e.lmloop(&["fixture-resume", "r1"]);
+    assert!(!o.status.success());
+}
+
+#[test]
+fn loop_is_validated_and_manifest_mode_is_unchanged() {
+    let e = Env::new("valid");
+    let m = e.manifest(3);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    for mutate in [
+        |v: &mut Value| v["loop"]["max_sessions"] = 17.into(),
+        |v: &mut Value| v["loop"]["max_sessions"] = 0.into(),
+        |v: &mut Value| {
+            v.as_object_mut().unwrap().remove("objective");
+        },
+        |v: &mut Value| v["tasks"] = json!([{"id":"t","prompt":"p","scopes":["a"]}]),
+        |v: &mut Value| {
+            v["worker"]["argv"] = json!([v["worker"]["argv"][0].clone(), "{plan_file}"])
+        },
+    ] {
+        let mut w = v.clone();
+        mutate(&mut w);
+        fs::write(&m, w.to_string()).unwrap();
+        let o = e.lmloop(&["fixture-run", "bad", "--manifest", m.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(2), "{w}");
+    }
+    // `{findings_file}` without a loop is refused too.
+    v.as_object_mut().unwrap().remove("loop");
+    v["tasks"] = json!([{"id":"t","prompt":"p","scopes":["a"]}]);
+    fs::write(&m, v.to_string()).unwrap();
+    assert_eq!(
+        e.lmloop(&["fixture-run", "bad", "--manifest", m.to_str().unwrap()])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn cli_run_and_browser_review_use_the_loop_template() {
+    let e = Env::new("entrypoints");
+    e.act(1, PLAN);
+    let m = e.manifest(1);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("tasks");
+    fs::write(&m, v.to_string()).unwrap();
+    fs::set_permissions(&m, fs::Permissions::from_mode(0o600)).unwrap();
+    let registry = e.0.join("registry.json");
+    fs::write(
+        &registry,
+        json!({"registry_version":1,"projects":[{"id":"demo","label":"Demo","manifest":m}]})
+            .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+    let r = lmloop::project::Registry::load(&registry).unwrap();
+    let options = r.options(&e.0.join("state"));
+    let option = &options["projects"][0];
+    assert_eq!(option["eligible"], true, "{option}");
+    assert_eq!(option["budget"]["sessions"], 1);
+    assert_eq!(option["scopes"], json!(["src/a.txt", "src/b.txt"]));
+    let (policy, _) = r
+        .prepare(
+            &e.0.join("state"),
+            "demo",
+            "browser objective",
+            option["revision"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(policy.objective.as_deref(), Some("browser objective"));
+    assert!(policy.tasks.is_empty());
+    let o = e.lmloop(&[
+        "run",
+        "CLI objective",
+        "--manifest",
+        m.to_str().unwrap(),
+        "--run-id",
+        "r1",
+        "--repo",
+        e.0.join("repo").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(11), "{o:?}");
+    assert!(e.prompt(1).contains("Objective:\nCLI objective"));
+    let view = lmloop::operator::Operator::new(&e.0.join("state"))
+        .view("r1")
+        .unwrap();
+    let view = serde_json::to_value(view).unwrap();
+    assert_eq!(view["sessions_started"], 1);
+    assert_eq!(view["max_sessions"], 1);
+    assert_eq!(view["complete"], false);
+    assert_eq!(view["actions"]["approve"]["available"], false);
+    assert_eq!(view["actions"]["resume"]["available"], false);
+}
+
+#[test]
+fn last_session_landed_commit_recovers_without_spending_more_budget() {
+    let e = Env::new("recovery");
+    e.act(1, &format!("{PLAN}echo ok > src/a.txt\n"));
+    let m = e.manifest(1);
+    let o = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+        .args([
+            "--state-root",
+            e.0.join("state").to_str().unwrap(),
+            "fixture-run",
+            "r1",
+            "--manifest",
+            m.to_str().unwrap(),
+        ])
+        .env("LMLOOP_FIXTURE_CRASH", "after_cas")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(86), "{o:?}");
+    let st = e.run_json();
+    assert_eq!(st["phase"], "committing");
+    let oid = st["intent"]["commit"].as_str().unwrap().to_string();
+    let o = e.lmloop(&["fixture-resume", "r1"]);
+    assert_eq!(o.status.code(), Some(11), "{o:?}");
+    let st = e.run_json();
+    assert_eq!(st["done"].as_array().unwrap().len(), 1);
+    assert_eq!(st["done"][0]["commit"], oid);
+    assert_eq!(st["loop_state"]["sessions_started"], 1);
+    assert_eq!(st["failure"]["reason"], "budget");
+    assert!(!e.0.join("prompt.2").exists());
+}
+
+#[test]
+fn unsafe_and_invalid_findings_keep_the_accepted_version() {
+    let e = Env::new("unsafe-findings");
+    e.act(1, &format!("{PLAN}printf good > $findings\n"));
+    for (n, script) in [
+        (2, "rm -f $findings; ln -s /etc/passwd $findings"),
+        (3, "rm -f $findings; mkfifo $findings"),
+        (4, "rm -f $findings; printf '\\377' > $findings"),
+        (5, "printf 'bad\\001' > $findings"),
+    ] {
+        e.act(
+            n,
+            &format!("{script}\nprintf -- '- [ ] step {n}\\n' > $plan\n"),
+        );
+    }
+    assert_eq!(e.run(5).status.code(), Some(11));
+    let st = e.run_json();
+    assert_eq!(st["loop_state"]["findings_version"], 1);
+    let reasons: Vec<String> = e
+        .kinds("findings_rejected")
+        .iter()
+        .map(|v| v["data"]["reason"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "unsafe_file",
+            "unsafe_file",
+            "not_utf8",
+            "control_characters"
+        ]
+    );
+    assert!(e.prompt(5).contains("Worker findings v1"));
+    assert!(e.prompt(5).contains("good"));
+}
+
+#[test]
+fn dirty_or_moved_candidates_never_become_planning_checkpoints() {
+    for (name, action) in [
+        ("outside", "echo bad > outside.txt"),
+        (
+            "moved",
+            "git -c user.name=t -c user.email=t@example.com commit --allow-empty -qm moved",
+        ),
+    ] {
+        let e = Env::new(name);
+        e.act(1, &format!("{PLAN}{action}\n"));
+        e.run(2);
+        assert_eq!(e.run_json()["phase"], "failed", "{name}");
+        assert!(e.kinds("planning_checkpoint").is_empty(), "{name}");
+        assert!(
+            e.run_json()["done"].as_array().unwrap().is_empty(),
+            "{name}: {}",
+            e.run_json()
+        );
+    }
+}
+
+#[test]
+fn owner_loss_and_stop_now_preserve_work_and_session_budget() {
+    use std::time::{Duration, Instant};
+    for lost in [false, true] {
+        let e = Env::new(if lost { "ownerlost" } else { "stopnow" });
+        e.act(1, &format!("{PLAN}echo partial > src/a.txt; echo untracked > src/new.txt; : > $T/ready; sleep 30\n"));
+        let m = e.manifest(3);
+        let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+        v["loop"]["scopes"] = json!(["src"]);
+        fs::write(&m, v.to_string()).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+            .args([
+                "--state-root",
+                e.0.join("state").to_str().unwrap(),
+                "fixture-run",
+                "r1",
+                "--manifest",
+                m.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !e.0.join("ready").exists() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if lost {
+            child.kill().unwrap();
+        } else {
+            fs::write(e.dir().join("STOP-NOW"), "").unwrap();
+        }
+        child.wait().unwrap();
+        assert_eq!(e.run_json()["loop_state"]["sessions_started"], 1);
+        if lost {
+            let before = fs::read(e.dir().join("run.json")).unwrap();
+            assert_eq!(e.lmloop(&["fixture-resume", "r1"]).status.code(), Some(8));
+            assert_eq!(before, fs::read(e.dir().join("run.json")).unwrap());
+        } else {
+            e.act(2, "grep -qx partial src/a.txt; grep -qx untracked src/new.txt; echo continued > src/a.txt\n");
+            e.lmloop(&["fixture-resume", "r1"]);
+            assert_eq!(e.run_json()["done"][0]["task"], "s2");
+            assert!(!e.head_tree("HEAD:src/new.txt").is_empty());
+            assert_eq!(
+                fs::read_to_string(e.0.join("repo/src/new.txt")).unwrap(),
+                "untracked\n"
+            );
+            assert!(e.prompt(2).contains("Inspect and continue"));
+        }
+    }
+}
