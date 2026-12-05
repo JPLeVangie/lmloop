@@ -815,10 +815,10 @@ const CONFIRM = {
   stop_now: {
     title: "Stop now",
     ok: "Stop now",
-    warn: "Completed tasks stay committed. Resuming later discards any uncommitted work from the interrupted task and redoes it.",
-    ack: "I understand this stops the active worker or gate now and any uncommitted work from the current task will be redone on resume.",
+    warn: "Completed tasks stay committed. Resuming later keeps the interrupted task's uncommitted work and continues it.",
+    ack: "I understand this stops the active worker or gate now; its uncommitted work is kept for resume.",
   },
-  resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, uncommitted edits from that task are discarded first." },
+  resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, that task's uncommitted edits are kept and continued in a fresh session." },
   approve: {
     title: "Approve run",
     ok: "Record approval",
@@ -967,8 +967,10 @@ function closeDialog() {
    GET /api/launch-options is {enabled, objective_max_bytes, projects[]}; the API names no
    worker, so none is shown. */
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const LAUNCH_EMPTY = "No approved checkout policies are available. An operator approves them in the server's setup; this page cannot add one and accepts no path, command or time budget.";
-const LAUNCH_OFF = "New run is disabled: this server has no launch registry. Nothing can be started from this page.";
+const LAUNCH_EMPTY = "No projects are configured. Add an approved project in the server setup before starting a run.";
+const LAUNCH_OFF = "Starting runs is not configured on this server.";
+const LAUNCH_NONE = "No projects are available to start. See the reasons below.";
+const LAUNCH_LEDE = "Choose a project and describe the work. Review its scope and limits before starting.";
 const INCOMPLETE = "The server sent incomplete review data for this policy, so it cannot be started from here.";
 const UNNAMED = "The server sent an entry this page cannot identify safely.";
 
@@ -1102,7 +1104,7 @@ function renderLaunch() {
   const review = ready && L.step === "review" && !!selectedOption();
   $("ldlg-lede").textContent = review
     ? "Check what the server will run. Nothing starts until you confirm."
-    : "Choose one of the checkout policies an operator has approved, then describe the objective.";
+    : ready ? LAUNCH_LEDE : "Starting a run is not possible right now.";
   if (L.status === "loading") setState("ldlg-state", "loading", "Loading approved policies…");
   else if (L.status === "error") {
     const b = el("button", "btn ghost small", "Retry");
@@ -1114,7 +1116,7 @@ function renderLaunch() {
   else if (!L.enabled) setState("ldlg-state", "empty", LAUNCH_OFF);
   else if (L.max <= 0) setState("ldlg-state", "empty", "The server did not report an objective size limit, so this page cannot check one. Reload and try again.");
   else if (!L.opts.length && !L.unavail.length) setState("ldlg-state", "empty", LAUNCH_EMPTY);
-  else if (!L.opts.length) setState("ldlg-state", "empty", "No policy can be started right now. Each one below says why.");
+  else if (!L.opts.length) setState("ldlg-state", "empty", LAUNCH_NONE);
   else setState("ldlg-state", null);
 
   $("ldlg-form").hidden = !loaded || review;
@@ -1187,6 +1189,9 @@ async function loadLaunchOptions() {
       L.sel = null;
       L.step = "form";
     }
+    // Exactly one eligible project is chosen for the operator; with several they must pick.
+    // Review and the acknowledgement are still required before anything is sent.
+    if (!L.sel && L.opts.length === 1) L.sel = L.opts[0].id;
   } catch (e) {
     if (seq !== L.seq) return;
     L.status = "error";

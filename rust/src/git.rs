@@ -560,56 +560,6 @@ impl Repo {
         Ok(repo)
     }
 
-    /// Read-only check that a stopped run's checkout is still on its expected commit and safe to
-    /// reset if uncommitted work from an interrupted task remains.
-    pub fn verify_resettable(path: &Path, expected_head: Option<&str>) -> Result<()> {
-        let repo = Self::open_header(path)?;
-        if repo.git_dir.join("index.lock").exists() {
-            return Err(err("git_busy", "index.lock exists"));
-        }
-        if let Some(exp) = expected_head
-            && repo.head != exp
-        {
-            return Err(err(
-                "head_mismatch",
-                format!("HEAD is {}, expected {exp}", repo.head),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Discard uncommitted tracked and untracked changes left by a hard-stopped task, returning
-    /// `true` if anything was discarded. Refuses if HEAD moved away from `expected_head`.
-    pub fn discard_uncommitted(path: &Path, expected_head: Option<&str>) -> Result<bool> {
-        let repo = Self::open_header(path)?;
-        if repo.git_dir.join("index.lock").exists() {
-            return Err(err("git_busy", "index.lock exists"));
-        }
-        if let Some(exp) = expected_head
-            && repo.head != exp
-        {
-            return Err(err(
-                "head_mismatch",
-                format!("HEAD is {}, expected {exp}", repo.head),
-            ));
-        }
-        if status(&repo.root, None)?.is_empty() {
-            return Ok(false);
-        }
-        ok(&repo.root, None, &["reset", "--hard", "HEAD"], None)?;
-        ok(&repo.root, None, &["clean", "-fd"], None)?;
-        if let Some((x, y, p)) = status(&repo.root, None)?.first() {
-            return Err(err(
-                "git_dirty",
-                format!(
-                    "worktree still dirty after reset: {}{} {p}",
-                    *x as char, *y as char
-                ),
-            ));
-        }
-        Ok(true)
-    }
-
     fn git(&self, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
         ok(&self.root, index, args, None)
     }

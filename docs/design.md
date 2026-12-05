@@ -1,5 +1,183 @@
 # Why lmloop is shaped like this
 
+## Rust harness contract (TARGET, not implemented)
+
+This section is the canonical contract for the Rust harness. It describes the
+**target**. Nothing here is approved as shipped behaviour, and the Rust code does
+not yet match it; the "Current vs missing" table says where. Sections after it
+are the original Python rationale and are **historical** unless restated here.
+
+**Premise.** One objective goes to one local worker. Work runs in bounded fresh
+sessions. The worker writes a durable plan and findings. Git is the witness.
+Work is never lost. Fixed task manifests (`pilot-run`, `run --manifest`,
+`fixture-run`) are a legacy executor mode, not the product.
+
+### Target flow
+
+1. Objective plus trusted project policy (scopes, tools, model, gate, session
+   budget).
+2. The operator reviews that exact policy, then the run starts in an isolated
+   worktree.
+3. The worker writes or updates the plan, then does the next bounded step.
+4. The gate runs on the exact tree. Only a passing tree is committed.
+5. A fresh session gets the objective, the accepted plan, the handoff and the
+   checkpoint commit. Back to 3.
+6. The run ends at candidate complete, budget exhausted, stop or failure.
+7. The operator approves or requests changes. Both are only recorded.
+
+### States
+
+| State | Meaning | Next |
+|---|---|---|
+| `reviewed` | Policy accepted, nothing started | `running` |
+| `running` | Worker, gate or commit in progress (`Worker`, `Gate`, `Committing` today) | `idle`, `failed`, `stopped` |
+| `idle` | Between sessions; checkpoint is the last commit | `running`, `paused`, `stopped`, `complete` |
+| `paused` | Parked at a session boundary by PAUSE | `running` on resume |
+| `stopped` | STOP, STOP-NOW or budget exhausted; reason recorded | `running` on resume |
+| `failed` | Worker or gate failed; work kept in the worktree | `running` on resume |
+| `complete` | Candidate complete (see Completion) | none |
+
+A decision can be recorded on `complete`, `stopped` or `failed`. Approval is
+only offered on `complete`.
+
+### Rules
+
+- **Authority.** The worker can propose the next step or propose completion. It
+  cannot widen scopes, tools, model, gate or budget. Those come only from the
+  reviewed policy.
+- **Plan.** One small, versioned plan file that the worker may write, kept out
+  of commit scopes and apart from trusted run state. The engine validates it
+  after every session. A malformed or oversize plan is rejected and the previous
+  version stays. The engine never parses the worker's final message to authorize
+  anything.
+- **Handoff.** Bounded worker-written findings, plus a receipt the engine builds
+  from the commits it made. If the findings are missing or too large, the last
+  good handoff is kept. The receipt only lists commits the engine recorded.
+- **Completion.** A task count, including running out of manifest tasks, never
+  means the objective is complete. A planning session with no diff commits
+  nothing and cannot complete the run. Candidate complete means the worker
+  marked every plan item done and the gate passed on a clean tree. That does not
+  prove the objective is met, and it is not approval. A spent budget is
+  `stopped`, never `complete`. Approval never merges or pushes.
+- **Failure and stop.** Failed and stopped runs keep every byte of uncommitted
+  work. A failing gate commits nothing; the run becomes `failed` and the edits
+  stay in the worktree. Resume reuses the same run ID from a safe, exclusively
+  owned checkpoint, and the fresh session starts from the retained edits. Work
+  is never reset or deleted to make resume easier. Stopped and failed runs
+  share one resume path (`lm-1x4.8.5`). An owner lost mid-session is
+  refused until reconciled. An uncertain browser POST is never retried
+  automatically.
+- **Trust.** The runner owns every process it starts and confirms the worker's
+  bridge is ready before the worker runs. Each run gets its own progress file,
+  which is retained and used only as a liveness signal. No credentials enter the
+  sandbox. The app does not defend against other processes running as the same
+  host user; a separately protected runtime checkout, `.git`, config and tooling
+  are an infrastructure precondition. The gate is trusted policy that tests the
+  exact candidate tree.
+- **Status.** One engine reports the objective, actual state, committed
+  evidence, why a run is blocked and which controls are available. CLI and
+  browser use the same rules. Full TUI parity is deferred (`lm-1x4.1`).
+
+### Acceptance scenarios
+
+Each needs a fixture test with no live model.
+
+1. The objective is stored in `run.json`, shown by the status API, and appears
+   once in every worker prompt.
+2. Objective run: a planning session commits nothing and bumps the plan version;
+   two later sessions each commit a tree whose hash matches the tree the gate
+   passed. Each session is a new process whose prompt holds the objective, the
+   accepted plan and the handoff.
+3. A failing gate commits nothing, leaves the run `failed` with the edits in
+   place, and resume continues from those edits.
+4. STOP-NOW after tracked and untracked edits, then resume: every edited byte is
+   still present and earlier commits are unchanged.
+5. A plan that is oversize, malformed or claims extra scope is rejected, the
+   previous plan is kept and the policy is unchanged.
+6. Oversize or missing findings keep the last good handoff.
+7. Budget exhaustion ends `stopped` with reason `budget`, not `complete`.
+8. Every plan item done plus a passing clean tree gives `complete`; an unchecked
+   item or a dirty tree does not.
+9. Approval is offered only on `complete` and changes no Git state.
+10. Two launches get different progress files.
+11. After owner SIGKILL, no process the runner started survives, including a
+    `setsid` grandchild.
+12. The worker does not start until the bridge reports ready.
+13. The worker's environment contains no credential variables.
+14. Restarting the web server leaves the worker process alive, and the
+    restarted server reports the same run state.
+15. Starting a run needs review plus acknowledgement; CSRF, revision and
+    uncertain-write locks each refuse a bad request.
+16. A run whose owner was lost mid-session refuses resume until reconciled.
+
+### Current vs missing (checked against code on December 5, 2026)
+
+| Area | Exists | Missing |
+|---|---|---|
+| Objective | `policy.objective` stores the trimmed objective separately from task prompts; CLI and browser share validation (4 KiB, no controls except newline and tab). Manifest and saved-state loads enforce the same rules. Each fresh worker session, including a resumed session, gets one objective block before its handoff. Legacy state without the field still loads. CLI stdin rejects raw input over 16 KiB before UTF-8 decoding. | `run` without a manifest still exits 69; the objective loop remains slice `lm-1x4.8.8`. Scenario 1 is covered by `objective_is_stored_separately_exposed_and_sent_once_per_task_and_resume` (`lm-1x4.8.6`). |
+| Plan | Opt-in `policy.plan.dir` allocates a private per-run worker directory outside repo, worktree and state roots. `{plan_file}` supplies `plan.md`. After each settled session the engine validates a UTF-8 checklist of at most 8 KiB, stores changed accepted text as `plan.vN.md`, and injects that stored version into the next or resumed prompt. Invalid or absent input emits `plan_rejected` and retains the last good version. Plan labels carry no policy authority. | Objective-loop planning checkpoints (2) remain `lm-1x4.8.8`. Sandbox path mapping and writable binds belong to runner integration; this slice grants no filesystem containment. Slice 3 (`lm-1x4.8.7`) passed independent QC and nine plan fixture tests. |
+| Handoff | `render_handoff` (`serial.rs` 594–640) formats recorded commits into 4 KiB; it does not re-read Git. | Worker findings and last-good retention (6). |
+| Completion | `Complete` (`serial.rs` 1573–1576) means the manifest ran out; approval needs every task committed (`operator.rs` 706–716). | Plan-based completion and budget stop (7, 8). |
+| Failed run | Gate failure commits nothing; resume snapshots and keeps safe partial work (`serial.rs` ~1875–1991). Failed single-task pilots refuse resume (~1930). | Resume for objective runs. |
+| Stopped run | Edits stay until resume. | Done (`lm-1x4.8.5`): stopped resume uses the failed-run path. It refuses out-of-scope, staged or moved-HEAD state, archives a validated snapshot, and lets the fresh session continue on the retained edits. A shared-repo run stopped before its first commit has no recorded checkpoint, so it resumes from the current HEAD and cannot detect a moved HEAD; if that retry then fails, the failed run is refused until a start head is recorded. `stop_now_in_worktree_keeps_partial_work_refuses_unsafe_state_and_continues` covers it (4). `Repo::discard_uncommitted` is deleted. |
+| Teardown | `run_monitored` (`gate.rs` 228) arms parent death on its direct child; fresh progress file per run (`a_per_run_progress_template_allocates_a_fresh_file_for_each_launch`). | A `setsid` descendant escapes the group kill (`gate.rs` 5–9); launcher uncommitted; no readiness handshake or env check (11–13). |
+| Tests | `cargo test --locked --offline` 171 (verified during `lm-1x4.8.7` QC), `node --test rust/web/app.csrf.test.js` 36 (verified), plus 54 Chromium fixture checks from the earlier UI check. | These cover today's executor, not this contract. |
+
+### Implementation order
+
+Each slice is one bead with its own fixture tests. Do them in order.
+
+1. `lm-1x4.8.5`: stopped resume keeps partial work (scenario 4).
+2. `lm-1x4.8.6`: objective as a stored run input (1).
+3. `lm-1x4.8.7`: worker plan file with validation and versions (5).
+4. `lm-1x4.8.8`: objective loop with fresh sessions, planning checkpoint,
+   handoff findings and budget stop (2, 3, 6, 7). Manifest mode stays as a
+   legacy executor.
+5. `lm-1x4.8.9`: candidate complete and decisions (8, 9).
+6. `lm-1x4.8.2` and `lm-1x4.8`: runner tree teardown, readiness, clean
+   environment, committed launcher (10–13). Can run alongside 2–5.
+
+Scenarios 14–16 already pass in today's suite and must keep passing.
+
+### Plan storage limits
+
+Accepted versions and `run.json` are trusted engine state. File checks reject
+missing, unsafe or malformed accepted versions; they do not authenticate valid
+content rewritten by another process with the same host UID. A digest stored
+beside that state would not protect against that process rewriting both. The
+protected runtime ownership required above remains an infrastructure prerequisite.
+Unicode format characters are allowed in checklist labels; only control
+characters other than newline and tab are refused.
+
+Version files are create-new and never overwritten or automatically adopted.
+A crash or write failure before the state save can leave an orphan `plan.vN.md`.
+A later attempt to publish that version fails with `plan_store`; retries do not
+repair it. There is no supported automatic recovery in this slice. Preserve the
+run state, journal, plan files and worktree for operator reconciliation; do not
+remove the orphan or edit the version counter merely to make resume proceed.
+
+### Confirmed and proposed decisions
+
+- **Plan format (confirmed for slice 3).** A Markdown checklist (`- [ ]` / `- [x]`),
+  UTF-8, at most 8 KiB, at a runner-provided path outside commit scopes. Paths,
+  scopes or commands in labels have no authority. Dependencies are not supported.
+  The planning-session and completion decisions below still need confirmation
+  before slices 4 and 5.
+- **Planning session.** A session with no diff is a checkpoint: a new plan
+  version and an event, no commit, one session of budget spent. The budget
+  stops a worker that only plans.
+- **Completion.** Every item checked plus a passing gate on a clean tree means
+  `complete`. Request changes records a note; an explicit resume of the same run
+  adds the note to the next handoff and reopens it. Approve only records. No
+  judge model; the operator is the final check.
+
+Out of scope: extra planner, reviewer or judge models (`lm-1x4.6` stays
+deferred), plugin frameworks, DAGs, parallel workers, auto-merge, push, deploy
+and legacy-state migration. `lm-1x4.4` is a historical scratch pilot and is not
+part of this contract.
+
+# Historical Python rationale
+
 Every decision below was forced by one fact: **an iteration costs an hour, not
 ninety seconds.** Loops built for fast cloud agents can afford to throw away a
 bad iteration and try again. At an hour, that trade inverts, and almost
@@ -7,7 +185,7 @@ everything else follows.
 
 ## The four invariants
 
-### 1. Nothing is ever discarded
+### 1. Nothing is ever discarded *(historical; Rust has kept this since `lm-1x4.8.5` and has no reset or clean)*
 
 There is no `git reset --hard` and no `git clean` anywhere in this codebase.
 Grep `gitops.py` for "reset" and you should find only its docstring saying so.
@@ -15,9 +193,10 @@ No worktree is ever removed automatically, including one that produced nothing �
 a run that failed still has to be diagnosable, and deleting its worktree takes
 the only record of *why* with it.
 
-Every iteration that leaves a diff is committed, labelled with what actually
-happened. Unwanted work is one `git revert` away at a time of your choosing
-rather than the loop's.
+*Historical rationale; the Rust contract above supersedes the commit policy: a
+failing gate commits nothing and the work is retained.* Every iteration that
+leaves a diff is committed, labelled with what actually happened. Unwanted work
+is one `git revert` away at a time of your choosing rather than the loop's.
 
 The origin: a predecessor discarded 87 minutes of correct, coherent edits
 because the agent's final message was not parseable JSON. The code was fine. The
@@ -37,7 +216,7 @@ it is what the stop conditions read.
 
 ### 3. The handoff is a file, not a parsed message
 
-The agent writes `handoff.md` with its own write tool. There is no envelope to
+(Python mechanism; the Rust target adds a separate engine Git receipt.) The agent writes `handoff.md` with its own write tool. There is no envelope to
 fail to parse. Never reintroduce a parse-the-final-message contract.
 
 If the file is missing the loop synthesises one and marks the iteration
@@ -79,7 +258,8 @@ before writing anything.
 * **It does not choose tools, prompts, skills or models for the agent.** It
   drives the selected harness (`pi`, `omp`, or OpenCode); those choices belong
   to the operator and agent configuration.
-* **It does not block commits on a failing gate** by default. The gate result is
+* **(Historical; superseded for Rust by the contract above.) It does not block
+  commits on a failing gate** by default. The gate result is
   recorded in the commit message and the next prompt. Work is never held hostage
   to a check.
 * **It does not judge correctness.** `checks.py` asks only "did the edit land

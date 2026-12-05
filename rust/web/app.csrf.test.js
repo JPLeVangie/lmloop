@@ -478,3 +478,47 @@ test("run list renders labelled groups, truthful badges, and keeps focus keys ac
   t.renderRuns();
   assert.deepEqual(box.kids.map((x) => x.kids[0].textContent), ["History1"]);
 });
+
+/* ── launch selection (lm-1x4.8.1) ── */
+async function loadWith(projects, prior = {}, raw) {
+  const els = { ldlg: { open: false }, "ldlg-ack": { checked: false }, "ldlg-obj": { value: "do it" }, "ldlg-err": {} };
+  const t = load({}, { els, fetch: (url, o, respond) => (url === "/api/config" ? respond({}) : respond(raw || wrap(...projects))) });
+  Object.assign(t.state.launch, prior);
+  await t.loadLaunchOptions();
+  return t;
+}
+const Q = { ...P, id: "second", label: "second" };
+const DOWN = { id: "dirty", label: "Dirty", eligible: false, reason: "uncommitted changes" };
+
+test("launch select: sole eligible project is selected, nothing is sent", async () => {
+  const t = await loadWith([P, DOWN]);
+  assert.equal(t.state.launch.sel, "lmloop-main");
+  assert.equal(t.state.launch.step, "form");
+  assert.equal(t.state.launch.unavail[0].reason, "uncommitted changes");
+  assert.equal(t.calls.filter((c) => c.opts.method === "POST").length, 0);
+});
+
+test("launch select: several eligible projects are not auto-selected", async () => {
+  assert.equal((await loadWith([P, Q])).state.launch.sel, null);
+});
+
+test("launch select: stale selection is dropped; reasons kept; no auto pick when none eligible", async () => {
+  const t = await loadWith([DOWN], { sel: "lmloop-main", step: "review" });
+  assert.equal(t.state.launch.sel, null);
+  assert.equal(t.state.launch.step, "form");
+  assert.equal(t.state.launch.unavail.length, 1);
+});
+
+test("launch select: reload keeps a still-valid choice; stale one among many is not replaced", async () => {
+  assert.equal((await loadWith([P, Q], { sel: "second" })).state.launch.sel, "second");
+  assert.equal((await loadWith([P, Q], { sel: "gone" })).state.launch.sel, null);
+});
+
+test("launch select: auto-selected project still needs review and the checkbox before POST", async () => {
+  const t = await loadWith([P]);
+  const L = t.state.launch;
+  assert.equal(L.step, "form"); // review is a separate explicit step
+  L.step = "review";
+  await t.submitLaunch();
+  assert.equal(t.calls.filter((c) => c.opts.method === "POST").length, 0);
+});

@@ -759,7 +759,25 @@ fn invalid_cwd_is_a_usage_error_and_dry_run_sanitises_the_objective() {
     fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let out = s
         .cmd()
-        .args(["run", "line\u{1b}[31mred\nnext", "--dry-run", "--repo"])
+        .args(["run", "line\u{1b}[31mred", "--dry-run", "--repo"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        code(&out),
+        2,
+        "control characters are refused like the browser"
+    );
+    let out = s
+        .cmd()
+        .args(["run", "line\nnext\u{7f}", "--dry-run", "--repo"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 2);
+    let out = s
+        .cmd()
+        .args(["run", "line\nnext", "--dry-run", "--repo"])
         .arg(&repo)
         .output()
         .unwrap();

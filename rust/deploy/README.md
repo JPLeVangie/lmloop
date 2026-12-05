@@ -73,21 +73,31 @@ systemd-analyze verify --user ./lmloop-rust-web.service ./lmloop-rust-edge.servi
 ```
 (`ExecStart` paths are reported missing until a release exists.)
 
-## New run (scratch only; not enabled in live units)
+## New run: current status
 
-Browser launch of a new run exists in source for scratch use. Neither unit above
-enables it, and no unit flag or rollout turns it on. Background: [Native pilot
+Checked on December 5, 2026. Update this section after a deployment change.
+
+- **Live release:** `3aeed71`, via the `current` symlink to `/home/pierce/lmloop-rust/releases/3aeed71-partial-resume-20261129030925`.
+- **Launch enabled:** a deployment drop-in passes `--launch-registry`. The base units do not.
+- **No new browser run is available now.** An authenticated GET reports the sole registered project, `slots-pwa-long-20261127234847`, as ineligible: "the one-shot launch was already used". Do not clear the claim, progress file or run evidence to re-arm it.
+- **Last proven real run:** the earlier six-task run completed in a previous session. That is history, not a current launch.
+- **Not deployed:** the reusable runner, the per-run progress template source and the new UI source are uncommitted. The UI and direct-child parent-death repair passed independent review. The latter has a deterministic non-init subreaper regression test; it does not prove that the full bridge/bwrap descendant tree stops.
+- **Remaining launch blockers:** mutable config and tooling; a missing explicit bridge readiness handshake; unsafe bridge log opening; and protected runtime checkout, `.git`, config and tooling that unrelated processes sharing the host UID cannot modify. The last item belongs to infra.
+- **Tracking:** `lm-1x4.8` regular use and `lm-1x4.8.2` runner repair remain in progress. `lm-1x4.8.1` launch-dialog usability and `lm-1x4.8.3` restart-test synchronization are closed with verification and independent review.
+- **Checks:** formatting, Clippy, 157 Rust tests, 42 edge tests, 22 SSE tests and 36 Node tests pass. Rust tests were run under `umask 077`. Chromium passed 54 UI checks at 390×844 and 1440×900 using local API fixtures, with no real launch requests.
+
+The sections from here to "Still open" are the original scratch-rollout notes. They stay as evidence and safety gates. Read them as design and history, not as live availability. Background: [Native pilot
 run](../README.md#native-pilot-run), [Basic TUI](../README.md#basic-tui),
 [Auth edge, units and CI](../README.md#auth-edge-units-and-ci).
 
 **Inputs**
 
 - An explicit state root, a `0600` `--auth-file` and a `0600` `--launch-registry` (version 1). `--launch-registry` without `--auth-file` is refused at startup.
-- The registry points at private, external, single-task manifests. The registry is read at startup only. The manifests are reread on both review and launch.
+- The registry points at private, external manifests with 1-16 tasks (`MAX_PILOT_TASKS`, per `project.rs`). The registry is read at startup only. The manifests are reread on both review and launch.
 - Each manifest carries a reviewed repository-relative scope and caps. See [Worker watchdog](../README.md#worker-watchdog-opt-in) for the caps.
 - Template scopes are checked with `git::check_scope`. An invalid scope makes the template unusable ("the project template is not usable"). So does a template with no room for a 4096-byte objective.
-- The watchdog progress file must be zero-byte at preflight and again at launch, on both options. An absent, partial or used file makes the run ineligible ("the worker progress file is not fresh or usable"). `Dog::start` applies the same zero-byte check.
-- Optional `watchdog.writer_gid` selects the trusted progress-file writer group. For the backend CLI, pass `--owner-uid` and `--writer-gid` together to enable the identity handoff. The progress file must be a fresh, single-link file with exact mode `0620`, owned by the backend UID, under a protected parent outside the checkout. Only the dedicated relay is trusted to write it; do not give the backend a worker path or relay credentials. Without the pair, legacy mode is unchanged. Separate backend and relay identities have not yet been runtime-proven; no unit or account changes were made, and launch is not enabled.
+- A static watchdog progress file (the rule for the live deployment) must be zero-byte at preflight and again at launch, on both options. An absent, partial or used file makes the run ineligible ("the worker progress file is not fresh or usable"). `Dog::start` applies the same zero-byte check.
+- Optional `watchdog.writer_gid` selects the trusted progress-file writer group. For the backend CLI, pass `--owner-uid` and `--writer-gid` together to enable the identity handoff. The progress file must be a fresh, single-link file with exact mode `0620`, owned by the backend UID, under a protected parent outside the checkout. Only the dedicated relay is trusted to write it; do not give the backend a worker path or relay credentials. Without the pair, legacy mode is unchanged. Separate backend and relay identities have not yet been runtime-proven; no unit or account changes were made, and launch was not enabled at that checkpoint.
 
 **Behaviour**
 
@@ -99,7 +109,8 @@ run](../README.md#native-pilot-run), [Basic TUI](../README.md#basic-tui),
 - A busy checkout returns a typed `409` (`busy`) before launch, with no run directory created. A standalone resume that may write also returns `409` when the checkout is held. The run's own lease metadata may still be updated on a busy resume.
 - The lock file is never unlinked or truncated, and a symlinked or hard-linked one is refused.
 - **Limit.** The lock is advisory and dies with the process that holds it. It does not protect against a worker orphaned after its launcher dies, or against arbitrary Git writers that never take it. No NFS or other network filesystem was verified.
-- The worker edits the approved checkout in place. The review screen says so and labels the field "Policy revision".
+- Without a `worktree` policy, the worker edits the approved checkout in place. The review screen says so and labels the field "Policy revision". The source also supports an optional `worktree` policy (`project.rs`, `git.rs`): the run gets a linked worktree and branch `<prefix>/<run id>` under a private `0700` `worktree.root` outside the repo and state root, so the base checkout stays clean. A busy-checkout pre-check applies only to the in-place case. Source-level only: this pass did not confirm it in release `3aeed71` or the registered project.
+- **Per-run progress template (source only, uncommitted, not installed).** A `progress_file` whose final component is `{run_id}`, with `{progress_file}` once in the worker argv, makes the engine create a fresh `<run id>.progress` file for each launch in a canonical private directory outside the checkout. It does not support `writer_gid`. The static zero-byte rule above still governs the live deployment.
 
 **One-shot projects (optional).** A registry entry may add `"one_shot": true`. Without it, nothing changes: opt-in stays the default and existing entries and revisions are untouched. The registry is read at startup, so changing the flag needs a restart. The flag is part of the reviewed "Policy revision", so a page reviewed before the change gets `stale_revision`.
 
@@ -121,12 +132,12 @@ run](../README.md#native-pilot-run), [Basic TUI](../README.md#basic-tui),
 - An exclusive checkout. The advisory lock above is not enough: it cannot stop an orphaned worker or an arbitrary Git writer.
 - Policy approval and a rollout decision.
 
-**Tested so far.** Parent-verified final pass, after the follow-ups above landed. All of it is scratch and local; none of it ran in a live unit.
+**Historical scratch checkpoint ("Tested so far", kept as evidence, not current state).** Parent-verified final pass, after the follow-ups above landed. All of it is scratch and local; none of it ran in a live unit. Counts below are from that checkpoint.
 
 - Full local suite green: `cargo fmt --check`, `clippy -D warnings`, 140 Rust tests (15 in web), gateway 41 (including a real-Rust dirty-checkout refusal with HEAD and the edit preserved), `sse_progress` 14, Node 29, `git diff --check` clean.
 - Fresh Chromium rerun against the rebuilt binary, at 390x844 and 1440x900: one POST returning 202 each, no POST before acknowledgement, no overflow or page errors, run detail "1 of 1 committed". Scratch commits `695fa4e` (tree `86952012`) and `4a230148` (tree `63845ff1`) each match `snapshot_captured` and the `commit_intent` tree with the gate passed. Only `notes/objective.txt` changed. The scratch repo is clean and all QA listeners are down.
-- Live stays login-only, a release without this feature, and healthy.
+- At that checkpoint, live was login-only, a release without this feature, and healthy. That is no longer true; see "New run: current status".
 - Checkout exclusion, parent-verified separately: `cargo fmt --check`, 54 serial tests and 17 web tests. No production change.
-- One-shot claim, parent-verified: five one-shot web tests, one serial hook test and 42 gateway tests. Independent security review cleared the earlier lock and durability blockers. Power loss was not simulated. Scratch only; live remains disabled.
+- One-shot claim, parent-verified: five one-shot web tests, one serial hook test and 42 gateway tests. Independent security review cleared the earlier lock and durability blockers. Power loss was not simulated. Scratch only at that checkpoint; live was disabled then.
 
 **Still open.** An exclusive checkout (the advisory lock does not cover orphaned workers, arbitrary Git writers or NFS), a pinned isolated launcher and relay, per-run watchdog provisioning, the watchdog handoff, a failed authenticated model smoke, policy approval and rollout, a real device, and hosted CI.

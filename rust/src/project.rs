@@ -19,7 +19,6 @@
 use crate::cli::pilot_prepare;
 use crate::git::{Repo, check_scope};
 use crate::operator::clean;
-use crate::protocol::Progress;
 use crate::serial::{self, Policy};
 use crate::state::{self, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -30,7 +29,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const MAX_OBJECTIVE_BYTES: usize = 4 * 1024; // under web.rs's 8 KiB body cap, so it is ours that answers
+pub use serial::MAX_OBJECTIVE_BYTES; // under web.rs's 8 KiB body cap, so it is ours that answers
 const MAX_PROJECTS: usize = 16;
 const UNUSABLE: &str = "the project template is not usable";
 const SPENT: &str = "the one-shot launch was already used";
@@ -155,20 +154,8 @@ impl Registry {
             .iter()
             .find(|e| e.id == project)
             .ok_or_else(|| Error::new("no_project", "no such project"))?;
-        let objective = objective.trim();
         let usage = |m: &str| Error::new("usage", m);
-        if objective.is_empty() {
-            return Err(usage("objective must not be empty"));
-        }
-        if objective.len() > MAX_OBJECTIVE_BYTES {
-            return Err(usage("objective is too large"));
-        }
-        if objective
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-        {
-            return Err(usage("objective contains control characters"));
-        }
+        let objective = serial::validate_objective(objective).map_err(|m| usage(&m))?;
         let policy = template(root, e)?;
         if revision_of(e, &policy) != revision {
             return Err(Error::new(
@@ -183,7 +170,7 @@ impl Registry {
             ));
         }
         ready(root, e, &policy, true).map_err(|r| Error::new("ineligible", r))?;
-        let policy = serial::with_objective(policy, objective).map_err(|m| usage(&m))?;
+        let policy = serial::with_objective(policy, &objective).map_err(|m| usage(&m))?;
         let shot = Shot {
             root: root.to_path_buf(),
             id: e.id.clone(),
@@ -449,11 +436,7 @@ fn checkout_ready(p: &Policy) -> std::result::Result<(), &'static str> {
         }
     }
     if let Some(w) = &p.worker.watchdog
-        && !match w.writer_gid {
-            Some(gid) => Progress::open_shared(&w.progress_file, &p.repo, gid),
-            None => Progress::open(&w.progress_file, &p.repo),
-        }
-        .is_ok_and(|g| g.was_empty_at_open())
+        && !serial::progress_ready(w, &p.repo).unwrap_or(false)
     {
         return Err("the worker progress file is not fresh or usable");
     }

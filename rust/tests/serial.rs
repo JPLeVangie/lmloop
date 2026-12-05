@@ -818,6 +818,64 @@ fn stop_now_kills_the_worker_group_promptly_and_commits_nothing() {
 }
 
 #[test]
+fn a_shared_repo_run_stopped_before_its_first_commit_resumes_on_its_partial_work() {
+    let s = Scratch::new("stopnow-shared-first");
+    let pidfile = s.0.join("pid");
+    let marker = s.0.join("marker");
+    let worker = s.0.join("worker.sh");
+    fs::write(
+        &worker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+mkdir -p src
+if [ ! -f "{marker}" ]; then
+  : > "{marker}"
+  printf 'partial\n' > src/partial.txt
+  sleep 60 &
+  printf '%s\n' "$!" > "{pidfile}"
+  sleep 60
+  exit 0
+fi
+grep -qx partial src/partial.txt
+printf 'done\n' > src/one.txt
+printf '{{"type":"step_start","sessionID":"ses-b","part":{{"reason":""}}}}\n'
+printf '{{"type":"step_finish","sessionID":"ses-b","part":{{"reason":"stop"}}}}\n'
+"#,
+            marker = marker.display(),
+            pidfile = pidfile.display()
+        ),
+    )
+    .unwrap();
+    chmod(&worker, 0o700);
+    let m = s.0.join("shared.json");
+    fs::write(
+        &m,
+        json!({
+            "manifest_version": 1,
+            "repo": s.repo(),
+            "worker": { "argv": [worker], "timeout_secs": 30 },
+            "gate": { "argv": [fixture("gate-no-fail")], "timeout_secs": 30 },
+            "tasks": [{ "id": "t1", "prompt": "T1", "scopes": ["src"] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let base = s.head();
+    let child = s.spawn_run("r1", &m);
+    let _pid = pid_of(&pidfile);
+    s.control("r1", "STOP-NOW");
+    assert_eq!(code(&child.wait_with_output().unwrap()), 11);
+    assert_eq!(s.status("r1")["run"]["done"].as_array().unwrap().len(), 0);
+    let res = s.lmloop(&["resume", "r1"], None);
+    assert_eq!(code(&res), 0, "{}", String::from_utf8_lossy(&res.stderr));
+    assert_eq!(s.status("r1")["run"]["phase"], "complete");
+    assert_eq!(s.git(&["rev-parse", "HEAD~1"]), base);
+    assert_eq!(s.git(&["show", "HEAD:src/partial.txt"]), "partial");
+    assert_eq!(s.git(&["show", "HEAD:src/one.txt"]), "done");
+}
+
+#[test]
 fn stop_now_cancels_a_running_gate_and_keeps_the_candidate() {
     let s = Scratch::new("stopnow-gate");
     let base = s.head();
@@ -1938,6 +1996,96 @@ fn st_policy_worker(s: &Scratch, id: &str) -> Value {
 }
 
 #[test]
+fn a_per_run_progress_template_allocates_a_fresh_file_for_each_launch() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let s = Scratch::new("wd-per-run");
+    let dir = s.0.join("progress.d");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // A trusted launcher consumes the handoff argument before the worker sees argv.
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-opencode");
+    let launcher = s.0.join("launcher");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\np=$1; shift\ncase $1 in *@P) set -- \"${{1%@P}}$p\";; esac\nexec {} \"$1\"\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let m = pilot_tasks(&s, &[("t1", "pulse|src/one.txt|@P")], "gate-no-fail");
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    let dog = json!({ "progress_file": dir.join("{run_id}"), "startup_secs": 3, "idle_secs": 2 });
+    v["worker"] = json!({ "argv": [launcher, "{progress_file}"], "watchdog": dog });
+    fs::write(&m, v.to_string()).unwrap();
+
+    for (id, commits) in [("p1", 2), ("p2", 3)] {
+        if id == "p2" {
+            s.git(&["rm", "-q", "src/one.txt"]);
+            s.git(&["commit", "-q", "-m", "reset fixture path"]);
+        }
+        let out = pilot(&s, id, &m);
+        assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let progress = dir.join(format!("{id}.progress"));
+        assert_eq!(
+            st_policy_worker(&s, id)["watchdog"]["progress_file"],
+            json!(progress)
+        );
+        assert_eq!(watchdog(&s, id)["model_pulses"], 8);
+        assert!(!fs::read(&progress).unwrap().is_empty());
+        assert!(s.commits() >= commits);
+    }
+
+    // The template is unsafe without a launcher handoff, and a handoff is useless without it.
+    v["worker"]["argv"] = json!([v["worker"]["argv"][0]]);
+    fs::write(&m, v.to_string()).unwrap();
+    assert_eq!(code(&pilot(&s, "bad1", &m)), 2);
+    assert!(!s.run_dir("bad1").exists());
+}
+
+#[test]
+fn a_failed_per_run_progress_run_resumes_on_its_nonempty_allocated_file() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let s = Scratch::new("wd-per-run-resume");
+    let dir = s.0.join("progress.d");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-opencode");
+    let launcher = s.0.join("launcher");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\np=$1; shift\ncase $1 in *@P) set -- \"${{1%@P}}$p\";; esac\nexec {} \"$1\"\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let second = format!("once|src/two.txt|{}", s.0.join("attempted").display());
+    let m = pilot_tasks(
+        &s,
+        &[("t1", "pulse|src/one.txt|@P"), ("t2", &second)],
+        "gate-no-fail",
+    );
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    let dog = json!({ "progress_file": dir.join("{run_id}"), "startup_secs": 30, "idle_secs": 30 });
+    v["worker"] = json!({ "argv": [launcher, "{progress_file}"], "watchdog": dog });
+    fs::write(&m, v.to_string()).unwrap();
+
+    assert_eq!(code(&pilot(&s, "r1", &m)), 10);
+    let progress = dir.join("r1.progress");
+    let records = fs::read(&progress).unwrap();
+    assert!(!records.is_empty());
+    // Relaunching a taken ID refuses before allocation and leaves its file untouched.
+    let out = pilot(&s, "r1", &m);
+    assert_eq!(code(&out), 2, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(&progress).unwrap(), records);
+    let out = s.lmloop(&["resume", "r1"], None);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(s.status("r1")["run"]["phase"], "complete");
+    assert_eq!(s.commits(), 3);
+}
+
+#[test]
 fn a_startup_stall_trips_and_preserves_the_work_and_the_evidence() {
     let s = Scratch::new("wd-startup");
     let base = s.head();
@@ -2246,7 +2394,10 @@ fn run_with_a_private_manifest_uses_the_pilot_engine_and_its_labels() {
     private(&m);
     let out = run_manifest(&s, &m, &["--run-id", "r1"]);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("objective is not sent"));
+    let rj: Value =
+        serde_json::from_slice(&fs::read(s.run_dir("r1").join("run.json")).unwrap()).unwrap();
+    assert_eq!(rj["policy"]["objective"], "ignored objective");
+    assert_eq!(rj["policy"]["tasks"][0]["prompt"], "ok|src/one.txt|first");
     assert_eq!(s.commits(), 2);
     assert_eq!(
         s.git(&["diff", "--name-only", &base, "HEAD"]),
@@ -2832,7 +2983,7 @@ fn watchdog_only_multi_task_pilot_completes_without_total_timeout() {
 }
 
 #[test]
-fn stop_now_in_worktree_resumes_cleanly_after_discarding_uncommitted_work() {
+fn stop_now_in_worktree_keeps_partial_work_refuses_unsafe_state_and_continues() {
     let s = Scratch::new("stopnow-resume-wt");
     let wt_root = s.0.join("worktrees");
     fs::create_dir_all(&wt_root).unwrap();
@@ -2842,8 +2993,8 @@ fn stop_now_in_worktree_resumes_cleanly_after_discarding_uncommitted_work() {
         fs::set_permissions(&wt_root, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let pidfile = s.0.join("pid");
-    // A tiny wrapper worker: on first attempt for t2 it dirties tracked+untracked files and hangs
-    // until STOP-NOW; on resume (when a marker exists) it completes t2 cleanly.
+    // First t2 attempt leaves tracked + untracked in-scope edits and hangs until STOP-NOW. The
+    // resumed attempt fails unless it finds those edits, then finishes on top of them.
     let worker = s.0.join("worker.sh");
     let marker = s.0.join("resumed-marker");
     fs::write(
@@ -2872,7 +3023,8 @@ if [ ! -f "{marker}" ]; then
   sleep 60
   exit 0
 fi
-mkdir -p docs
+grep -qx dirty-t1 src/one.txt
+grep -qx partial-untracked docs/partial.txt
 printf 'clean-t2\n' > docs/two.txt
 printf '{{"type":"step_start","sessionID":"ses-t2b","part":{{"reason":""}}}}\n'
 printf '{{"type":"step_finish","sessionID":"ses-t2b","part":{{"reason":"stop"}}}}\n'
@@ -2894,7 +3046,7 @@ printf '{{"type":"step_finish","sessionID":"ses-t2b","part":{{"reason":"stop"}}}
             "gate": { "argv": [fixture("gate-no-fail")], "timeout_secs": 30 },
             "tasks": [
                 { "id": "t1", "prompt": "TASK1", "scopes": ["src/one.txt"] },
-                { "id": "t2", "prompt": "TASK2", "scopes": ["docs/two.txt"] }
+                { "id": "t2", "prompt": "TASK2", "scopes": ["src", "docs"] }
             ]
         })
         .to_string(),
@@ -2915,37 +3067,320 @@ printf '{{"type":"step_finish","sessionID":"ses-t2b","part":{{"reason":"stop"}}}
     assert_eq!(code(&out), 11, "{}", String::from_utf8_lossy(&out.stderr));
 
     let wt = wt_root.join("p-stop");
+    let wt_git = |args: &[&str]| {
+        let o = Command::new("git")
+            .current_dir(&wt)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
     let st = s.status("p-stop");
     assert_eq!(st["run"]["phase"], "stopped");
     assert_eq!(st["run"]["next_task"], 1);
-    assert_eq!(st["run"]["done"].as_array().unwrap().len(), 1);
-    // Uncommitted partial edits from interrupted t2 are preserved while stopped.
-    assert_eq!(
-        fs::read_to_string(wt.join("src/one.txt")).unwrap(),
-        "dirty-t1\n"
-    );
-    assert!(wt.join("docs/partial.txt").exists());
+    let t1_commit = st["run"]["done"][0]["commit"].as_str().unwrap().to_string();
+    let dir = s.run_dir("p-stop");
+    let run_json = fs::read(dir.join("run.json")).unwrap();
+    let events = fs::read(dir.join("events.jsonl")).unwrap();
 
-    // Resuming discards t2's uncommitted work, preserves t1's commit, and redoes t2 cleanly.
+    // Each unsafe state refuses (exit 8) and changes nothing: not the run, journal or edits.
+    let refused = |undo: &dyn Fn()| {
+        let res = s.lmloop(&["resume", "p-stop"], None);
+        assert_eq!(code(&res), 8, "{}", String::from_utf8_lossy(&res.stderr));
+        undo();
+        assert_eq!(fs::read(dir.join("run.json")).unwrap(), run_json);
+        assert_eq!(fs::read(dir.join("events.jsonl")).unwrap(), events);
+        assert_eq!(
+            fs::read_to_string(wt.join("src/one.txt")).unwrap(),
+            "dirty-t1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("docs/partial.txt")).unwrap(),
+            "partial-untracked\n"
+        );
+        assert_eq!(wt_git(&["rev-parse", "HEAD"]), t1_commit);
+    };
+    fs::write(wt.join("outside.txt"), "x\n").unwrap();
+    refused(&|| fs::remove_file(wt.join("outside.txt")).unwrap());
+    wt_git(&["add", "docs/partial.txt"]);
+    refused(&|| {
+        wt_git(&["reset", "-q", "--", "docs/partial.txt"]);
+    });
+    wt_git(&["commit", "-q", "--allow-empty", "-m", "moved"]);
+    refused(&|| {
+        wt_git(&["reset", "-q", "--soft", "HEAD~1"]);
+    });
+
     let res = s.lmloop(&["resume", "p-stop"], None);
     assert_eq!(code(&res), 0, "{}", String::from_utf8_lossy(&res.stderr));
     let st = s.status("p-stop");
     assert_eq!(st["run"]["phase"], "complete");
-    assert_eq!(st["run"]["done"].as_array().unwrap().len(), 2);
+    assert_eq!(st["run"]["done"][0]["commit"], t1_commit.as_str());
+    // The fresh session continued on the retained bytes and the gated commit holds them.
+    let t2 = st["run"]["done"][1]["commit"].as_str().unwrap();
+    assert_eq!(wt_git(&["show", &format!("{t2}:src/one.txt")]), "dirty-t1");
     assert_eq!(
-        fs::read_to_string(wt.join("src/one.txt")).unwrap(),
-        "from-t1\n"
+        wt_git(&["show", &format!("{t2}:docs/partial.txt")]),
+        "partial-untracked"
     );
-    assert_eq!(
-        fs::read_to_string(wt.join("docs/two.txt")).unwrap(),
-        "clean-t2\n"
+    assert_eq!(wt_git(&["show", &format!("{t2}:docs/two.txt")]), "clean-t2");
+    assert_eq!(wt_git(&["status", "--porcelain"]), "");
+    assert!(
+        fs::read(dir.join("events.jsonl"))
+            .unwrap()
+            .starts_with(&events)
     );
-    assert!(!wt.join("docs/partial.txt").exists());
     let resumed_ev = s
         .events("p-stop")
         .into_iter()
         .find(|e| e["kind"] == "run_resumed")
         .expect("run_resumed event");
     assert_eq!(resumed_ev["data"]["from"], "stopped");
-    assert_eq!(resumed_ev["data"]["discarded_worktree"], true);
+    // The pre-resume bytes are durably archived outside the worktree.
+    let archive: Value = serde_json::from_slice(
+        &fs::read(dir.join(resumed_ev["data"]["evidence"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    let export = PathBuf::from(
+        archive["partial_work"]["snapshot"]["export"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(export.join("src/one.txt")).unwrap(),
+        "dirty-t1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(export.join("docs/partial.txt")).unwrap(),
+        "partial-untracked\n"
+    );
+}
+
+// ---- lm-1x4.8.6: objective is a persisted run input, sent once per session ----
+
+#[test]
+fn objective_is_stored_separately_exposed_and_sent_once_per_task_and_resume() {
+    let s = Scratch::new("objective");
+    let capture = s.0.join("capture-worker");
+    fs::write(
+        &capture,
+        "#!/bin/sh\nfirst=$(printf '%s' \"$1\" | head -n 1)\nIFS='|' read -r _ path dump <<EOP\n$first\nEOP\n\
+         mkdir -p \"$(dirname \"$path\")\"\nprintf 'x\\n' > \"$path\"\nprintf '%s' \"$1\" > \"$dump\"\n\
+         if [ \"$path\" = src/b.txt ] && [ ! -f \"$dump.once\" ]; then touch \"$dump.once\"; exit 1; fi\n\
+         sid=\"ses_$(date +%s%N)_$$\"\n\
+         printf '{\"type\":\"step_start\",\"sessionID\":\"%s\"}\\n' \"$sid\"\n\
+         printf '{\"type\":\"step_finish\",\"sessionID\":\"%s\",\"part\":{\"reason\":\"stop\"}}\\n' \"$sid\"\n",
+    )
+    .unwrap();
+    chmod(&capture, 0o700);
+    let (d1, d2) = (s.0.join("o1.txt"), s.0.join("o2.txt"));
+    let m = s.0.join("obj.json");
+    fs::write(
+        &m,
+        json!({
+            "manifest_version": 1, "repo": s.repo(),
+            "worker": { "argv": [capture], "timeout_secs": 30 },
+            "gate": { "argv": [fixture("gate-no-fail")], "timeout_secs": 30 },
+            "tasks": [
+                { "id": "t1", "prompt": format!("ok|src/a.txt|{}", d1.display()), "scopes": ["src/a.txt"] },
+                { "id": "t2", "prompt": format!("ok|src/b.txt|{}", d2.display()), "scopes": ["src/b.txt"] },
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    private(&m);
+    let repo = s.repo();
+    let out = s.lmloop(
+        &[
+            "run",
+            "  ship\tit\nnow  ",
+            "--manifest",
+            m.to_str().unwrap(),
+            "--run-id",
+            "r1",
+            "--repo",
+            repo.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&out), 10, "{}", String::from_utf8_lossy(&out.stderr));
+    let failed_prompt = fs::read_to_string(&d2).unwrap();
+    assert_eq!(
+        failed_prompt.matches("Objective:\nship\tit\nnow").count(),
+        1
+    );
+    let resumed = s.lmloop(&["resume", "r1"], None);
+    assert_eq!(
+        code(&resumed),
+        0,
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_prompt = fs::read_to_string(&d2).unwrap();
+    assert!(resumed_prompt.contains("Inspect and continue"));
+    assert!(
+        resumed_prompt.find("Objective:").unwrap()
+            < resumed_prompt.find("Prior committed tasks").unwrap()
+    );
+    for d in [&d1, &d2] {
+        let p = fs::read_to_string(d).unwrap();
+        assert_eq!(p.matches("Objective:\nship\tit\nnow").count(), 1, "{p}");
+        assert_eq!(p.matches("ship").count(), 1, "{p}");
+    }
+    let rj: Value =
+        serde_json::from_slice(&fs::read(s.run_dir("r1").join("run.json")).unwrap()).unwrap();
+    assert_eq!(rj["policy"]["objective"], "ship\tit\nnow");
+    assert!(
+        !rj["policy"]["tasks"][0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("ship")
+    );
+    let view = lmloop::operator::Operator::new(&s.0.join("state"))
+        .view("r1")
+        .unwrap();
+    assert_eq!(view.objective.as_deref(), Some("ship\tit\nnow"));
+    // Attaching twice replaces rather than duplicates.
+    let p = lmloop::serial::load_pilot_manifest(&m).unwrap();
+    let p = lmloop::serial::with_objective(p, "a").unwrap();
+    let p = lmloop::serial::with_objective(p, "b").unwrap();
+    assert_eq!(p.objective.as_deref(), Some("b"));
+    // Legacy objective-less state stays readable and has no objective.
+    let mut legacy = rj.clone();
+    legacy["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("objective");
+    fs::write(s.run_dir("r1").join("run.json"), legacy.to_string()).unwrap();
+    assert!(
+        lmloop::operator::Operator::new(&s.0.join("state"))
+            .view("r1")
+            .unwrap()
+            .objective
+            .is_none()
+    );
+}
+
+#[test]
+fn objective_validation_is_shared_and_refuses_before_creating_a_run() {
+    let s = Scratch::new("objective-bad");
+    let m = pilot_manifest(&s, "ok|src/one.txt|a", "src/one.txt", "gate-no-fail");
+    private(&m);
+    let repo = s.repo();
+    let go = |o: &str| {
+        let out = s.lmloop(
+            &[
+                "run",
+                o,
+                "--manifest",
+                m.to_str().unwrap(),
+                "--run-id",
+                "r1",
+                "--repo",
+                repo.to_str().unwrap(),
+            ],
+            None,
+        );
+        (code(&out), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (c, e) = go(&"x".repeat(4097));
+    assert_eq!((c, e.contains("too large")), (2, true), "{e}");
+    let (c, e) = go("a\u{1b}[2Jb");
+    assert_eq!((c, e.contains("control characters")), (2, true), "{e}");
+    assert_eq!(go("   ").0, 2);
+    assert!(!s.run_dir("r1").exists());
+    for ok in [
+        "a\tb\nc",
+        &"y".repeat(4096),
+        &format!("  {}  ", "z".repeat(4096)),
+    ] {
+        assert!(lmloop::serial::validate_objective(ok).is_ok(), "{ok:?}");
+    }
+    assert!(lmloop::serial::validate_objective(&"x".repeat(4097)).is_err());
+    let dry = s.lmloop(
+        &[
+            "run",
+            "a\u{7}",
+            "--dry-run",
+            "--repo",
+            repo.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&dry), 2);
+}
+
+#[test]
+fn manifest_and_stored_objectives_cannot_bypass_validation() {
+    let s = Scratch::new("objective-policy");
+    let m = pilot_manifest(&s, "ok|src/one.txt|a", "src/one.txt", "gate-no-fail");
+    let valid: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    assert_eq!(code(&pilot(&s, "r1", &m)), 0);
+    let state_path = s.run_dir("r1").join("run.json");
+    let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    for objective in [
+        "".to_string(),
+        "   ".into(),
+        " padded ".into(),
+        "a\u{1b}".into(),
+        "x".repeat(4097),
+    ] {
+        let mut manifest = valid.clone();
+        manifest["objective"] = json!(objective);
+        fs::write(&m, manifest.to_string()).unwrap();
+        assert!(
+            lmloop::serial::load_pilot_manifest(&m).is_err(),
+            "{objective:?}"
+        );
+        let mut bad_state = state.clone();
+        bad_state["policy"]["objective"] = json!(objective);
+        fs::write(&state_path, bad_state.to_string()).unwrap();
+        let status = s.lmloop(&["status", "r1", "--json"], None);
+        assert_ne!(code(&status), 0, "{objective:?}");
+    }
+}
+
+#[test]
+fn stdin_objective_rejects_truncation_and_invalid_utf8() {
+    use std::io::Write;
+    let s = Scratch::new("objective-stdin");
+    let check = |bytes: &[u8], expected: i32, message: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+            .args(["run", "-", "--dry-run", "--repo"])
+            .arg(s.repo())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // This bounded fixture fits the pipe; the reader may close after its raw cap.
+        let _ = child.stdin.take().unwrap().write_all(bytes);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            code(&out),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(message), "{text}");
+    };
+    check(b"  build\tthis\nnow  ", 0, "build");
+    check(&[0xff], 2, "valid UTF-8");
+    check("x".repeat(4097).as_bytes(), 2, "too large");
+    check(
+        format!("{}payload", " ".repeat(16384)).as_bytes(),
+        2,
+        "too large",
+    );
+    check(format!("{}é", " ".repeat(16384)).as_bytes(), 2, "too large");
 }

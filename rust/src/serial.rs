@@ -40,6 +40,7 @@
 use crate::gate::{self, GateRecord, Outcome};
 use crate::git::{self, Repo};
 use crate::lease::{self, Claim};
+use crate::plan;
 use crate::protocol::{self, EventLog, Progress, Summary, ToolEvent, tool_event};
 use crate::state::{self, Error, Result, Store, io_err};
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,288 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 /// than that, and a truncated stream is still refused, never read as partial evidence.
 const WORKER_STREAM_BYTES: usize = 8 << 20;
 const WATCHDOG_FILE: &str = "watchdog.json";
+const PROGRESS_TEMPLATE: &str = "{run_id}";
+const PROGRESS_ARG: &str = "{progress_file}";
+const PLAN_ARG: &str = "{plan_file}";
+const PLAN_FILE: &str = "plan.md";
+const MAX_PLAN_DIR_BYTES: usize = 1024;
+/// With a plan, the whole prompt may reach 32 KiB; headers, the path line, the maximum plan,
+/// and the retry suffix are reserved before the task prompt, objective and handoff are counted.
+const MAX_PLAN_PROMPT_BYTES: usize = 32 * 1024;
+const PLAN_RESERVE: usize = plan::MAX_PLAN_BYTES + 2 * MAX_PLAN_DIR_BYTES + 1024;
+const RETRY_NOTE: &str = "\n\nThis task is being retried in a fresh session. Its existing uncommitted partial edits are preserved and snapshotted. Inspect and continue that work; do not reset, clean, or discard it. Verify the complete task before finishing.\n";
+
+/// An explicit final-component template opts into engine-owned, create-new progress files.
+/// The trusted launcher consumes PROGRESS_ARG before entering the worker sandbox.
+pub fn progress_template(w: &Watchdog) -> bool {
+    w.progress_file
+        .file_name()
+        .is_some_and(|n| n == PROGRESS_TEMPLATE)
+}
+
+pub fn progress_ready(w: &Watchdog, repo: &Path) -> Result<bool> {
+    if !progress_template(w) {
+        return match w.writer_gid {
+            Some(gid) => Progress::open_shared(&w.progress_file, repo, gid),
+            None => Progress::open(&w.progress_file, repo),
+        }
+        .map(|g| g.was_empty_at_open());
+    }
+    let parent = w.progress_file.parent().expect("absolute progress path");
+    if w.writer_gid.is_some() {
+        return Err(Error::new(
+            "watchdog",
+            "per-run progress does not support writer_gid",
+        ));
+    }
+    let canonical = fs::canonicalize(parent).map_err(io_err(parent))?;
+    let repo = fs::canonicalize(repo).map_err(io_err(repo))?;
+    if canonical != parent || paths_overlap(&canonical, &repo) || !state::private_dir(parent)? {
+        return Err(Error::new(
+            "watchdog",
+            "per-run progress requires a canonical private directory outside the checkout",
+        ));
+    }
+    Ok(true)
+}
+
+fn allocate_progress(policy: &mut Policy, wt_root: Option<&Path>, run_id: &str) -> Result<()> {
+    let repo = policy.repo.clone();
+    let Some(w) = policy
+        .worker
+        .watchdog
+        .as_mut()
+        .filter(|w| progress_template(w))
+    else {
+        return Ok(());
+    };
+    progress_ready(w, &repo)?;
+    let parent = w.progress_file.parent().expect("validated parent");
+    if wt_root.is_some_and(|r| paths_overlap(r, parent)) {
+        return Err(Error::new(
+            "watchdog",
+            "per-run progress must be outside the worktree root",
+        ));
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(io_err(parent))?;
+    let metadata = directory.metadata().map_err(io_err(parent))?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(Error::new("watchdog", "unsafe per-run progress directory"));
+    }
+    let name = format!("{run_id}.progress");
+    let cname = CString::new(name.as_str()).expect("generated name");
+    // SAFETY: the pinned directory and generated NUL-free filename live through openat.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io_err(parent)(std::io::Error::last_os_error()));
+    }
+    // SAFETY: successful openat returned a new owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.sync_all().map_err(io_err(parent))?;
+    directory.sync_all().map_err(io_err(parent))?;
+    let current = fs::symlink_metadata(parent).map_err(io_err(parent))?;
+    if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+        return Err(Error::new(
+            "watchdog",
+            "per-run progress directory moved; retained file requires inspection",
+        ));
+    }
+    w.progress_file = parent.join(name);
+    Ok(())
+}
+
+/// A fresh per-run 0700 directory under the explicit plan root, outside the checkout, worktree
+/// root and state root. ponytail: no sandbox bind or containment is implemented here.
+fn allocate_plan(
+    store: &Store,
+    policy: &Policy,
+    wt_root: Option<&Path>,
+    run_id: &str,
+) -> Result<Option<PlanState>> {
+    let Some(cfg) = &policy.plan else {
+        return Ok(None);
+    };
+    let root = &cfg.dir;
+    check_plan_root(store, policy, wt_root)?;
+    let bad = |m: &str| Error::new("plan", m.to_string());
+    let pinned = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .map_err(io_err(root))?;
+    let m = pinned.metadata().map_err(io_err(root))?;
+    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(bad("unsafe plan.dir"));
+    }
+    let cname = CString::new(run_id).map_err(|_| bad("invalid run id"))?;
+    let dir = root.join(run_id);
+    // SAFETY: pinned directory and NUL-free name live through the calls.
+    if unsafe { libc::mkdirat(pinned.as_raw_fd(), cname.as_ptr(), 0o700) } < 0 {
+        return Err(io_err(&dir)(std::io::Error::last_os_error()));
+    }
+    // SAFETY: as above; the child is opened without following links.
+    let fd = unsafe {
+        libc::openat(
+            pinned.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io_err(&dir)(std::io::Error::last_os_error()));
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    let child = unsafe { File::from_raw_fd(fd) };
+    let cm = child.metadata().map_err(io_err(&dir))?;
+    let now = fs::symlink_metadata(root).map_err(io_err(root))?;
+    if cm.uid() != unsafe { libc::geteuid() }
+        || cm.mode() & 0o077 != 0
+        || (now.dev(), now.ino()) != (m.dev(), m.ino())
+    {
+        return Err(bad(
+            "plan run directory is unsafe or plan.dir moved; retained for inspection",
+        ));
+    }
+    child.sync_all().map_err(io_err(&dir))?;
+    pinned.sync_all().map_err(io_err(root))?;
+    Ok(Some(PlanState { dir, version: 0 }))
+}
+
+/// Plan root must be canonical, private and disjoint from repo, worktree root and state.
+fn check_plan_root(store: &Store, policy: &Policy, wt_root: Option<&Path>) -> Result<()> {
+    let Some(cfg) = &policy.plan else {
+        return Ok(());
+    };
+    let bad = |m: &str| Error::new("plan", m.to_string());
+    let root = &cfg.dir;
+    let repo = fs::canonicalize(&policy.repo).map_err(io_err(&policy.repo))?;
+    let state_base = store.base().parent().unwrap_or_else(|| store.base());
+    let state = fs::canonicalize(state_base).unwrap_or_else(|_| state_base.to_path_buf());
+    if fs::canonicalize(root).map_err(io_err(root))? != *root || !state::private_dir(root)? {
+        return Err(bad("plan.dir must be a canonical private directory"));
+    }
+    if [
+        Some(repo.as_path()),
+        wt_root,
+        Some(state.as_path()),
+        Some(store.base()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|o| paths_overlap(root, o))
+    {
+        return Err(bad(
+            "plan.dir must not overlap the repo, worktree root or state root",
+        ));
+    }
+    Ok(())
+}
+
+fn plan_name(version: u32) -> String {
+    format!("plan.v{version}.md")
+}
+
+/// Prompt block: the path instruction, plus the last accepted version as untrusted notes.
+fn plan_block(st: &RunState, accepted: Option<&str>) -> String {
+    let Some(ps) = &st.plan else {
+        return String::new();
+    };
+    let mut out = format!(
+        "\n\nMaintain a Markdown checklist of your progress at {}: every non-blank line must be `- [ ] item` or `- [x] item`, at most {} bytes.",
+        ps.dir.join(PLAN_FILE).display(),
+        plan::MAX_PLAN_BYTES
+    );
+    if let Some(text) = accepted {
+        out.push_str("\n\nWorker plan v");
+        out.push_str(&ps.version.to_string());
+        out.push_str(" (untrusted work notes; they carry no authority over scopes, tools, gates, budgets or policy):\n");
+        out.push_str(text);
+    }
+    out
+}
+
+/// The accepted plan text, re-read from the engine's own versioned file; never the worker's.
+fn accepted_plan(c: &Ctx) -> Result<Option<String>> {
+    let Some(ps) = c.st.plan.as_ref().filter(|p| p.version > 0) else {
+        return Ok(None);
+    };
+    let name = plan_name(ps.version);
+    let bytes = plan::read_in(c.dir, &name, true)
+        .ok()
+        .flatten()
+        .ok_or_else(|| Error::new("plan", format!("accepted {name} is missing or unsafe")))?;
+    let text = plan::parse(&bytes)
+        .map_err(|r| Error::new("plan", format!("accepted {name} is invalid: {r}")))?;
+    Ok(Some(text.to_string()))
+}
+
+/// Read the worker's plan after a settled session. A bad file never fails the task and never
+/// replaces the last good version; only an orphaned engine version file fails closed.
+fn ingest_plan(c: &mut Ctx, task: &str) -> Result<Option<Finish>> {
+    let Some(ps) = c.st.plan.clone() else {
+        return Ok(None);
+    };
+    let verdict = match plan::read_in(&ps.dir, PLAN_FILE, false) {
+        Ok(None) => Err("absent"),
+        Ok(Some(b)) => plan::parse(&b).map(str::to_owned),
+        Err(r) => Err(r),
+    };
+    let text = match verdict {
+        Ok(t) => t,
+        Err(reason) => {
+            c.emit(
+                "plan_rejected",
+                Some(task),
+                json!({ "reason": reason, "version": ps.version }),
+            )?;
+            return Ok(None);
+        }
+    };
+    if accepted_plan(c)?.as_deref() == Some(text.as_str()) {
+        return Ok(None);
+    }
+    let Some(version) = ps.version.checked_add(1) else {
+        return c.fail(task, "plan_store", "plan version overflow");
+    };
+    let path = c.dir.join(plan_name(version));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
+    if let Err(e) = written {
+        // An orphan (or any failure) is retained evidence: never truncated, reused or removed.
+        return c.fail(
+            task,
+            "plan_store",
+            &format!("{}: {e}; retained for inspection", path.display()),
+        );
+    }
+    File::open(c.dir)
+        .and_then(|d| d.sync_all())
+        .map_err(io_err(c.dir))?;
+    c.st.plan = Some(PlanState { version, ..ps });
+    c.save()?;
+    c.emit(
+        "plan_accepted",
+        Some(task),
+        json!({ "version": version, "bytes": text.len() }),
+    )?;
+    Ok(None)
+}
 
 /// Preserve replaceable evidence before retrying. Logs keep their unique filenames and the
 /// journal remains append-only; neither needs copying. Incomplete archive files are never reused.
@@ -180,6 +463,53 @@ pub struct Policy {
     pub tasks: Vec<Task>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeConfig>,
+    /// The requester's objective, sent to the worker once per session after the task prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    /// Opt-in worker plan: an explicit external private root for per-run plan directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanConfig {
+    pub dir: PathBuf,
+}
+
+/// Engine state for a run's plan: the derived per-run directory and last accepted version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanState {
+    pub dir: PathBuf,
+    #[serde(default)]
+    pub version: u32,
+}
+
+pub const MAX_OBJECTIVE_BYTES: usize = 4 * 1024;
+
+/// The one objective rule (CLI and browser): trimmed; non-empty; at most `MAX_OBJECTIVE_BYTES`;
+/// no control characters except newline and tab. Returns the trimmed text.
+pub fn validate_objective(text: &str) -> std::result::Result<String, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("objective must not be empty".into());
+    }
+    if t.len() > MAX_OBJECTIVE_BYTES {
+        return Err("objective is too large".into());
+    }
+    if t.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("objective contains control characters".into());
+    }
+    Ok(t.to_string())
+}
+
+fn objective_block(p: &Policy) -> String {
+    p.objective
+        .as_ref()
+        .map_or_else(String::new, |o| format!("\n\nObjective:\n{o}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +628,8 @@ pub struct RunState {
     pub pilot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanState>,
 }
 
 impl RunState {
@@ -322,6 +654,11 @@ pub enum Finish {
 }
 
 fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), String> {
+    if let Some(objective) = &p.objective
+        && validate_objective(objective)? != *objective
+    {
+        return Err("objective must be trimmed".into());
+    }
     if p.manifest_version != MANIFEST_VERSION {
         return Err(format!("manifest_version must be {MANIFEST_VERSION}"));
     }
@@ -352,6 +689,13 @@ fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), String> {
                 if !w.progress_file.is_absolute() || file.contains('\0') {
                     return Err("watchdog.progress_file must be an absolute path".into());
                 }
+                let handoffs = c.argv.iter().filter(|a| *a == PROGRESS_ARG).count();
+                // A stored policy keeps the argument after its template was replaced.
+                if handoffs > 1 || (progress_template(w) && handoffs != 1) {
+                    return Err(format!(
+                        "worker.argv must contain {PROGRESS_ARG} exactly once with a per-run progress_file, otherwise never"
+                    ));
+                }
                 if !range.contains(&w.startup_secs) || !range.contains(&w.idle_secs) {
                     return Err(format!(
                         "watchdog startup_secs and idle_secs must be 1-{MAX_TIMEOUT_SECS}"
@@ -359,6 +703,18 @@ fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), String> {
                 }
             }
             _ => {}
+        }
+    }
+    let plan_args = p.worker.argv.iter().filter(|a| *a == PLAN_ARG).count();
+    if plan_args != usize::from(p.plan.is_some()) {
+        return Err(format!(
+            "worker.argv must contain {PLAN_ARG} exactly once with plan, otherwise never"
+        ));
+    }
+    if let Some(c) = &p.plan {
+        let b = c.dir.as_os_str().as_encoded_bytes();
+        if !c.dir.is_absolute() || b.contains(&0) || b.len() > MAX_PLAN_DIR_BYTES {
+            return Err("plan.dir must be an absolute path without NUL, at most 1024 bytes".into());
         }
     }
     if !pilot
@@ -404,12 +760,24 @@ fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), String> {
         if p.tasks[..i].iter().any(|o| o.id == t.id) {
             return Err(format!("duplicate task id {:?}", t.id));
         }
-        let max_prompt = if i == 0 {
-            MAX_PROMPT_BYTES
+        let (total, reserve) = if p.plan.is_some() {
+            (MAX_PLAN_PROMPT_BYTES, PLAN_RESERVE + RETRY_NOTE.len())
         } else {
-            MAX_PROMPT_BYTES - HANDOFF_HEADER.len() - MAX_HANDOFF_BYTES
+            (MAX_PROMPT_BYTES, 0)
         };
-        if t.prompt.trim().is_empty() || t.prompt.len() > max_prompt || t.prompt.contains('\0') {
+        let handoff = if i == 0 {
+            0
+        } else {
+            HANDOFF_HEADER.len() + MAX_HANDOFF_BYTES
+        };
+        // Task prompts stay bounded as before; the extra room is only for the plan.
+        let max_prompt = total
+            .saturating_sub(reserve + handoff)
+            .min(MAX_PROMPT_BYTES - handoff);
+        if t.prompt.trim().is_empty()
+            || t.prompt.len() + objective_block(p).len() > max_prompt
+            || t.prompt.contains('\0')
+        {
             return Err(format!(
                 "task {:?}: prompt must be 1-{max_prompt} bytes",
                 t.id
@@ -441,12 +809,10 @@ pub fn load_private_pilot_manifest(path: &Path) -> std::result::Result<Policy, S
     parse(&text, true)
 }
 
-/// A one-task pilot template with the requester's objective appended to the task prompt,
-/// revalidated (so the prompt size cap still holds). Only the prompt changes.
+/// A pilot template with the requester's objective set (replacing any prior one), revalidated
+/// so the combined prompt cap holds. Task prompts are untouched; the engine injects it.
 pub fn with_objective(mut p: Policy, objective: &str) -> std::result::Result<Policy, String> {
-    for t in &mut p.tasks {
-        t.prompt = format!("{}\n\nObjective:\n{objective}", t.prompt);
-    }
+    p.objective = Some(validate_objective(objective)?);
     validate(&p, true)?;
     Ok(p)
 }
@@ -584,6 +950,14 @@ pub fn read_state(dir: &Path, run_id: &str) -> Result<Option<RunState>> {
     }
     let st: RunState = serde_json::from_value(value).map_err(|e| bad(e.to_string()))?;
     validate(&st.policy, st.pilot).map_err(|m| bad(format!("stored policy: {m}")))?;
+    let planned = match (&st.policy.plan, &st.plan) {
+        (None, None) => true,
+        (Some(c), Some(ps)) => ps.dir == c.dir.join(run_id),
+        _ => false,
+    };
+    if !planned {
+        return Err(bad("plan state does not match the policy and run id".into()));
+    }
     if st.run_id != run_id || st.next_task > st.policy.tasks.len() {
         return Err(bad(
             "run.json does not belong to this run or is inconsistent".into(),
@@ -1188,7 +1562,9 @@ fn retry_repo(st: &RunState, dir: &Path, retry: &PartialRetry) -> Result<Repo> {
         .last()
         .map(|d| d.commit.as_str())
         .or_else(|| st.worktree.as_ref().map(|w| w.base_head.as_str()));
-    if retry.task != t.id || expected != Some(retry.snapshot.head.as_str()) {
+    // `None` only for a shared-repo run stopped before its first commit: the snapshot's head
+    // is then the checkpoint, and `open_failed_retry` below still pins HEAD to it.
+    if retry.task != t.id || expected.is_some_and(|e| e != retry.snapshot.head) {
         return Err(Error::new(
             "retry_mismatch",
             "partial retry does not match task checkpoint",
@@ -1254,19 +1630,41 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         },
         None => None,
     };
+    let accepted = match accepted_plan(c) {
+        Ok(a) => a,
+        Err(e) => return c.fail(id, "plan_invalid", &e.message),
+    };
+    let task_prompt = format!(
+        "{}{}{}",
+        t.prompt,
+        objective_block(&policy),
+        plan_block(&c.st, accepted.as_deref())
+    );
     let mut prompt = if c.st.done.is_empty() {
-        t.prompt.clone()
+        task_prompt
     } else {
         format!(
             "{}{HANDOFF_HEADER}{}",
-            t.prompt,
+            task_prompt,
             render_handoff(&c.st.done, &repo.head, &t.scopes)
         )
     };
     if c.st.partial_retry.is_some() {
-        prompt.push_str("\n\nThis task is being retried in a fresh session. Its existing uncommitted partial edits are preserved and snapshotted. Inspect and continue that work; do not reset, clean, or discard it. Verify the complete task before finishing.\n");
+        prompt.push_str(RETRY_NOTE);
     }
     let mut argv = policy.worker.argv.clone();
+    if let Some(ps) = &c.st.plan {
+        for arg in argv.iter_mut().filter(|a| *a == PLAN_ARG) {
+            *arg = ps.dir.join(PLAN_FILE).to_string_lossy().into_owned();
+        }
+    }
+    if let Some(w) = &policy.worker.watchdog {
+        for arg in &mut argv {
+            if arg == PROGRESS_ARG {
+                *arg = w.progress_file.to_string_lossy().into_owned();
+            }
+        }
+    }
     argv.push(prompt);
     let watched = dog.is_some();
     let mut watch = |out: &[u8]| dog.as_mut().and_then(|d| d.observe(out));
@@ -1279,6 +1677,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         watched.then_some(&mut watch),
     )?;
     let tripped = dog.map(Dog::finish).transpose()?.flatten();
+    if let Some(f) = ingest_plan(c, id)? {
+        return Ok(Some(f));
+    }
     if rec.outcome == Outcome::Cancelled {
         return stop_now(c, id, "the worker");
     }
@@ -1617,6 +2018,11 @@ fn begin(
             format!("run {run_id} already exists; use fixture-resume")
         }));
     }
+    // Only once this new run ID is ours, and before run.json, so a refusal publishes nothing.
+    // ponytail: a later pre-save failure leaves the file and that run ID refuses; use a new ID.
+    let mut policy = policy;
+    allocate_progress(&mut policy, pinned_wt_root.as_deref(), run_id)?;
+    let plan_state = allocate_plan(store, &policy, pinned_wt_root.as_deref(), run_id)?;
     let log = match journal(&dir, run_id, false)? {
         Ok(l) => l,
         Err(f) => return Ok(f),
@@ -1677,6 +2083,7 @@ fn begin(
             updated_at_unix: 0,
             pilot,
             worktree: worktree_state,
+            plan: plan_state,
         },
         fresh_run: true,
     };
@@ -1690,7 +2097,7 @@ pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
 }
 
 /// Continue a paused, stopped, idle, or committing run. `on_ready` fires once ownership,
-/// checkout guard, state checks, optional stopped-worktree reset, and journal recovery have
+/// checkout guard, state checks, retained-work snapshot, and journal recovery have
 /// all succeeded — right before `drive` begins executing tasks.
 pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -> Result<Finish> {
     resume_with_idle(store, run_id, None, on_ready)
@@ -1718,6 +2125,24 @@ pub fn resume_with_idle(
     let Some(st) = read_state(&dir, run_id)? else {
         return Ok(Finish::NoRun);
     };
+    if let Some(ps) = st.plan.as_ref().filter(|_| st.phase != RunPhase::Complete) {
+        let wt = match &st.policy.worktree {
+            Some(w) => Some(fs::canonicalize(&w.root).map_err(io_err(&w.root))?),
+            None => None,
+        };
+        let ok = check_plan_root(store, &st.policy, wt.as_deref()).and_then(|()| {
+            if fs::canonicalize(&ps.dir).ok().as_deref() == Some(ps.dir.as_path()) {
+                state::private_dir(&ps.dir)
+            } else {
+                Ok(false)
+            }
+        });
+        if !matches!(ok, Ok(true)) {
+            return Ok(Finish::NeedsReconciliation(format!(
+                "run {run_id}: plan directory is missing or unsafe; nothing was changed"
+            )));
+        }
+    }
     if idle_secs.is_some() && (st.phase != RunPhase::Failed || st.policy.worker.watchdog.is_none())
     {
         return Ok(Finish::Usage(
@@ -1762,36 +2187,51 @@ pub fn resume_with_idle(
     // Only resumable phases reach the journal; every refusal below preserves live state and Git.
     match st.phase {
         RunPhase::Complete => return Ok(Finish::Complete),
-        RunPhase::Failed => {
+        // Failed and stopped runs share one retry path: retained edits are validated and
+        // snapshotted, never reset (docs/design.md, Failure and stop).
+        RunPhase::Failed | RunPhase::Stopped => {
+            let what = if st.phase == RunPhase::Failed {
+                "failed"
+            } else {
+                "stopped"
+            };
             if st.next_task >= st.policy.tasks.len() {
-                return refuse("the run failed with no remaining tasks");
+                return refuse(&format!("the {what} run has no remaining tasks"));
             }
             if st.intent.is_some() {
-                return refuse("the failed run has an unresolved commit intent");
+                return refuse(&format!("the {what} run has an unresolved commit intent"));
             }
-            if expected_head().is_none()
-                || st.done.len() != st.next_task
+            // ponytail: a shared-repo run stopped before its first commit has no recorded
+            // checkpoint, so HEAD movement since launch is undetectable; the scope and index
+            // checks below still apply. Upgrade: record the start head in run.json.
+            let start_head = (st.phase == RunPhase::Stopped && expected_head().is_none())
+                .then(|| git(st.active_repo(), &["rev-parse", "--verify", "-q", "HEAD"]).ok())
+                .flatten();
+            let Some(head) = expected_head().or(start_head.as_deref()) else {
+                return refuse(&format!(
+                    "the {what} run has no trustworthy committed checkpoint"
+                ));
+            };
+            if st.done.len() != st.next_task
                 || st
                     .done
                     .iter()
                     .zip(&st.policy.tasks)
                     .any(|(d, t)| d.task != t.id)
             {
-                return refuse("the failed run has no trustworthy committed checkpoint");
+                return refuse(&format!(
+                    "the {what} run has no trustworthy committed checkpoint"
+                ));
             }
             let scopes: Vec<&str> = st.policy.tasks[st.next_task]
                 .scopes
                 .iter()
                 .map(String::as_str)
                 .collect();
-            let checked = Repo::open_failed_retry(
-                st.active_repo(),
-                expected_head().expect("checked"),
-                &scopes,
-            );
+            let checked = Repo::open_failed_retry(st.active_repo(), head, &scopes);
             if let Err(e) = &checked {
                 return refuse(&format!(
-                    "cannot safely resume failed worktree ({}): {}",
+                    "cannot safely resume {what} worktree ({}): {}",
                     e.kind, e.message
                 ));
             }
@@ -1802,7 +2242,7 @@ pub fn resume_with_idle(
                     .as_deref()
                     != Some(expected_ref.as_str())
                 {
-                    return refuse("the failed worktree is on another branch");
+                    return refuse(&format!("the {what} worktree is on another branch"));
                 }
             }
             if let Some(w) = &st.policy.worker.watchdog {
@@ -1817,7 +2257,7 @@ pub fn resume_with_idle(
                     ));
                 }
             }
-            if st.pilot && st.policy.tasks.len() <= 1 {
+            if st.phase == RunPhase::Failed && st.pilot && st.policy.tasks.len() <= 1 {
                 return refuse("single-task pilot is one-shot");
             }
             if st.resume_pending.is_some() {
@@ -1880,17 +2320,6 @@ pub fn resume_with_idle(
                 }
             }
         }
-        RunPhase::Stopped => {
-            if st.next_task >= st.policy.tasks.len() {
-                return refuse("the run was stopped with no remaining tasks");
-            }
-            if let Err(e) = Repo::verify_resettable(st.active_repo(), expected_head()) {
-                return refuse(&format!(
-                    "cannot safely reset stopped worktree ({}): {}",
-                    e.kind, e.message
-                ));
-            }
-        }
         RunPhase::Worker | RunPhase::Gate => {
             return refuse(
                 "the previous owner was lost mid-task; the worktree may hold unverified work",
@@ -1940,44 +2369,18 @@ pub fn resume_with_idle(
             c.save()?;
             c.emit("run_resumed", None, json!({ "next_task": c.st.next_task }))?;
         }
-        RunPhase::Stopped => {
-            // Resuming a stopped run discards any uncommitted edits from an interrupted task so
-            // it restarts cleanly from the last committed step.
-            let exp =
-                c.st.done
-                    .last()
-                    .map(|d| d.commit.clone())
-                    .or_else(|| c.st.worktree.as_ref().map(|w| w.base_head.clone()));
-            let discarded = match Repo::discard_uncommitted(c.st.active_repo(), exp.as_deref()) {
-                Ok(d) => d,
-                Err(e) => {
-                    return Ok(Finish::NeedsReconciliation(format!(
-                        "run {run_id}: cannot reset stopped worktree ({}): {}",
-                        e.kind, e.message
-                    )));
-                }
-            };
-            archive_controls(&dir, &["PAUSE", "STOP", "STOP-NOW"])?;
-            c.st.phase = RunPhase::Idle;
-            c.st.failure = None;
-            c.save()?;
-            c.emit(
-                "run_resumed",
-                None,
-                json!({
-                    "from": "stopped",
-                    "next_task": c.st.next_task,
-                    "discarded_worktree": discarded,
-                }),
-            )?;
-        }
-        RunPhase::Failed => {
+        RunPhase::Failed | RunPhase::Stopped => {
             let retry = if let Some(pending) = c.st.resume_pending.clone() {
                 pending
             } else {
                 let archive = archive_failed_attempt(&dir, partial_retry.as_ref())?;
                 let previous_idle = c.st.policy.worker.watchdog.as_ref().map(|w| w.idle_secs);
-                let retry = json!({ "from": "failed", "next_task": c.st.next_task,
+                let from = if phase == RunPhase::Failed {
+                    "failed"
+                } else {
+                    "stopped"
+                };
+                let retry = json!({ "from": from, "next_task": c.st.next_task,
                     "evidence": archive, "previous_idle_secs": previous_idle, "idle_secs": idle_secs.or(previous_idle) });
                 c.st.partial_retry = partial_retry;
                 c.st.resume_pending = Some(retry.clone());

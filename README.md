@@ -17,6 +17,10 @@ tools), and [`opencode`](https://github.com/opencode-ai/opencode). Tools, skills
 models and prompts belong to the agent; the loop's only jobs are isolation,
 iteration, and never throwing work away.
 
+> **Status.** Usage below describes the legacy Python lmloop. The Rust rewrite
+> targets the contract in [docs/design.md](docs/design.md#rust-harness-contract-target-not-implemented);
+> its current operator docs are [rust/README.md](rust/README.md).
+
 ## Documentation
 
 | Document | For |

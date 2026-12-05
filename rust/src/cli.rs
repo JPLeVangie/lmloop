@@ -29,7 +29,6 @@ const EXIT_PAUSED: u8 = 12;
 const EXIT_NO_RUN: u8 = 3;
 const EXIT_INVALID: u8 = 4;
 const EXIT_UNAVAILABLE: u8 = 69;
-const MAX_OBJECTIVE_BYTES: u64 = 256 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -78,7 +77,7 @@ enum Cmd {
     FixtureRun(FixtureRunArgs),
     /// FIXTURE ONLY: continue a fixture run; recovers a completed commit, refuses ambiguous states.
     FixtureResume(FixtureResumeArgs),
-    /// Resume a paused or stopped run from its last committed task (discards uncommitted work from a hard-stopped task).
+    /// Resume a paused, stopped or failed run from its last committed task (an interrupted task's uncommitted work is kept and continued).
     Resume(FixtureResumeArgs),
     /// PILOT: one operator-manifest task through the serial gate-checked commit; needs an explicit --state-root. Not production.
     PilotRun(FixtureRunArgs),
@@ -417,21 +416,27 @@ fn usage_error(msg: &str) -> u8 {
 
 fn run(a: RunArgs, root: Option<PathBuf>, explicit: bool) -> Result<u8, Error> {
     let objective = if a.objective == "-" {
-        let mut text = String::new();
+        // Bound raw input before decoding; never accept a truncated objective prefix.
+        let limit = serial::MAX_OBJECTIVE_BYTES * 4;
+        let mut bytes = Vec::new();
         std::io::stdin()
-            .take(MAX_OBJECTIVE_BYTES + 1)
-            .read_to_string(&mut text)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| Error::new("io", format!("stdin: {e}")))?;
-        text
+        if bytes.len() > limit {
+            return Ok(usage_error("objective is too large"));
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return Ok(usage_error("objective must be valid UTF-8")),
+        }
     } else {
         a.objective
     };
-    if objective.trim().is_empty() {
-        return Ok(usage_error("objective must not be empty"));
-    }
-    if objective.len() as u64 > MAX_OBJECTIVE_BYTES {
-        return Ok(usage_error("objective is too large"));
-    }
+    let objective = match serial::validate_objective(&objective) {
+        Ok(o) => o,
+        Err(m) => return Ok(usage_error(&m)),
+    };
     let repo = match a.repo {
         Some(r) => r,
         None => std::env::current_dir().map_err(|e| Error::new("io", e.to_string()))?,
@@ -442,9 +447,13 @@ fn run(a: RunArgs, root: Option<PathBuf>, explicit: bool) -> Result<u8, Error> {
         )));
     }
     if let (Some(manifest), Some(run_id)) = (&a.manifest, &a.run_id) {
-        // The manifest's task prompts are the work; the objective is never sent to the worker.
-        eprintln!("lmloop: objective is not sent to the worker; the manifest's task prompts are");
-        return launch_pilot(manifest_prepare(root, explicit, run_id, manifest, &repo));
+        let prepared =
+            manifest_prepare(root, explicit, run_id, manifest, &repo).and_then(|(r, i, p)| {
+                serial::with_objective(p, &objective)
+                    .map(|p| (r, i, p))
+                    .map_err(|m| Error::new("usage", m))
+            });
+        return launch_pilot(prepared);
     }
     if !a.dry_run {
         eprintln!(

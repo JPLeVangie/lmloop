@@ -193,6 +193,8 @@ pub struct RunView {
     pub tasks: Vec<TaskView>,
     /// True only for a serial run in `complete` with every task committed.
     pub complete: bool,
+    /// The run's stored objective (from policy), if it has one.
+    pub objective: Option<String>,
     pub evidence: String,
     pub decision: Option<DecisionRecord>,
     /// Log file names, oldest first, at most the newest 50.
@@ -350,6 +352,10 @@ impl Operator {
                 .find(|e| e.kind == "task_started")
                 .map(|e| e.at_unix)
         });
+        let objective = match &ins.loaded {
+            Loaded::Serial(st) => st.policy.objective.as_deref().map(|o| clean(o, true)),
+            Loaded::Diagnostic(_) => None,
+        };
         let (tasks, complete, evidence, branch) = match &ins.loaded {
             Loaded::Serial(st) => (
                 tasks(st),
@@ -368,6 +374,7 @@ impl Operator {
             actions: ins.actions,
             tasks,
             complete,
+            objective,
             evidence: evidence.into(),
             decision: ins.decision,
             logs,
@@ -674,7 +681,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
         match phase {
             Paused => Available::yes("continues from the persisted manifest"),
             Stopped if st.next_task < st.policy.tasks.len() => Available::yes(
-                "discards any uncommitted work from the interrupted task and redoes it from the last committed step",
+                "keeps the interrupted task's uncommitted work, snapshots it and continues it in a fresh session; unsafe or out-of-scope work is refused",
             ),
             Stopped => Available::no("stopped with no remaining tasks"),
             Idle => Available::yes("the owner exited between tasks; the engine continues"),
@@ -1411,6 +1418,8 @@ mod tests {
                     },
                     tasks,
                     worktree: None,
+                    objective: None,
+                    plan: None,
                 },
                 phase: RunPhase::Idle,
                 next_task: 0,
@@ -1422,6 +1431,7 @@ mod tests {
                 updated_at_unix: 0,
                 pilot: true,
                 worktree: None,
+                plan: None,
             })
         };
         let one = actions(&mk(1), true, &[], false);

@@ -1026,7 +1026,7 @@ fn help_lines() -> Vec<Line<'static>> {
         "S              stop now, tears down worker (confirm)",
         "R              resume a paused or stopped run (runs the engine in this process)",
         "N              launch one pilot task: review the manifest, Ctrl-Y to run (bare lmloop only)",
-        "               stopped runs discard uncommitted work from an interrupted task on resume",
+        "               stopped runs keep an interrupted task's uncommitted work on resume",
         "a              approve, with optional note (final)",
         "c              request changes, note required (final)",
         "?              this help",

@@ -1348,10 +1348,8 @@ fn launch_starts_one_pilot_through_the_engine_and_names_the_created_run() {
     .unwrap();
     assert_eq!(st["pilot"], true);
     let prompt = st["policy"]["tasks"][0]["prompt"].as_str().unwrap();
-    assert!(
-        prompt.starts_with("ok|src/one.txt|from-template") && prompt.ends_with("add the file"),
-        "{prompt}"
-    );
+    assert_eq!(prompt, "ok|src/one.txt|from-template");
+    assert_eq!(st["policy"]["objective"], "add the file");
     assert_eq!(st["policy"]["tasks"][0]["scopes"], json!(["src/one.txt"]));
 
     // One-shot: no resume, and a second launch gets its own fresh id.
@@ -1662,9 +1660,11 @@ fn a_one_shot_launch_that_fails_before_any_worker_pulse_still_spends_the_shot() 
     let id = r.json()["id"].as_str().unwrap().to_string();
     wait_phase(a, &id, "failed");
     assert_eq!(fs::read(&progress).unwrap(), b"", "the worker never pulsed");
+    // A stale revision is refused before the checkout guard, so probe with the current one.
     // The checkout is now dirty as well, but the spent shot is what is reported.
+    let rev = demo(a)["revision"].as_str().unwrap().to_string();
     let t = Instant::now();
-    while launch_demo(a, "0").kind() == "busy" {
+    while launch_demo(a, &rev).kind() == "busy" {
         assert!(t.elapsed() < Duration::from_secs(10), "slot never freed");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1846,18 +1846,17 @@ fn web_launch_multi_task_isolated_worktree_end_to_end() {
     assert!(!s.0.join("repo/src/one.txt").exists());
     assert!(wt_root.join(&id).join("src/one.txt").exists());
     assert!(wt_root.join(&id).join("docs/two.txt").exists());
-    // Objective was appended to both tasks in persisted policy.
+    // Objective is stored separately in policy, not appended to task prompts.
     let st: Value = serde_json::from_slice(
         &fs::read(s.state().join(format!("v1/runs/{id}/run.json"))).unwrap(),
     )
     .unwrap();
     for i in [0, 1] {
         let prompt = st["policy"]["tasks"][i]["prompt"].as_str().unwrap();
-        assert!(
-            prompt.ends_with("build both parts"),
-            "task {i} missing objective: {prompt}"
-        );
+        assert!(!prompt.contains("build both parts"), "task {i}: {prompt}");
     }
+    assert_eq!(st["policy"]["objective"], "build both parts");
+    assert_eq!(detail["objective"], "build both parts");
 }
 
 #[test]
@@ -1899,10 +1898,14 @@ fn web_restart_does_not_kill_running_worker_and_pwa_assets_are_served() {
     let res = post(&a1, "/api/runs/r1/resume", json!({}));
     assert_eq!(res.status, 202, "{}", res.body);
     let t = Instant::now();
-    while get(&a1, "/api/runs/r1").json()["actions"]["stop_now"]["available"] != true {
+    loop {
+        let v = get(&a1, "/api/runs/r1").json();
+        if v["phase"] == "worker" && v["actions"]["stop_now"]["available"] == true {
+            break;
+        }
         assert!(
             t.elapsed() < Duration::from_secs(20),
-            "worker never started"
+            "worker never started: {v}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
