@@ -4,9 +4,9 @@
 //!
 //! Containment boundary: the gate leads its own process group and that group
 //! is killed on exit, timeout or signal. A descendant that changes group
-//! (`setsid`) escapes it, and if this process itself is SIGKILLed nothing
-//! tears the group down; the run is then reported as an owner-lost
-//! `gate_running` snapshot. Neither case is claimed to be contained.
+//! (`setsid`) escapes it. Parent death kills the direct child on Linux, not
+//! its whole group; descendants need their own containment. An owner-lost
+//! `gate_running` snapshot is not proof that every descendant stopped.
 
 use crate::state::{self, Error, Result, io_err};
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,19 @@ impl Drop for SignalScope {
     }
 }
 
+fn arm_parent_death(expected: libc::pid_t) -> io::Result<()> {
+    // SAFETY: no pointers or allocation; valid in a pre_exec hook.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if expected <= 1 || libc::getppid() != expected {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
+
 fn kill_group(pid: u32) {
     // SAFETY: plain signal to the process group we created with process_group(0).
     unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
@@ -244,7 +257,16 @@ pub fn run_monitored(
         return done(record);
     };
     let started = Instant::now();
-    let spawned = Command::new(program)
+    let owner_pid = std::process::id() as libc::pid_t;
+    let mut command = Command::new(program);
+    // SAFETY: the hook only makes async-signal-safe Linux syscalls and checks
+    // the PID captured BEFORE fork, not a possibly already-reparented getppid().
+    // PDEATHSIG tracks the spawning thread: this thread monitors until exit.
+    // Do not apply this hook to the deliberately detached web worker.
+    unsafe {
+        command.pre_exec(move || arm_parent_death(owner_pid));
+    }
+    let spawned = command
         .args(args)
         .current_dir(cwd)
         .env_clear()
@@ -417,4 +439,107 @@ pub fn write_log(mut sink: LogSink, exec: &mut Executed) -> Result<()> {
         .map_err(|e| Error::new("io", format!("{}: {e}", sink.name)))?;
     exec.record.log = Some(sink.name);
     Ok(())
+}
+
+#[cfg(test)]
+mod parent_death_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_reparented_child_and_kills_armed_child() {
+        for before_registration in [true, false] {
+            // Fork an isolated subreaper; never change the test harness's reaping.
+            // After fork these branches use only syscalls and the pre_exec hook.
+            unsafe {
+                let supervisor = libc::fork();
+                assert!(supervisor >= 0);
+                if supervisor == 0 {
+                    libc::alarm(5);
+                    if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) != 0 {
+                        libc::_exit(10);
+                    }
+                    let (mut gate, mut info, mut ready) = ([0; 2], [0; 2], [0; 2]);
+                    if libc::pipe(gate.as_mut_ptr()) != 0
+                        || libc::pipe(info.as_mut_ptr()) != 0
+                        || libc::pipe(ready.as_mut_ptr()) != 0
+                    {
+                        libc::_exit(11);
+                    }
+                    let owner = libc::fork();
+                    if owner < 0 {
+                        libc::_exit(12);
+                    }
+                    if owner == 0 {
+                        libc::alarm(4);
+                        let expected = libc::getpid();
+                        let child = libc::fork();
+                        if child < 0 {
+                            libc::_exit(13);
+                        }
+                        if child == 0 {
+                            libc::alarm(3);
+                            let mut byte = 0u8;
+                            if before_registration {
+                                libc::read(gate[0], (&mut byte as *mut u8).cast(), 1);
+                                let rejected = arm_parent_death(expected)
+                                    .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH));
+                                libc::_exit(if rejected { 0 } else { 14 });
+                            }
+                            if arm_parent_death(expected).is_err() {
+                                libc::_exit(15);
+                            }
+                            libc::write(ready[1], (&byte as *const u8).cast(), 1);
+                            loop {
+                                libc::pause();
+                            }
+                        }
+                        libc::write(
+                            info[1],
+                            (&child as *const libc::pid_t).cast(),
+                            std::mem::size_of_val(&child),
+                        );
+                        if !before_registration {
+                            let mut byte = 0u8;
+                            libc::read(gate[0], (&mut byte as *mut u8).cast(), 1);
+                        }
+                        libc::_exit(0);
+                    }
+                    let mut child: libc::pid_t = 0;
+                    if libc::read(
+                        info[0],
+                        (&mut child as *mut libc::pid_t).cast(),
+                        std::mem::size_of_val(&child),
+                    ) != std::mem::size_of_val(&child) as isize
+                    {
+                        libc::_exit(16);
+                    }
+                    let mut byte = 0u8;
+                    let mut status = 0;
+                    if !before_registration {
+                        libc::read(ready[0], (&mut byte as *mut u8).cast(), 1);
+                        libc::write(gate[1], (&byte as *const u8).cast(), 1);
+                    }
+                    if libc::waitpid(owner, &mut status, 0) != owner || status != 0 {
+                        libc::_exit(17);
+                    }
+                    if before_registration {
+                        // Owner is reaped: the child is now parented to THIS non-init subreaper.
+                        libc::write(gate[1], (&byte as *const u8).cast(), 1);
+                    }
+                    if libc::waitpid(child, &mut status, 0) != child {
+                        libc::_exit(18);
+                    }
+                    let passed = if before_registration {
+                        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+                    } else {
+                        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL
+                    };
+                    libc::_exit(if passed { 0 } else { 19 });
+                }
+                let mut status = 0;
+                assert_eq!(libc::waitpid(supervisor, &mut status, 0), supervisor);
+                assert_eq!(status, 0, "before_registration={before_registration}");
+            }
+        }
+    }
 }
