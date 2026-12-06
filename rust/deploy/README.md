@@ -81,10 +81,47 @@ Checked on December 5, 2026. Update this section after a deployment change.
 - **Launch enabled:** a deployment drop-in passes `--launch-registry`. The base units do not.
 - **No new browser run is available now.** An authenticated GET reports the sole registered project, `slots-pwa-long-20261127234847`, as ineligible: "the one-shot launch was already used". Do not clear the claim, progress file or run evidence to re-arm it.
 - **Last proven real run:** the earlier six-task run completed in a previous session. That is history, not a current launch.
-- **Not deployed:** the reusable runner, the per-run progress template source and the new UI source are uncommitted. The UI and direct-child parent-death repair passed independent review. The latter has a deterministic non-init subreaper regression test; it does not prove that the full bridge/bwrap descendant tree stops.
-- **Remaining launch blockers:** mutable config and tooling; a missing explicit bridge readiness handshake; unsafe bridge log opening; and protected runtime checkout, `.git`, config and tooling that unrelated processes sharing the host UID cannot modify. The last item belongs to infra.
+- **Not deployed:** source through `c3b70ad` includes per-run progress provisioning, retained partial work, objective sessions, concise upfront plan review and autonomous completion. The reusable runner under `rust/deploy/runner/` is still being verified locally; no registry or service has changed.
+- **Remaining launch blockers:** runner verification and independent review, plus protected runtime checkout, `.git`, config and tooling that unrelated processes sharing the host UID cannot modify. That identity/access boundary belongs to infra. Application checks and SHA-256 pins cannot replace it.
 - **Tracking:** `lm-1x4.8` regular use and `lm-1x4.8.2` runner repair remain in progress. `lm-1x4.8.1` launch-dialog usability and `lm-1x4.8.3` restart-test synchronization are closed with verification and independent review.
 - **Checks:** formatting, Clippy, 157 Rust tests, 42 edge tests, 22 SSE tests and 36 Node tests pass. Rust tests were run under `umask 077`. Chromium passed 54 UI checks at 390×844 and 1440×900 using local API fixtures, with no real launch requests.
+
+### Reusable runner (local verification only)
+
+`runner/launcher.py` replaces the shell spike. Pass explicit `--config`,
+`--project-dir` and `--progress-file` arguments; objective loops also pass
+`--plan-file` and `--findings-file`. The engine appends the prompt last.
+`runner/runner.json.example` lists the required non-secret configuration and
+SHA-256 digests. No shell config is sourced.
+
+The private project directory contains `approved_base`, `approved_wt_root` and
+`opencode.jsonc`. Copy `runner/opencode.json` byte-for-byte to `opencode.jsonc`
+and pin its digest as `opencode_config`. This bounded runner supports only the
+reviewed `agent-local` bridge policy. Updating that policy requires a source
+change and new fixture evidence.
+
+The worker receives the literal `NINEROUTER_API_KEY=synthetic` provider
+placeholder. It never receives the upstream key. The host bridge reads that key
+from the scoped Vault helper and receives a fresh Unix socket per session.
+An inherited pipe reports readiness after the bridge listens and opens its log;
+a bound socket alone is insufficient. Losing the bridge stops the worker.
+Logging may be disabled or use only `<progress-file>.bridge.log`.
+
+Bubblewrap puts the relay and worker in a private PID namespace, including
+children that call `setsid()`. The per-run plan directory is writable at its
+exact host path inside the sandbox, so plan, review and findings paths in the
+engine prompt remain valid. Progress and project-control directories stay
+outside the sandbox. A launcher SIGKILL may leave an empty private socket
+directory; process teardown and directory cleanup are separate guarantees.
+
+**Deployment remains blocked.** Digest checks inside the launcher assume the
+launcher, its JSON trust anchor and OS runtime are already trusted. They cannot
+protect their own verifier from another process with the same host UID.
+Infra must provide a separately owned runtime checkout, Git metadata, config
+and tooling (or an equivalent protected snapshot service), including the
+launcher, Python, bubblewrap and their runtime dependencies. Preserve existing
+runs and the current release. No account, ACL, platform or live registry change
+is part of this application patch.
 
 The sections from here to "Still open" are the original scratch-rollout notes. They stay as evidence and safety gates. Read them as design and history, not as live availability. Background: [Native pilot
 run](../README.md#native-pilot-run), [Basic TUI](../README.md#basic-tui),

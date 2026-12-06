@@ -1,0 +1,29 @@
+{
+  "update": "disable",
+  "snapshots": false,
+  "model": "9router/agent-local",
+  "compaction": {"auto": false},
+  "providers": {
+    "9router": {
+      "name": "9router (bridge)",
+      "env": ["NINEROUTER_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {"baseURL": "http://127.0.0.1:18080/v1"},
+      "models": {"agent-local": {"name": "agent-local", "limit": {"context": 131072, "output": 16384}}}
+    }
+  },
+  "permissions": [
+    {"action": "*", "resource": "*", "effect": "deny"},
+    {"action": "read", "resource": "*", "effect": "allow"},
+    {"action": "read", "resource": "*.git*", "effect": "deny"},
+    {"action": "glob", "resource": "*", "effect": "allow"},
+    {"action": "grep", "resource": "*", "effect": "allow"},
+    {"action": "shell", "resource": "*", "effect": "allow"},
+    {"action": "edit", "resource": "*", "effect": "allow"},
+    {"action": "write", "resource": "*", "effect": "allow"},
+    {"action": "edit", "resource": "*.git*", "effect": "deny"},
+    {"action": "write", "resource": "*.git*", "effect": "deny"},
+    {"action": "opencode_worktree_remove", "resource": "*", "effect": "deny"}
+  ],
+  "agents": {"title": {"disabled": true}, "summary": {"disabled": true}, "compaction": {"disabled": true}}
+}
