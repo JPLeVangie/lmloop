@@ -20,6 +20,7 @@ Routes (everything else is 404):
   session only  GET /  /app.css  /app.js  /api/runs/<id>
                 GET /api/runs/<id>/logs/<name>[?bytes=N]
                 POST /api/runs/<id>/control   {"control": pause|stop|stop_now}
+                POST /api/runs/<id>/plan-decision  {"decision": approve|edit, "revision": u32>0, "note"?<=2000B; edit needs nonblank}
                 POST /api/runs/<id>/decision  {"decision": approved|changes_requested, "note"?}
                 GET /api/launch-options   (New run review data, re-typed from the allowlisted fields)
                 POST /api/runs  {"project","objective","revision"}  (exactly these; bearer never; typed errors)
@@ -183,6 +184,7 @@ ROUTES = [
     ("POST", rf"/api/runs/{RID}/control", "control"),
     ("POST", rf"/api/runs/{RID}/decision", "decision"),
     ("POST", rf"/api/runs/{RID}/resume", "resume"),
+    ("POST", rf"/api/runs/{RID}/plan-decision", "plan_decision"),
 ]
 ROUTES = [(m, re.compile(p), k) for m, p, k in ROUTES]
 
@@ -324,7 +326,17 @@ def parse_write(kind, raw):
         return None
     if not isinstance(data, dict):
         return None
-    if kind == "control":
+    if kind == "plan_decision":
+        note, rev = data.get("note", ""), data.get("revision")
+        ok = (set(data) <= {"decision", "revision", "note"} and {"decision", "revision"} <= set(data)
+              and data["decision"] in ("approve", "edit") and type(rev) is int and 1 <= rev <= 0xFFFFFFFF
+              and isinstance(note, str) and not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", note)
+              and (data["decision"] == "approve" or note.strip() != ""))
+        try:   # a lone surrogate cannot be UTF-8
+            ok = ok and len(note.encode()) <= 2000
+        except UnicodeEncodeError:
+            return None
+    elif kind == "control":
         ok = set(data) == {"control"} and isinstance(data["control"], str) and data["control"] in CONTROLS
     else:
         note = data.get("note", "")
@@ -405,7 +417,9 @@ def clean_options(raw):
         if "revision" in p:
             sc, bd, rev = p.get("scopes"), p.get("budget"), p["revision"]
             if not (isinstance(sc, list) and all(isinstance(x, str) for x in sc) and isinstance(bd, dict)
-                    and set(bd) == BUDGET_KEYS and all(v is None or type(v) is int for v in bd.values())
+                    and BUDGET_KEYS <= set(bd) <= BUDGET_KEYS | {"sessions"}
+                    and all(v is None or type(v) is int for v in bd.values())
+                    and (bd.get("sessions") is None or 1 <= bd["sessions"] <= 16)
                     and isinstance(rev, str) and REVISION.fullmatch(rev)):
                 return None
             q.update(scopes=sc, budget=bd, revision=rev)
@@ -441,6 +455,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if kind == "resume":
                 print(f"lmloop edge: audit actor={actor} run={path.split('/')[3]} resume status={status}",
+                      file=sys.stderr, flush=True)
+                return
+            if kind == "plan_decision":
+                print(f"lmloop edge: audit actor={actor} run={path.split('/')[3]} plan_decision={body['decision']} "
+                      f"revision={body['revision']} note_bytes={len(body.get('note', '').encode())} status={status}",
                       file=sys.stderr, flush=True)
                 return
             extra = f" note_bytes={len(body['note'].encode())}" if "note" in body else ""
@@ -561,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, PUBLIC[path][1], PUBLIC[path][0], extra=extra)
         if kind == "callback":
             return self.callback(query)
-        if kind in ("control", "decision", "resume", "launch"):
+        if kind in ("control", "decision", "resume", "launch", "plan_decision"):
             return self.write(kind, path, body) if not query else (self.lerr if kind == "launch" else self.err)(404, "not_found")
 
         # reads

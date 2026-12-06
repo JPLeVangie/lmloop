@@ -23,7 +23,8 @@ const state = {
   logSeq: 0,
   inflight: new Map(), // `${run}:${action}` -> true
   flashes: new Map(), // run -> { kind, text, at }
-  dlg: null, // { id, action, invoker }
+  dlg: null, // { id, action, invoker, plan?, revision? }
+  plan: new Map(), // `${run}:${revision}` -> { st, decision, error }; a key is never reused for a second decision POST
   auth: undefined, // undefined until /api/config answers; then "oidc" (edge) or null (standalone)
   // New run. Filled from /api/launch-options; sending is the duplicate-submit guard and
   // locked blocks a retry whose first attempt may have created a run.
@@ -159,7 +160,7 @@ async function post(path, body, action, expect) {
 /* ───── status vocabulary ───── */
 function phaseClass(p) {
   if (["worker", "gate", "committing", "idle", "gate_running"].includes(p)) return "live";
-  if (p === "paused") return "warn";
+  if (p === "paused" || p === "awaiting_plan_approval") return "warn";
   if (["complete", "gate_finished"].includes(p)) return "ok";
   if (["failed", "invalid", "interrupted"].includes(p)) return "bad";
   if (p === "stopped") return "stop";
@@ -341,7 +342,7 @@ function applyList(runs) {
 // Unfinished phases, from engine RunPhase and the diagnostic Phase. A lost owner never moves a run
 // by itself: serial runs stay in worker/gate/committing, and a diagnostic gate whose owner died is
 // already reported by the server as the terminal `interrupted`. Unknown phases are not claimed active.
-const ACTIVE_PHASES = new Set(["idle", "worker", "gate", "committing", "paused", "gate_running"]);
+const ACTIVE_PHASES = new Set(["idle", "worker", "gate", "committing", "paused", "gate_running", "awaiting_plan_approval"]); // the last needs the operator; it is not in RUNNING_PHASES
 const RUNNING_PHASES = new Set(["worker", "gate", "committing", "gate_running"]);
 const RUN_GROUPS = [
   { key: "active", title: "Active" },
@@ -440,6 +441,8 @@ function applyDetail(v) {
   rebuild($("d-warnings"), JSON.stringify(warns), () => warns.map((w) => el("li", null, w)));
 
   renderActions(v);
+  renderPlan(v);
+  renderDone(v);
   renderActivity(v);
   renderTasks(v);
   renderHandoff(v);
@@ -464,6 +467,7 @@ function activityHeadline(v) {
   if (v.phase === "committing") return t ? `Committing ${t}` : "Committing changes";
   if (v.phase === "complete") return v.tasks_total ? `Completed all ${v.tasks_total} tasks` : "Run complete";
   if (v.phase === "failed") return t ? `Failed on ${t}` : "Run failed";
+  if (v.phase === "awaiting_plan_approval") return "Waiting for your decision on the plan";
   if (v.phase === "paused") return t ? `Paused before ${t}` : "Paused";
   if (v.phase === "stopped") return v.tasks_total ? `Stopped (${v.tasks_done} of ${v.tasks_total} tasks done)` : "Stopped";
   if (v.phase === "interrupted") return "Interrupted";
@@ -585,7 +589,10 @@ function renderActions(v) {
     const btn = document.querySelector(`[data-action="${a}"]`);
     const info = actionInfo(v, a);
     const busy = busyFor(v.run_id, a);
-    const visible = info.available || busy;
+    // A plan-review run decides through the plan card; the final Approve/Request changes loop is gone.
+    const pr = planOf(v);
+    const planHide = pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true));
+    const visible = !planHide && (info.available || busy);
     btn.hidden = !visible;
     if (!visible) continue;
     shown++;
@@ -684,7 +691,7 @@ function renderFacts(v) {
     ...(v.branch ? [["Worktree branch", v.branch]] : []),
     ["Lease", leaseText(v.lease) + (v.lease && v.lease.command ? ` · ${v.lease.command}` : "") + (v.lease && v.lease.started_at_unix ? ` · since ${stamp(v.lease.started_at_unix)}` : "")],
     ["Evidence", words(v.evidence)],
-    ["Complete", v.complete ? "Yes: every task committed" : "No"],
+    ["Complete", v.complete ? (v.plan_review ? "Yes: checklist complete" : "Yes: every task committed") : "No"],
     ["Pending", (v.pending_controls || []).join(", ") || "none"],
     [
       "Decision",
@@ -808,6 +815,129 @@ async function loadLog(name, quiet) {
   }
 }
 
+/* ───── upfront plan review ─────
+   RunView.plan_review is null or {revision, plan_version, pending, decisions[], approach, exclusions, plan}.
+   One decision POST per run+revision; the existing /resume then starts the worker. Nothing is
+   sent on load or poll, and an unreadable decision reply locks the revision for good. */
+const STALE_PLAN = "This plan changed or was already decided. Close this dialog and review the current plan.";
+const planOf = (v) => (v && v.plan_review && typeof v.plan_review === "object" ? v.plan_review : null);
+const planKey = (id, rev) => `${id}:${rev}`;
+function planLive(id, rev) {
+  const v = state.view;
+  const p = v && v.run_id === id ? planOf(v) : null;
+  return !!p && p.revision === rev && p.pending === true && v.phase === "awaiting_plan_approval";
+}
+// After these the server may already have recorded the decision: lock, never retry.
+const planUncertain = (e) => e.sent === true && (e.status >= 500 || e.status === 409 || e.kind === "bad_reply" || e.kind === "network");
+
+async function planResume(id, S) {
+  S.st = "resuming";
+  renderPlan(state.view);
+  try {
+    await post(`/api/runs/${enc(id)}/resume`, {}, "resume", 202);
+    S.st = "done";
+    S.error = "";
+  } catch (e) {
+    S.st = "resume_failed";
+    S.error = `${e.kind}: ${e.message}`;
+  }
+  renderPlan(state.view);
+  refresh();
+  return S.st === "done";
+}
+
+/** Sends the one decision, then the existing resume. Throws only when the decision itself failed. */
+async function planDecide(id, rev, decision, note) {
+  const key = planKey(id, rev);
+  if (state.plan.has(key)) throw new ApiError("busy", "A decision for this plan revision was already sent.");
+  const S = { st: "deciding", decision, error: "" };
+  state.plan.set(key, S);
+  renderPlan(state.view);
+  try {
+    await post(`/api/runs/${enc(id)}/plan-decision`, { decision, revision: rev, note }, "plan", 200);
+  } catch (e) {
+    if (planUncertain(e)) {
+      S.st = "locked";
+      S.error = e.status === 409 ? `The server refused this decision (${e.kind}): ${e.message}. The plan may have changed or been decided already.` : `The decision may or may not have been recorded (${e.kind}). Check the run before doing anything else; this page will not retry or resume for you.`;
+      e.locked = true;
+    } else state.plan.delete(key); // refused before it could take effect: the operator may try again
+    renderPlan(state.view);
+    refresh();
+    throw e;
+  }
+  S.st = "receipt";
+  renderPlan(state.view);
+  return { resumed: await planResume(id, S), error: S.error };
+}
+
+async function runPlan(d, note) {
+  d.sent = true;
+  try {
+    const r = await planDecide(d.id, d.revision, d.plan, note);
+    flash(d.id, r.resumed ? "ok" : "bad", r.resumed ? `${d.plan === "approve" ? "Plan approved" : "Feedback sent"}; the run is starting.` : `Decision recorded, but the run did not start (${r.error}). Use Resume run; the decision is not sent again.`);
+    return null;
+  } catch (e) {
+    d.sent = !!e.locked;
+    const m = e.locked ? state.plan.get(planKey(d.id, d.revision)).error : `${CONFIRM[d.action].title} failed (${e.kind}): ${e.message}`;
+    flash(d.id, "bad", m);
+    return m;
+  }
+}
+
+function renderPlan(v) {
+  const p = planOf(v);
+  const card = $("plan-card");
+  card.hidden = !p;
+  if (!p) return;
+  const put = (id, t) => {
+    const n = $(id);
+    if (n.textContent !== t) n.textContent = t;
+  };
+  const strs = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === "string" && x) : []);
+  const all = strs(p.decisions);
+  const decisions = all.slice(0, 5);
+  put("plan-meta", `revision ${p.revision} · plan v${p.plan_version}`);
+  rebuild($("plan-decisions"), JSON.stringify([decisions, all.length]), () => [...decisions.map((d) => el("li", null, d)), ...(all.length > 5 ? [el("li", "dim", `+${all.length - 5} more in the full checklist`)] : [])]);
+  put("plan-approach", typeof p.approach === "string" ? p.approach : "");
+  put("plan-exclusions", typeof p.exclusions === "string" && p.exclusions ? p.exclusions : "None stated.");
+  put("plan-full", typeof p.plan === "string" ? p.plan : ""); // <details> stays static so its open state survives polls
+  const S = state.plan.get(planKey(v.run_id, p.revision));
+  let msg = "";
+  if (S) {
+    msg = { deciding: "Recording your decision…", locked: S.error, receipt: "Decision recorded. Starting the run…", resuming: "Decision recorded. Starting the run…", done: "Decision recorded and the run is starting.", resume_failed: `Your decision was recorded, but starting the run failed (${S.error}). Use Resume run to start it. The decision will not be sent again.` }[S.st];
+  } else if (!p.pending) msg = "A decision on this plan is already recorded.";
+  const status = $("plan-status");
+  status.hidden = !msg;
+  put("plan-status", msg);
+  status.dataset.kind = S && (S.st === "locked" || S.st === "resume_failed") ? "bad" : "";
+  const canDecide = p.pending === true && v.phase === "awaiting_plan_approval" && !S;
+  $("plan-approve").hidden = !canDecide;
+  $("plan-edit").hidden = !canDecide;
+  const canResume = S && S.st === "resume_failed" && actionInfo(v, "resume").available;
+  $("plan-resume").hidden = !canResume;
+  $("plan-btns").hidden = !canDecide && !canResume;
+  const d = state.dlg;
+  if (d && d.plan && $("dlg").open && $("dlg").dataset.sending !== "1") {
+    if (!planLive(d.id, d.revision) && !S) {
+      $("dlg-err").textContent = STALE_PLAN;
+      $("dlg-err").hidden = false;
+    }
+    syncDialog();
+  }
+}
+
+/** A finished plan-review run reports what happened; there is no further approval step. */
+function renderDone(v) {
+  const box = $("done-card");
+  const show = !!planOf(v) && v.phase === "complete";
+  box.hidden = !show;
+  if (!show) return;
+  const tasks = v.tasks || [];
+  const gated = tasks.filter((t) => t.commit).length;
+  const checks = tasks.filter((t) => t.gate_log).length;
+  $("done-text").textContent = `Passed commit gates: ${checks} · Recorded commits: ${gated}. Review the progress summary and logs for details.`;
+}
+
 /* ───── actions and confirmation ───── */
 const CONFIRM = {
   pause: { title: "Pause run", ok: "Pause run", warn: "" },
@@ -819,6 +949,23 @@ const CONFIRM = {
     ack: "I understand this stops the active worker or gate now; its uncommitted work is kept for resume.",
   },
   resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, that task's uncommitted edits are kept and continued in a fresh session." },
+  plan_approve: {
+    title: "Approve plan",
+    ok: "Approve and start",
+    warn: "Approving starts bounded implementation of this plan. It is not approval of the result.",
+    ack: "I understand this approves the plan as shown and starts the implementation.",
+    note: "Note (optional)",
+    plan: "approve",
+  },
+  plan_edit: {
+    title: "Edit plan",
+    ok: "Send feedback",
+    warn: "Your feedback is applied in a fresh planning session that spends planning budget. Nothing is built until you approve the new plan.",
+    ack: "I understand this sends my feedback and starts a fresh planning session.",
+    note: "What should change, in plain language (required)",
+    needNote: true,
+    plan: "edit",
+  },
   approve: {
     title: "Approve run",
     ok: "Record approval",
@@ -840,10 +987,12 @@ function openConfirm(action, invoker) {
   const v = state.view;
   if (!v || $("dlg").open) return;
   const c = CONFIRM[action];
-  const info = actionInfo(v, action);
-  state.dlg = { id: v.run_id, action, invoker };
+  const pr = planOf(v);
+  if (c.plan && !(pr && planLive(v.run_id, pr.revision) && !state.plan.has(planKey(v.run_id, pr.revision)))) return;
+  const info = c.plan ? { reason: `plan revision ${pr.revision} is waiting for your decision` } : actionInfo(v, action);
+  state.dlg = { id: v.run_id, action, invoker, ...(c.plan ? { plan: c.plan, revision: pr.revision } : {}) };
   $("dlg-title").textContent = c.title;
-  $("dlg-run").textContent = `Run ${v.run_id}`;
+  $("dlg-run").textContent = `Run ${v.run_id}${c.plan ? ` · plan revision ${pr.revision}` : ""}`;
   const why = info.reason.charAt(0).toUpperCase() + info.reason.slice(1);
   $("dlg-reason").textContent = `${why}.${c.warn ? ` ${c.warn}` : ""}`;
   $("dlg-note-wrap").hidden = !c.note;
@@ -863,6 +1012,7 @@ function openConfirm(action, invoker) {
 function dialogGap() {
   const c = CONFIRM[state.dlg.action];
   const note = $("dlg-note").value;
+  if (c.plan && (!planLive(state.dlg.id, state.dlg.revision) || state.plan.has(planKey(state.dlg.id, state.dlg.revision)))) return "stale";
   if (c.note && utf8(note) > NOTE_MAX_BYTES) return "note";
   if (c.needNote && !note.trim()) return "note";
   if (c.ack && !$("dlg-ack").checked) return "ack";
@@ -928,15 +1078,20 @@ async function confirmDialog() {
   const d = state.dlg;
   if (!d || $("dlg").dataset.sending === "1") return;
   const gap = dialogGap();
+  if (gap === "stale") {
+    $("dlg-err").textContent = STALE_PLAN;
+    $("dlg-err").hidden = false;
+    return;
+  }
   if (gap) {
     syncDialog();
     (gap === "note" ? $("dlg-note") : $("dlg-ack")).focus();
     return;
   }
   // Last check against the newest poll: never send what the server now refuses.
-  const live = state.view && state.view.run_id === d.id && actionInfo(state.view, d.action);
-  if (!live || !live.available) {
-    $("dlg-err").textContent = `No longer available: ${live ? live.reason : "run changed"}.`;
+  const live = !d.plan && state.view && state.view.run_id === d.id && actionInfo(state.view, d.action);
+  if (d.plan ? !planLive(d.id, d.revision) : !live || !live.available) {
+    $("dlg-err").textContent = d.plan ? STALE_PLAN : `No longer available: ${live ? live.reason : "run changed"}.`;
     $("dlg-err").hidden = false;
     return;
   }
@@ -945,7 +1100,7 @@ async function confirmDialog() {
   $("dlg-ok").textContent = "Sending…";
   $("dlg-ok").setAttribute("aria-disabled", "true");
   $("dlg-err").hidden = true;
-  const err = await runAction(d.id, d.action, note);
+  const err = d.plan ? await runPlan(d, note) : await runAction(d.id, d.action, note);
   $("dlg").dataset.sending = "";
   if (err) {
     $("dlg-err").textContent = err;
@@ -1009,6 +1164,7 @@ function normalizeOptions(raw) {
     const limits = { total: secs(b.worker_timeout_secs), startup: secs(b.worker_startup_secs), idle: secs(b.worker_idle_secs), gate: secs(b.gate_timeout_secs) };
     const revision = typeof p.revision === "string" ? p.revision : "";
     const tasks = Number.isInteger(b.tasks) ? b.tasks : 0;
+    const sessions = b.sessions == null ? null : Number.isInteger(b.sessions) && b.sessions > 0 && b.sessions <= 16 ? b.sessions : NaN;
     const worktree = p.worktree === true;
     // Unset limits are shown as unset, not rejected: the server is the authority. Only a
     // malformed value, or a worker with neither a total nor a watchdog, is not reviewable.
@@ -1016,6 +1172,7 @@ function normalizeOptions(raw) {
       revision &&
       tasks >= 1 &&
       tasks <= 16 &&
+      !Number.isNaN(sessions) &&
       scopes.length > 0 &&
       scopes.every((s) => typeof s === "string" && s.length > 0) &&
       limits.gate !== null && // the engine always runs a hard gate limit, so a missing one is not reviewable
@@ -1023,7 +1180,7 @@ function normalizeOptions(raw) {
       (limits.startup === null) === (limits.idle === null) &&
       (limits.total !== null || limits.startup !== null);
     if (!ok) out.unavailable.push({ id, label, reason: INCOMPLETE });
-    else out.options.push({ id, label, scopes, limits, revision, tasks, worktree });
+    else out.options.push({ id, label, scopes, limits, revision, tasks, sessions, worktree });
   }
   return out;
 }
@@ -1076,7 +1233,7 @@ const workerLimits = (o) => `worker total ${secsLabel(o.limits.total)}, startup 
 
 function launchRows(o, objective) {
   const l = o.limits;
-  const taskWord = o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks (fresh worker session each, with committed-task handoff)`;
+  const taskWord = o.sessions ? `Up to ${o.sessions} fresh sessions, including planning; one upfront plan review` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks (fresh worker session each, with committed-task handoff)`;
   const checkoutMode = o.worktree
     ? "The run executes in a fresh isolated Git worktree branch; the base checkout is not modified, and the worktree is kept on failure or stop."
     : "The worker makes changes in the approved checkout in place; edits from a failed or stopped run are kept, not rolled back.";
@@ -1134,7 +1291,7 @@ function renderLaunch() {
         r.value = o.id;
         r.dataset.fk = o.id;
         r.checked = o.id === L.sel;
-        const taskCount = o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks`;
+        const taskCount = o.sessions ? `Up to ${o.sessions} sessions` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks`;
         const wtTag = o.worktree ? " · isolated worktree" : "";
         lab.append(r, document.createTextNode(o.label), el("span", "opt-meta", `commit scope ${scopeText(o.scopes, ", ")} · ${taskCount}${wtTag} · ${workerLimits(o)}`));
         return lab;
@@ -1310,6 +1467,14 @@ $("acts").addEventListener("click", (ev) => {
   if (!btn || btn.getAttribute("aria-disabled") === "true") return;
   openConfirm(btn.dataset.action, btn);
 });
+$("plan-approve").addEventListener("click", (ev) => openConfirm("plan_approve", ev.currentTarget));
+$("plan-edit").addEventListener("click", (ev) => openConfirm("plan_edit", ev.currentTarget));
+$("plan-resume").addEventListener("click", () => {
+  const v = state.view;
+  const p = planOf(v);
+  const S = p && state.plan.get(planKey(v.run_id, p.revision));
+  if (S && S.st === "resume_failed" && actionInfo(v, "resume").available) openConfirm("resume", $("plan-resume"));
+});
 $("dlg-ok").addEventListener("click", confirmDialog);
 $("dlg-cancel").addEventListener("click", () => {
   if ($("dlg").dataset.sending !== "1") closeDialog();
@@ -1320,7 +1485,8 @@ $("dlg").addEventListener("cancel", (ev) => {
 $("dlg").addEventListener("close", () => {
   const d = state.dlg;
   state.dlg = null;
-  const back = d && d.invoker && d.invoker.isConnected ? d.invoker : $("detail-title");
+  const invoker = d && d.invoker;
+  const back = invoker && invoker.isConnected && !invoker.hidden && !invoker.closest("[hidden]") ? invoker : $("detail-title");
   back.focus({ preventScroll: true });
 });
 $("dlg-note").addEventListener("input", syncDialog);

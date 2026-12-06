@@ -221,6 +221,24 @@ pub struct RunView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub warnings: Vec<String>,
+    /// Upfront plan review of an opted-in objective loop, else null.
+    pub plan_review: Option<PlanReviewView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanReviewView {
+    pub revision: u32,
+    pub plan_version: u32,
+    /// True only while the latest review awaits a decision.
+    pub pending: bool,
+    pub approved: bool,
+    pub decisions: Vec<String>,
+    pub approach: String,
+    pub exclusions: String,
+    /// The accepted checklist of the reviewed version (display only).
+    pub plan: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -365,8 +383,12 @@ impl Operator {
             Loaded::Serial(st) => (
                 tasks(st),
                 st.phase == RunPhase::Complete
-                    && st.policy.loop_.is_none()
-                    && st.done.len() == st.policy.tasks.len(),
+                    && st.failure.is_none()
+                    && if st.policy.loop_.is_some() {
+                        !st.done.is_empty()
+                    } else {
+                        st.done.len() == st.policy.tasks.len()
+                    },
                 if st.pilot {
                     PILOT_EVIDENCE
                 } else {
@@ -376,7 +398,32 @@ impl Operator {
             ),
             Loaded::Diagnostic(_) => (Vec::new(), false, state::EVIDENCE, None),
         };
+        let plan_review = match &ins.loaded {
+            Loaded::Serial(st) => st
+                .loop_state
+                .as_ref()
+                .and_then(|l| l.review.as_ref())
+                .map(|r| PlanReviewView {
+                    revision: r.revision,
+                    plan_version: r.plan_version,
+                    pending: st.phase == RunPhase::AwaitingPlanApproval
+                        && !r.approved
+                        && r.feedback.is_none()
+                        && st.has_remaining(),
+                    approved: r.approved,
+                    decisions: r.decisions.iter().map(|d| clean(d, false)).collect(),
+                    approach: clean(&r.approach, true),
+                    exclusions: clean(&r.exclusions, true),
+                    plan: serial::plan_at(&dir, r.plan_version)
+                        .ok()
+                        .flatten()
+                        .map_or_else(String::new, |p| clean(&p, true)),
+                    feedback: r.feedback.as_deref().map(|f| clean(f, true)),
+                }),
+            Loaded::Diagnostic(_) => None,
+        };
         Ok(RunView {
+            plan_review,
             summary: summarize(&id, &dir, &ins),
             actions: ins.actions,
             tasks,
@@ -516,6 +563,24 @@ impl Operator {
                 Decision::ChangesRequested => "request_changes",
             },
             message: "decision recorded; no Git change was made".into(),
+        })
+    }
+
+    /// Record approve/edit for the pending plan review (revision-bound). Records only: it never
+    /// spawns or resumes; call `resume` afterwards.
+    pub fn plan_decision(
+        &self,
+        run_id: &str,
+        approve: bool,
+        revision: u32,
+        note: &str,
+    ) -> Result<Receipt> {
+        let (id, _) = self.dir(run_id)?;
+        serial::record_plan_decision(&self.store, &id, approve, revision, note)?;
+        Ok(Receipt {
+            run_id: id,
+            action: if approve { "plan_approve" } else { "plan_edit" },
+            message: "plan decision recorded; resume to continue".into(),
         })
     }
 
@@ -692,6 +757,17 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             ),
             Stopped => Available::no("stopped with no remaining tasks"),
             Idle => Available::yes("the owner exited between tasks; the engine continues"),
+            AwaitingPlanApproval
+                if st.has_remaining()
+                    && st
+                        .loop_state
+                        .as_ref()
+                        .and_then(|l| l.review.as_ref())
+                        .is_some_and(|r| r.approved || r.feedback.is_some()) =>
+            {
+                Available::yes("the plan decision is recorded; continues autonomously")
+            }
+            AwaitingPlanApproval => Available::no("the plan awaits an operator decision"),
             Committing => Available::yes(
                 "the engine completes a landed commit, or refuses without changing anything",
             ),
@@ -734,6 +810,13 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     };
     let request_changes = if let Some(b) = blocked {
         Available::no(b)
+    } else if st
+        .policy
+        .loop_
+        .as_ref()
+        .is_some_and(|l| l.require_plan_approval)
+    {
+        Available::no("upfront-review loop runs have no post-completion approval gate")
     } else if !matches!(phase, Complete | Failed | Stopped) {
         Available::no("run is not finished; pause or stop it first")
     } else {
@@ -776,6 +859,10 @@ fn outcome(run_id: String, f: Finish, pilot: bool) -> ResumeOutcome {
             "stopped; nothing further committed, worktree preserved".into(),
         ),
         Finish::Paused => ("paused", "paused again at a task boundary".into()),
+        Finish::AwaitingPlanApproval => (
+            "awaiting_plan_approval",
+            "planning finished; the plan awaits an operator decision".into(),
+        ),
         Finish::OwnedElsewhere => (
             "owned_elsewhere",
             "owned by another process; nothing was changed".into(),
@@ -1480,5 +1567,56 @@ mod tests {
             st.next_task = 2;
         }
         assert!(!actions(&stopped, false, &[], false).resume.available);
+
+        // Upfront-review loop: undecided review blocks resume; decided review allows resume only
+        // when budget remains; completed loop hides post-completion approve and request_changes.
+        let mut reviewed = mk(0);
+        if let Loaded::Serial(st) = &mut reviewed {
+            st.policy.loop_ = Some(serial::LoopConfig {
+                max_sessions: 3,
+                prompt: "p".into(),
+                scopes: vec!["src/a.txt".into()],
+                require_plan_approval: true,
+            });
+            st.loop_state = Some(serial::LoopState {
+                sessions_started: 1,
+                start_head: Some("a".repeat(40)),
+                seen_session_ids: vec!["s1".into()],
+                session_id_overflow: false,
+                findings_version: 0,
+                review: Some(serial::PlanReview {
+                    revision: 1,
+                    plan_version: 1,
+                    decisions: vec!["a".into(), "b".into(), "c".into()],
+                    approach: "x".into(),
+                    exclusions: "y".into(),
+                    approved: false,
+                    feedback: None,
+                }),
+                review_gen: 1,
+            });
+            st.phase = RunPhase::AwaitingPlanApproval;
+        }
+        assert!(!actions(&reviewed, false, &[], false).resume.available);
+        if let Loaded::Serial(st) = &mut reviewed {
+            st.loop_state
+                .as_mut()
+                .unwrap()
+                .review
+                .as_mut()
+                .unwrap()
+                .approved = true;
+        }
+        assert!(actions(&reviewed, false, &[], false).resume.available);
+        if let Loaded::Serial(st) = &mut reviewed {
+            st.loop_state.as_mut().unwrap().sessions_started = 3;
+        }
+        assert!(!actions(&reviewed, false, &[], false).resume.available);
+        if let Loaded::Serial(st) = &mut reviewed {
+            st.phase = RunPhase::Complete;
+        }
+        let done = actions(&reviewed, false, &[], false);
+        assert!(!done.approve.available);
+        assert!(!done.request_changes.available);
     }
 }

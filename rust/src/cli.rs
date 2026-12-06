@@ -79,6 +79,8 @@ enum Cmd {
     FixtureResume(FixtureResumeArgs),
     /// Resume a paused, stopped or failed run from its last committed task (an interrupted task's uncommitted work is kept and continued).
     Resume(FixtureResumeArgs),
+    /// Record approve|edit for a pending plan review (records only; then `resume`).
+    PlanDecision(PlanDecisionArgs),
     /// PILOT: one operator-manifest task through the serial gate-checked commit; needs an explicit --state-root. Not production.
     PilotRun(FixtureRunArgs),
     /// Interactive operator console over the native run store (press ? for keys). Quitting never stops a worker.
@@ -121,6 +123,15 @@ struct FixtureRunArgs {
     /// Operator manifest JSON (manifest_version 1)
     #[arg(long, value_name = "FILE")]
     manifest: PathBuf,
+}
+
+#[derive(Args)]
+struct PlanDecisionArgs {
+    run_id: String,
+    /// approve | edit
+    decision: String,
+    revision: u32,
+    note: Option<String>,
 }
 
 #[derive(Args)]
@@ -265,6 +276,26 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
                 Err(m) => Ok(usage_error(&m)),
             }
         }
+        Cmd::PlanDecision(a) => {
+            let approve = match a.decision.as_str() {
+                "approve" => true,
+                "edit" => false,
+                _ => return Ok(usage_error("decision must be approve or edit")),
+            };
+            let root = state::resolve_root(cli.state_root)?;
+            match crate::operator::Operator::new(&root).plan_decision(
+                &a.run_id,
+                approve,
+                a.revision,
+                a.note.as_deref().unwrap_or(""),
+            ) {
+                Ok(r) => {
+                    println!("run {}: {}", r.run_id, r.message);
+                    Ok(0)
+                }
+                Err(e) => Ok(usage_error(&e.message)),
+            }
+        }
         Cmd::InternalWorker(a) => {
             let root = state::resolve_root(cli.state_root)?;
             match state::validate_run_id(&a.token) {
@@ -384,6 +415,12 @@ fn finish(id: &str, f: Finish) -> Result<u8, Error> {
         Finish::Paused => {
             eprintln!(
                 "lmloop: run {id} paused at a task boundary; `fixture-resume {id}` continues"
+            );
+            EXIT_PAUSED
+        }
+        Finish::AwaitingPlanApproval => {
+            eprintln!(
+                "lmloop: run {id} awaits plan approval; `plan-decision {id} approve|edit REVISION [NOTE]` then `resume {id}`"
             );
             EXIT_PAUSED
         }

@@ -1,6 +1,7 @@
 //! Worker plan artifacts (lm-1x4.8.7): a bounded Markdown checklist the worker maintains.
 //! Pure data: nothing here is ever parsed into scopes, tools, gates, budgets or policy.
 
+use serde::Deserialize;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -117,4 +118,53 @@ pub fn read_in_cap(
         .read_to_end(&mut buf)
         .map_err(|_| "unsafe_file")?;
     Ok(Some(buf))
+}
+
+pub const MAX_REVIEW_BYTES: usize = 2048;
+
+/// The worker's upfront review summary (`review.json`); display-only, never policy.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub decisions: Vec<String>,
+    pub approach: String,
+    pub exclusions: String,
+}
+
+/// 3-5 decisions (non-empty, <=160 bytes, no controls), approach and exclusions (non-empty,
+/// <=240 bytes, controls only newline/tab).
+pub fn validate_review(
+    decisions: &[String],
+    approach: &str,
+    exclusions: &str,
+) -> Result<(), &'static str> {
+    let ctl = |s: &str, multi: bool| {
+        s.chars()
+            .any(|c| c.is_control() && !(multi && matches!(c, '\n' | '\t')))
+    };
+    if !(3..=5).contains(&decisions.len()) {
+        return Err("decision_count");
+    }
+    if decisions
+        .iter()
+        .any(|d| d.trim().is_empty() || d.len() > 160 || ctl(d, false))
+    {
+        return Err("bad_decision");
+    }
+    if [approach, exclusions]
+        .iter()
+        .any(|t| t.trim().is_empty() || t.len() > 240 || ctl(t, true))
+    {
+        return Err("bad_text");
+    }
+    Ok(())
+}
+
+pub fn parse_review(bytes: &[u8]) -> Result<Review, &'static str> {
+    if bytes.len() > MAX_REVIEW_BYTES {
+        return Err("oversize");
+    }
+    let r: Review = serde_json::from_slice(bytes).map_err(|_| "malformed")?;
+    validate_review(&r.decisions, &r.approach, &r.exclusions)?;
+    Ok(r)
 }

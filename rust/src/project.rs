@@ -240,6 +240,10 @@ fn template(root: &Path, e: &Entry) -> Result<Policy> {
         }
     }
     policy.repo = repo;
+    // Browser objective loops always review the plan first (before the revision is computed).
+    if let Some(l) = policy.loop_.as_mut() {
+        l.require_plan_approval = true;
+    }
     Ok(policy)
 }
 

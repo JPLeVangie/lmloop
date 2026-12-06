@@ -23,7 +23,15 @@ Work is never lost. Fixed task manifests (`pilot-run`, `run --manifest`,
 5. A fresh session gets the objective, the accepted plan, the handoff and the
    checkpoint commit. Back to 3.
 6. The run ends at candidate complete, budget exhausted, stop or failure.
-7. The operator approves or requests changes. Both are only recorded.
+7. Completion reports the result, checks and unresolved work. No final approval
+   is required.
+
+Before implementation, the same worker proposes a short plan for one operator
+review. Show 3–5 core decisions, the recommended approach and exclusions; keep
+its detailed checklist under Details. The operator can approve or give plain
+language edits. Approval starts bounded autonomous execution without step-by-step
+approval. Interrupt only for a consequential decision outside the agreement;
+plan text and operator feedback never widen trusted policy.
 
 ### States
 
@@ -33,12 +41,17 @@ Work is never lost. Fixed task manifests (`pilot-run`, `run --manifest`,
 | `running` | Worker, gate or commit in progress (`Worker`, `Gate`, `Committing` today) | `idle`, `failed`, `stopped` |
 | `idle` | Between sessions; checkpoint is the last commit | `running`, `paused`, `stopped`, `complete` |
 | `paused` | Parked at a session boundary by PAUSE | `running` on resume |
+| `awaiting_plan_approval` | Short plan review; no implementation commit yet | Approve or Edit, then same-ID resume |
 | `stopped` | STOP, STOP-NOW or budget exhausted; reason recorded | `running` on resume |
 | `failed` | Worker or gate failed; work kept in the worktree | `running` on resume |
 | `complete` | Candidate complete (see Completion) | none |
 
-A decision can be recorded on `complete`, `stopped` or `failed`. Approval is
-only offered on `complete`.
+Review-enabled objective runs park at `awaiting_plan_approval` before any
+implementation commit. Approve or Edit applies only to the displayed review
+revision. Approve permits execution; Edit supplies feedback for another planning
+session. Both are durable before the browser requests a same-ID resume. A failed
+resume leaves the decision recorded and can be resumed manually. No final
+approval is offered for objective loops. Legacy executor decisions are unchanged.
 
 ### Rules
 
@@ -54,11 +67,12 @@ only offered on `complete`.
   from the commits it made. If the findings are missing or too large, the last
   good handoff is kept. The receipt only lists commits the engine recorded.
 - **Completion.** A task count, including running out of manifest tasks, never
-  means the objective is complete. A planning session with no diff commits
-  nothing and cannot complete the run. Candidate complete means the worker
+  means the objective is complete. A planning session commits nothing; before
+  approval it cannot complete the run. Candidate complete means the worker
   marked every plan item done and the gate passed on a clean tree. That does not
-  prove the objective is met, and it is not approval. A spent budget is
-  `stopped`, never `complete`. Approval never merges or pushes.
+  prove the objective is met. Completion is checked before budget exhaustion,
+  including recovery of a landed final-session commit. Otherwise a spent budget
+  is `stopped`. Approval never merges or pushes.
 - **Failure and stop.** Failed and stopped runs keep every byte of uncommitted
   work. A failing gate commits nothing; the run becomes `failed` and the edits
   stay in the worktree. Resume reuses the same run ID from a safe, exclusively
@@ -98,7 +112,12 @@ Each needs a fixture test with no live model.
 7. Budget exhaustion ends `stopped` with reason `budget`, not `complete`.
 8. Every plan item done plus a passing clean tree gives `complete`; an unchecked
    item or a dirty tree does not.
-9. Approval is offered only on `complete` and changes no Git state.
+9. A review-enabled planning session parks without a commit. Approve or Edit
+   requires the current review revision; stale and duplicate decisions cannot
+   start workers. Edit feedback reaches a fresh same-ID planning session and
+   spends budget. The browser shows 3–5 decisions, approach and exclusions, with
+   the checklist collapsed. Approval resumes autonomous work; completion needs
+   no final approval.
 10. Two launches get different progress files.
 11. After owner SIGKILL, no process the runner started survives, including a
     `setsid` grandchild.
@@ -117,11 +136,11 @@ Each needs a fixture test with no live model.
 | Objective | `policy.objective` stores the trimmed objective separately from prompts; CLI and browser share validation (4 KiB, no controls except newline and tab). Every worker prompt, including resumed sessions, gets one objective block. Legacy state without it still loads. CLI stdin rejects raw input over 16 KiB before UTF-8 decoding. An opt-in `loop` block replaces `tasks` with trusted `max_sessions` (1–16), `prompt` and `scopes`; it requires an objective and a plan. Browser templates and `run --manifest` use this policy. | `run` without a manifest still exits 69. No reusable live project is enabled. |
 | Plan | `policy.plan.dir` allocates a private per-run worker directory outside repo, worktree and state roots. `{plan_file}` supplies `plan.md`. After each settled session the engine validates a UTF-8 checklist of at most 8 KiB, stores changed text as `plan.vN.md`, and injects that accepted version into later prompts. Invalid or absent updates emit `plan_rejected` and keep the last good version. A successful loop session with a changed plan and no diff records `planning_checkpoint`, spends budget and commits nothing; no diff without a plan change fails with `no_progress`. Labels carry no policy authority. | Sandbox path mapping and writable binds belong to runner integration; these slices grant no filesystem containment. |
 | Handoff | `{findings_file}` supplies `findings.md` beside the worker plan. Nonempty UTF-8 text up to 4 KiB, with no controls except newline and tab, is saved as immutable `findings.vN.md`. Missing, unsafe or invalid updates emit `findings_rejected` and keep the accepted version. Prompts label findings as untrusted notes and include a separate engine receipt of recorded commits, current HEAD and scopes. The receipt is bounded to 4 KiB; the combined loop prompt is bounded to 32 KiB. | Findings and plan path mapping into the real worker sandbox. |
-| Completion | A loop exhausts its durable session budget as `Stopped` with reason `budget`, never `Complete`, even when all checklist items are checked. Failed and cancelled sessions spend budget; resume never refunds it. A landed final-session commit intent can still be recovered. Operator JSON reports sessions started and maximum, and disables approval for loops. Legacy `Complete` still means the manifest ran out. | Plan-based candidate completion and recorded decisions (`lm-1x4.8.9`, scenarios 8–9). |
+| Completion | Opt-in `loop.require_plan_approval` (default on for browser objective templates, off for legacy fixtures) runs one planning-only session that writes `plan.md` plus `review.json` (3–5 decisions <=160 B, approach and exclusions <=240 B, 2 KiB cap) and parks at `awaiting_plan_approval` with no commit. `POST /api/runs/:id/plan-decision` (and CLI `plan-decision`) records Approve or Edit for the current revision under the run lease without spawning; explicit `resume` continues. Edit sends plain-language feedback (<=2,000 B) into a fresh same-ID planning session that spends budget and bumps the review revision. Approval retains the approved bit and runs autonomously. Completion triggers automatically only when every accepted checklist item is checked, the repo is clean, and HEAD matches the last gate-passed commit tree — checked before budget exhaustion and after final-session CAS recovery. Exhausted budget with unchecked work ends `Stopped(budget)`. Upfront-review loops have no post-completion approval gate. | Live model runs and runner sandbox path mapping remain separate (`lm-1x4.8.2`, `lm-1x4.8`). |
 | Failed run | Gate failure commits nothing. Failed and stopped loop runs validate, snapshot and retain partial work for a fresh same-ID session when budget remains. The loop records its start HEAD before spawning, including in shared-repo mode. Owner loss mid-worker or mid-gate refuses resume; exhausted runs refuse without changing state. | Automatic reconciliation remains unsupported. Failed single-task legacy pilots still refuse resume. |
 | Stopped run | Edits stay until resume. | Done (`lm-1x4.8.5`): stopped resume uses the failed-run path. It refuses out-of-scope, staged or moved-HEAD state, archives a validated snapshot, and lets the fresh session continue on the retained edits. A legacy shared-repo run stopped before its first commit has no recorded checkpoint, so it resumes from the current HEAD and cannot detect a moved HEAD; if that retry then fails, the failed run is refused. Loop runs record their start HEAD before the first worker. `stop_now_in_worktree_keeps_partial_work_refuses_unsafe_state_and_continues` covers it (4). `Repo::discard_uncommitted` is deleted. |
 | Teardown | `run_monitored` (`gate.rs` 228) arms parent death on its direct child; fresh progress file per run (`a_per_run_progress_template_allocates_a_fresh_file_for_each_launch`). | A `setsid` descendant escapes the group kill (`gate.rs` 5–9); launcher uncommitted; no readiness handshake or env check (11–13). |
-| Tests | `cargo test --locked --offline` 183 and `node --test rust/web/app.csrf.test.js` 36 pass; fmt and Clippy with `-D warnings` are clean. Twelve objective-loop fixtures cover planning, exact-tree commits, budget, findings rejection, retries, STOP-NOW, lost ownership, final-budget CAS recovery, CLI launch, browser template preparation and operator fields. The earlier UI check reported 54 Chromium fixture checks. | Candidate completion, real runner integration and live objective launches remain unverified. |
+| Tests | `cargo test --locked --offline` 190, `node --test rust/web/app.csrf.test.js` 48 and `python3 -m unittest discover -s rust/edge -p 'test_*.py'` 43 pass; fmt and Clippy with `-D warnings` are clean. Eighteen objective-loop fixtures plus web and edge tests cover planning, upfront review, stale/duplicate refusal, edit feedback, dirty planning, exact-tree commits, budget, findings rejection, retries, STOP-NOW, lost ownership, final-budget no-diff and CAS-recovery completion, CLI launch, browser template preparation and operator fields. Real headless Chromium verified 44 compact plan-review UI checks against mocked API fixtures. | Real runner integration and live objective launches remain unverified. |
 
 ### Implementation order
 
@@ -133,7 +152,7 @@ Each slice is one bead with its own fixture tests. Do them in order.
 4. `lm-1x4.8.8`: objective loop with fresh sessions, planning checkpoint,
    handoff findings and budget stop (2, 3, 6, 7). Manifest mode stays as a
    legacy executor.
-5. `lm-1x4.8.9`: candidate complete and decisions (8, 9).
+5. `lm-1x4.8.9`: concise upfront plan review, edit feedback and autonomous completion (8, 9).
 6. `lm-1x4.8.2` and `lm-1x4.8`: runner tree teardown, readiness, clean
    environment, committed launcher (10–13). Can run alongside 2–5.
 
@@ -161,7 +180,7 @@ remove the orphan or edit the version counter merely to make resume proceed.
 - **Plan format (confirmed for slice 3).** A Markdown checklist (`- [ ]` / `- [x]`),
   UTF-8, at most 8 KiB, at a runner-provided path outside commit scopes. Paths,
   scopes or commands in labels have no authority. Dependencies are not supported.
-  The completion decision below still needs confirmation before slice 5.
+  The detailed format stays unchanged by the concise review.
 - **Planning session (confirmed for slice 4).** A successful session with no
   diff and a changed, accepted plan records a checkpoint event and spends one
   session of budget, without a commit. No diff and no accepted plan change
@@ -169,10 +188,22 @@ remove the orphan or edit the version counter merely to make resume proceed.
   resume never refunds it. Exhaustion stops the run with reason `budget`.
   Slice 4 (`lm-1x4.8.8`) implements these rules; fixture tests and independent
   QC passed. Live runner integration remains separate.
-- **Completion.** Every item checked plus a passing gate on a clean tree means
-  `complete`. Request changes records a note; an explicit resume of the same run
-  adds the note to the next handoff and reopens it. Approve only records. No
-  judge model; the operator is the final check.
+- **Upfront review (confirmed for slice 5).** Browser objective templates require
+  one plan review. CLI manifests opt in with `loop.require_plan_approval`; old
+  manifests keep their behavior. The planning worker writes `review.json` beside
+  `plan.md`: 3–5 decisions (160 bytes each), approach and exclusions (240 bytes
+  each), at most 2 KiB total. The engine validates and retains the summary with
+  its accepted checklist version. It is display-only text, not policy. Each
+  review has a monotonically increasing revision; Approve or Edit must name it.
+  Edit feedback is nonempty and capped at 2,000 bytes. Replanning uses the same
+  run ID and spends another session. Dirty planning attempts fail without
+  committing or deleting the edits. After approval, routine checklist updates
+  do not request another review.
+- **Completion (confirmed for slice 5).** Every item checked at a clean HEAD
+  matching an engine-recorded, gate-passed commit means `complete`, even on the
+  final session. No recorded gate-passed commit means no completion. Report the
+  result and checks; no final approval or judge model. Completion does not prove
+  that the objective was met.
 
 Out of scope: extra planner, reviewer or judge models (`lm-1x4.6` stays
 deferred), plugin frameworks, DAGs, parallel workers, auto-merge, push, deploy

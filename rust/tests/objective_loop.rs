@@ -68,6 +68,21 @@ impl Env {
     fn act(&self, n: u32, script: &str) {
         fs::write(self.0.join(format!("act.{n}")), script).unwrap();
     }
+    fn review_run(&self, max: u32) -> Output {
+        let m = self.manifest(max);
+        let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+        v["loop"]["require_plan_approval"] = json!(true);
+        fs::write(&m, v.to_string()).unwrap();
+        self.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()])
+    }
+    fn op(&self) -> lmloop::operator::Operator {
+        lmloop::operator::Operator::new(&self.0.join("state"))
+    }
+    fn prompts(&self) -> usize {
+        (1..)
+            .take_while(|n| self.0.join(format!("prompt.{n}")).exists())
+            .count()
+    }
     fn manifest(&self, max: u32) -> PathBuf {
         let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gate-no-fail");
         let m = json!({"manifest_version": 1, "repo": self.0.join("repo"),
@@ -558,4 +573,210 @@ fn owner_loss_and_stop_now_preserve_work_and_session_budget() {
             assert!(e.prompt(2).contains("Inspect and continue"));
         }
     }
+}
+
+const RPLAN: &str = "printf -- '- [ ] step\\n' > $plan\nprintf '{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x\",\"exclusions\":\"y\"}' > $(dirname $plan)/review.json\n";
+
+fn pending(e: &Env) -> Value {
+    serde_json::to_value(e.op().view("r1").unwrap()).unwrap()["plan_review"].clone()
+}
+
+#[test]
+fn review_parks_with_budget_one_and_no_commit_then_duplicate_and_stale_are_refused() {
+    let e = Env::new("park");
+    e.act(1, RPLAN);
+    let o = e.review_run(1);
+    assert_eq!(o.status.code(), Some(12), "{o:?}");
+    assert!(
+        e.op().plan_decision("r1", true, 1, "").is_err(),
+        "budget spent: nothing could act"
+    );
+    let e = Env::new("park2");
+    e.act(1, RPLAN);
+    let o = e.review_run(2);
+    assert_eq!(o.status.code(), Some(12), "{o:?}");
+    let st = e.run_json();
+    assert_eq!(st["phase"], "awaiting_plan_approval");
+    assert!(st["done"].as_array().unwrap().is_empty());
+    let pr = pending(&e);
+    assert_eq!(
+        (pr["pending"].clone(), pr["revision"].clone()),
+        (json!(true), json!(1))
+    );
+    assert_eq!(pr["decisions"], json!(["a", "b", "c"]));
+    assert!(e.prompt(1).contains("PLANNING ONLY"));
+    assert!(
+        e.op().resume("r1").is_err(),
+        "pending review refuses plain resume"
+    );
+    assert!(e.op().plan_decision("r1", true, 9, "").is_err());
+    assert!(e.op().plan_decision("r1", false, 1, "  ").is_err());
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    assert!(
+        e.op().plan_decision("r1", true, 1, "").is_err(),
+        "duplicate"
+    );
+    assert!(e.op().plan_decision("r1", false, 1, "no").is_err());
+    assert_eq!(e.prompts(), 1);
+}
+
+#[test]
+fn edit_feedback_drives_a_fresh_planning_session_that_spends_budget_and_reviews_again() {
+    let e = Env::new("edit");
+    e.act(1, RPLAN);
+    e.act(2, RPLAN);
+    assert_eq!(e.review_run(3).status.code(), Some(12));
+    e.op()
+        .plan_decision("r1", false, 1, "use a smaller approach")
+        .unwrap();
+    assert!(e.op().resume("r1").is_ok());
+    assert_eq!(e.prompts(), 2);
+    assert!(e.prompt(2).contains("use a smaller approach"));
+    assert!(e.prompt(2).contains("PLANNING ONLY"));
+    let st = e.run_json();
+    assert_eq!(st["phase"], "awaiting_plan_approval");
+    assert_eq!(st["loop_state"]["sessions_started"], 2);
+    let pr = pending(&e);
+    assert_eq!(
+        (pr["pending"].clone(), pr["revision"].clone()),
+        (json!(true), json!(2))
+    );
+    assert!(
+        e.op().plan_decision("r1", true, 1, "").is_err(),
+        "retired revision"
+    );
+}
+
+#[test]
+fn approval_resumes_autonomous_work_and_all_checked_completes() {
+    let e = Env::new("approve");
+    e.act(1, RPLAN);
+    e.act(2, "echo 2 > src/a.txt\nprintf -- '- [x] step\\n' > $plan\n");
+    assert_eq!(e.review_run(2).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(st["done"].as_array().unwrap().len(), 1);
+    assert_eq!(st["loop_state"]["sessions_started"], 2);
+    assert!(e.prompt(2).contains("Operator-approved plan summary"));
+    assert!(!e.prompt(2).contains("PLANNING ONLY"));
+    let pr = pending(&e);
+    assert_eq!(
+        (pr["approved"].clone(), pr["pending"].clone()),
+        (json!(true), json!(false))
+    );
+}
+
+#[test]
+fn unchecked_budget_end_is_stopped_and_no_commit_is_never_complete() {
+    let e = Env::new("unchecked");
+    e.act(1, RPLAN);
+    e.act(
+        2,
+        "echo 2 > src/a.txt\nprintf -- '- [x] step\\n- [ ] more\\n' > $plan\n",
+    );
+    assert_eq!(e.review_run(2).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert_eq!(e.run_json()["phase"], "stopped");
+    let f = Env::new("nocommit");
+    f.act(1, RPLAN);
+    f.act(2, "printf -- '- [x] step\\n' > $plan\n");
+    assert_eq!(f.review_run(2).status.code(), Some(12));
+    f.op().plan_decision("r1", true, 1, "").unwrap();
+    f.op().resume("r1").unwrap();
+    assert_ne!(f.run_json()["phase"], "complete");
+}
+
+#[test]
+fn dirty_planning_and_missing_or_unsafe_review_fail_closed() {
+    let e = Env::new("dirty");
+    e.act(1, &format!("{RPLAN}echo oops > src/a.txt\n"));
+    assert_eq!(e.review_run(2).status.code(), Some(10));
+    assert_eq!(
+        fs::read_to_string(e.0.join("repo/src/a.txt")).unwrap(),
+        "oops\n"
+    );
+    assert!(e.run_json()["done"].as_array().unwrap().is_empty());
+    for (name, review) in [
+        ("missing", "".to_string()),
+        ("two", "printf '{\"decisions\":[\"a\"],\"approach\":\"x\",\"exclusions\":\"y\"}' > $(dirname $plan)/review.json\n".into()),
+        ("extra", "printf '{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x\",\"exclusions\":\"y\",\"z\":1}' > $(dirname $plan)/review.json\n".into()),
+        ("big", "head -c 3000 /dev/zero | tr '\\0' a > $(dirname $plan)/review.json\n".into()),
+    ] {
+        let f = Env::new(name);
+        f.act(1, &format!("{PLAN}{review}"));
+        assert_eq!(f.review_run(2).status.code(), Some(10), "{name}");
+        assert_eq!(f.run_json()["failure"]["reason"], "review_invalid", "{name}");
+    }
+}
+
+#[test]
+fn budget_final_nodiff_and_cas_recovery_complete_and_dirty_edit_resume_refuses() {
+    // 1. Budget-final no-diff checklist update at exact gated HEAD completes instead of stopping.
+    let e = Env::new("nodiff-done");
+    e.act(
+        1,
+        "printf -- '- [ ] code\\n- [ ] check\\n' > $plan\n\
+         printf '{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x\",\"exclusions\":\"y\"}' > $(dirname $plan)/review.json\n",
+    );
+    e.act(
+        2,
+        "echo done > src/a.txt\nprintf -- '- [x] code\\n- [ ] check\\n' > $plan\n",
+    );
+    e.act(3, "printf -- '- [x] code\\n- [x] check\\n' > $plan\n");
+    assert_eq!(e.review_run(3).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{st}");
+    assert_eq!(st["loop_state"]["sessions_started"], 3);
+    assert_eq!(st["done"].as_array().unwrap().len(), 1);
+    let view = e.op().view("r1").unwrap();
+    assert!(view.complete);
+    assert!(!view.actions.approve.available);
+    assert!(!view.actions.request_changes.available);
+
+    // 2. Final-session CAS recovery with all items checked ends Complete without spending budget.
+    let c = Env::new("cas-done");
+    c.act(1, RPLAN);
+    c.act(
+        2,
+        "echo ok > src/a.txt\nprintf -- '- [x] step\\n' > $plan\n",
+    );
+    assert_eq!(c.review_run(2).status.code(), Some(12));
+    c.op().plan_decision("r1", true, 1, "").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+        .args([
+            "--state-root",
+            c.0.join("state").to_str().unwrap(),
+            "fixture-resume",
+            "r1",
+        ])
+        .env("LMLOOP_FIXTURE_CRASH", "after_cas")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(86), "{o:?}");
+    assert_eq!(c.run_json()["phase"], "committing");
+    let o = c.lmloop(&["fixture-resume", "r1"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let st = c.run_json();
+    assert_eq!(st["phase"], "complete", "{st}");
+    assert_eq!(st["loop_state"]["sessions_started"], 2);
+    assert_eq!(c.prompts(), 2);
+
+    // 3. Dirty repo after an edit decision refuses resume without launching a worker or losing edits.
+    let d = Env::new("dirty-edit");
+    d.act(1, RPLAN);
+    assert_eq!(d.review_run(3).status.code(), Some(12));
+    d.op().plan_decision("r1", false, 1, "tighten").unwrap();
+    fs::write(d.0.join("repo/src/a.txt"), "local-edit\n").unwrap();
+    let o = d.lmloop(&["fixture-resume", "r1"]);
+    assert_eq!(o.status.code(), Some(8), "{o:?}");
+    assert_eq!(d.prompts(), 1);
+    assert_eq!(
+        fs::read_to_string(d.0.join("repo/src/a.txt")).unwrap(),
+        "local-edit\n"
+    );
 }

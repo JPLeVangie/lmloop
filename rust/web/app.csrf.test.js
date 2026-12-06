@@ -11,7 +11,7 @@ function load(config, extra = {}) {
   const calls = [];
   const timers = [];
   const els = extra.els || {};
-  for (const e of Object.values(els)) e.addEventListener ||= () => {};
+  for (const e of Object.values(els)) e.addEventListener ||= (_, f) => { e.click = f; };
   const node = () =>
     new Proxy(function () {}, {
       get: (_, k) => (k === "children" ? [node(), node(), node()] : k === "dataset" ? {} : k === "classList" ? { toggle() {}, add() {}, remove() {} } : node()),
@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderDone, openConfirm, confirmDialog, dialogGap, renderActions, activityHeadline, phaseClass };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -214,6 +214,14 @@ test("launch options: unset limits stay unset; malformed eligible entries become
     assert.equal(n.options.length, 0);
     assert.equal(n.unavailable.length, 1);
   }
+});
+
+test("launch options: objective session budget is reviewed as sessions, not fixed tasks", () => {
+  const t = load({});
+  const [o] = t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 4 } })).options;
+  assert.equal(o.sessions, 4);
+  assert.match(JSON.stringify(t.launchRows(o, "objective")), /Up to 4 fresh sessions, including planning/);
+  for (const sessions of [0, 17, true, "4", 1.5]) assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions } })).options.length, 0);
 });
 
 test("launch options: scope strings are kept exactly, spaces included, and shown quoted", () => {
@@ -521,4 +529,161 @@ test("launch select: auto-selected project still needs review and the checkbox b
   L.step = "review";
   await t.submitLaunch();
   assert.equal(t.calls.filter((c) => c.opts.method === "POST").length, 0);
+});
+
+test("dialog close restores focus to a visible target after plan controls disappear", () => {
+  const handlers = {};
+  const title = fakeEl("h2");
+  const dlg = { addEventListener(name, f) { handlers[name] = f; } };
+  const t = load({}, { els: { dlg, "detail-title": title } });
+  const invoker = { isConnected: true, hidden: true, closest: () => null, focus() { this.focused = true; } };
+  t.state.dlg = { invoker };
+  handlers.close();
+  assert.equal(title.focused, true);
+  assert.equal(invoker.focused, undefined);
+  title.focused = false;
+  invoker.hidden = false;
+  invoker.closest = () => ({ hidden: true });
+  t.state.dlg = { invoker };
+  handlers.close();
+  assert.equal(title.focused, true, "hidden ancestors also use the visible fallback");
+});
+
+/* ───── upfront plan review ───── */
+const PLAN = { revision: 3, plan_version: 2, pending: true, decisions: ["Use <b>A</b>?", "B", "C"], approach: "Do A <img src=x onerror=1>", exclusions: "No X", plan: "- [ ] one\n- [ ] two" };
+const planView = (over = {}, pr = {}) => ({ run_id: "r1", phase: "awaiting_plan_approval", kind: "serial_pilot", plan_review: { ...PLAN, ...pr }, actions: {}, ...over });
+function planFixture(fetchImpl, view = planView()) {
+  const E = (extra = {}) => ({ ...fakeEl("x"), hidden: false, classList: { toggle() {}, add() {}, remove() {} }, ...extra });
+  const els = {};
+  for (const id of ["plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "done-card", "done-text", "dlg-err", "dlg-note", "dlg-ack", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-ack-wrap", "dlg-ack-text", "dlg-cancel"]) els[id] = E();
+  els.dlg = E({ open: false, showModal() { this.open = true; }, close() { this.open = false; } });
+  els["dlg-note"].value = "";
+  els["dlg-ack"].checked = true;
+  const t = load({}, { els, createElement: fakeEl, fetch: fetchImpl || ((url, o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1" }) : url.endsWith("/plan-decision") ? respond({ ok: true }) : url.endsWith("/resume") ? respond({}, 202) : respond({ runs: [] }))) });
+  t.state.view = view;
+  t.state.selected = "r1";
+  return { t, els };
+}
+const posts = (t) => t.mutations().map((m) => m.url);
+
+test("plan: pending review shows 3-5 decisions as text, details collapsed, no POST", () => {
+  const { t, els } = planFixture();
+  t.renderPlan(t.state.view);
+  assert.equal(els["plan-card"].hidden, false);
+  assert.equal(els["plan-decisions"].kids.length, 3);
+  assert.equal(els["plan-decisions"].kids[0].textContent, "Use <b>A</b>?");
+  assert.equal(els["plan-approach"].textContent, "Do A <img src=x onerror=1>");
+  assert.equal(els["plan-full"].textContent, PLAN.plan);
+  assert.equal(els["plan-approve"].hidden, false);
+  assert.equal(t.mutations().length, 0);
+  t.state.view = planView({}, { decisions: [1, 2, 3, 4, 5, 6, 7].map(String) });
+  t.renderPlan(t.state.view);
+  assert.equal(els["plan-decisions"].kids.length, 6, "5 + overflow note");
+  t.state.view = planView({ plan_review: null });
+  t.renderPlan(t.state.view);
+  assert.equal(els["plan-card"].hidden, true);
+});
+
+test("plan: awaiting phase is warn, active, not live", () => {
+  const { t } = planFixture();
+  assert.equal(t.phaseClass("awaiting_plan_approval"), "warn");
+  assert.equal(t.groupRuns([run("a", "awaiting_plan_approval")]).active.length, 1);
+  assert.match(t.activityHeadline(planView()), /decision on the plan/);
+});
+
+test("plan: approve is one decision POST then one resume, with CSRF, then locks", async () => {
+  const { t } = planFixture();
+  const r = await t.planDecide("r1", 3, "approve", "");
+  assert.equal(r.resumed, true);
+  assert.deepEqual(posts(t), ["/api/runs/r1/plan-decision", "/api/runs/r1/resume"]);
+  assert.deepEqual(JSON.parse(t.mutations()[0].opts.body), { decision: "approve", revision: 3, note: "" });
+  for (const m of t.mutations()) assert.equal(m.opts.headers["X-CSRF-Token"], "c1");
+  await assert.rejects(t.planDecide("r1", 3, "approve", ""), { kind: "busy" });
+  assert.equal(t.mutations().length, 2, "no double execution");
+});
+
+test("plan: edit sends feedback once, then resume", async () => {
+  const { t } = planFixture();
+  await t.planDecide("r1", 3, "edit", "drop B");
+  assert.equal(JSON.parse(t.mutations()[0].opts.body).decision, "edit");
+  assert.equal(JSON.parse(t.mutations()[0].opts.body).note, "drop B");
+  assert.equal(posts(t).length, 2);
+});
+
+test("plan: dialog needs checkbox, edit needs a non-empty note within 2000 bytes", () => {
+  const { t, els } = planFixture();
+  t.openConfirm("plan_edit", null);
+  assert.equal(els.dlg.open, true);
+  assert.equal(t.dialogGap(), "note");
+  els["dlg-note"].value = "  ";
+  assert.equal(t.dialogGap(), "note");
+  els["dlg-note"].value = "é".repeat(1001); // 2002 bytes
+  assert.equal(t.dialogGap(), "note");
+  els["dlg-note"].value = "é".repeat(1000);
+  els["dlg-ack"].checked = false;
+  assert.equal(t.dialogGap(), "ack");
+  els["dlg-ack"].checked = true;
+  assert.equal(t.dialogGap(), null);
+});
+
+test("plan: dialog is bound to run+revision; a changed revision refuses with no POST", async () => {
+  const { t, els } = planFixture();
+  t.openConfirm("plan_approve", null);
+  t.state.view = planView({}, { revision: 4 });
+  await t.confirmDialog();
+  assert.equal(t.mutations().length, 0);
+  assert.match(els["dlg-err"].textContent, /changed or was already decided/);
+  // already decided: no dialog opens at all
+  els.dlg.open = false;
+  t.state.dlg = null;
+  t.state.view = planView({}, { pending: false });
+  t.openConfirm("plan_approve", null);
+  assert.equal(els.dlg.open, false);
+});
+
+test("plan: ambiguous decision (5xx, lost connection, unreadable) locks, never retries or resumes", async () => {
+  const impls = [(u, o, r) => (u === "/api/config" ? r({}) : r({ error: { kind: "x", message: "m" } }, 502)), (u, o, r) => { if (u === "/api/config") return r({}); throw new TypeError("reset"); }, (u, o, r) => (u === "/api/config" ? r({}) : r("<html>", 200))];
+  for (const impl of impls) {
+    const { t, els } = planFixture(impl);
+    await assert.rejects(t.planDecide("r1", 3, "approve", ""));
+    assert.equal(t.state.plan.get("r1:3").st, "locked");
+    await assert.rejects(t.planDecide("r1", 3, "approve", ""), { kind: "busy" });
+    t.renderPlan(t.state.view);
+    assert.equal(els["plan-approve"].hidden, true);
+    assert.match(els["plan-status"].textContent, /may or may not|may have changed/);
+    assert.deepEqual(posts(t), ["/api/runs/r1/plan-decision"]);
+  }
+});
+
+test("plan: refusal before effect (403, 400) may be retried", async () => {
+  const { t } = planFixture((u, o, r) => (u === "/api/config" ? r({}) : r({ error: { kind: "usage", message: "bad" } }, 400)));
+  await assert.rejects(t.planDecide("r1", 3, "edit", "x"));
+  assert.equal(t.state.plan.has("r1:3"), false);
+});
+
+test("plan: resume failure after receipt shows honest state, manual resume never re-decides", async () => {
+  let resumeOk = false;
+  const { t, els } = planFixture((u, o, r) => (u === "/api/config" ? r({}) : u.endsWith("/plan-decision") ? r({ ok: true }) : u.endsWith("/resume") ? (resumeOk ? r({}, 202) : r({ error: { kind: "spawn_failed", message: "no" } }, 500)) : r({ runs: [] })));
+  const r = await t.planDecide("r1", 3, "approve", "");
+  assert.equal(r.resumed, false);
+  assert.equal(t.state.plan.get("r1:3").st, "resume_failed");
+  t.state.view = planView({ phase: "idle", actions: { resume: { available: true, reason: "decision recorded" } } }, { pending: false });
+  t.renderPlan(t.state.view);
+  assert.equal(els["plan-resume"].hidden, false);
+  assert.equal(els["plan-approve"].hidden, true);
+  assert.match(els["plan-status"].textContent, /recorded, but starting the run failed/);
+  resumeOk = true;
+  els["plan-resume"].click();
+  assert.equal(els.dlg.open, true, "manual resume requires explicit confirmation");
+  assert.equal(t.mutations().length, 2);
+  await t.confirmDialog();
+  assert.equal(posts(t).filter((u) => u.endsWith("/plan-decision")).length, 1);
+  assert.equal(posts(t).filter((u) => u.endsWith("/resume")).length, 2);
+});
+
+test("plan: loop complete shows a short result and no final Approve/Request changes", () => {
+  const { t, els } = planFixture(null, planView({ phase: "complete", tasks: [{ id: "a", commit: "abc", gate_log: "logs/g" }, { id: "b", commit: "def" }], handoff: "h", actions: { approve: { available: true, reason: "x" }, request_changes: { available: true, reason: "x" } } }, { pending: false }));
+  t.renderDone(t.state.view);
+  assert.equal(els["done-card"].hidden, false);
+  assert.match(els["done-text"].textContent, /Passed commit gates: 1 · Recorded commits: 2/);
 });

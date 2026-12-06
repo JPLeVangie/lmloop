@@ -1934,3 +1934,134 @@ fn web_restart_does_not_kill_running_worker_and_pwa_assets_are_served() {
     assert_eq!(stop.status, 200, "{}", stop.body);
     wait_phase(&a2, "r1", "stopped");
 }
+
+#[test]
+fn web_plan_decision_records_refuses_bad_and_resumes_to_complete() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let s = Scratch::new("plan-decision");
+    fs::set_permissions(s.state(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(s.0.join("plans"))
+        .unwrap();
+    let worker = s.0.join("worker");
+    let count = s.0.join("count");
+    let body = format!(
+        "#!/bin/sh\nplan=$1; shift\nc=0; [ -e {0} ] && c=$(cat {0}); c=$((c+1)); echo $c > {0}\n\
+         if [ $c -eq 1 ]; then\n\
+           printf -- '- [ ] step\\n' > \"$plan\"\n\
+           printf '{{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x\",\"exclusions\":\"y\"}}' > \"$(dirname \"$plan\")/review.json\"\n\
+         else\n\
+           mkdir -p src; echo ok > src/a.txt; printf -- '- [x] step\\n' > \"$plan\"\n\
+         fi\n\
+         printf '{{\"type\":\"step_start\",\"sessionID\":\"ses_%s\"}}\\n' $c\n\
+         printf '{{\"type\":\"step_finish\",\"sessionID\":\"ses_%s\",\"part\":{{\"reason\":\"stop\"}}}}\\n' $c\n",
+        count.display()
+    );
+    fs::write(&worker, body).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let manifest = json!({
+        "manifest_version": 1,
+        "repo": s.0.join("repo"),
+        "objective": "ship one step",
+        "plan": { "dir": s.0.join("plans") },
+        "worker": { "argv": [worker, "{plan_file}", "{findings_file}"], "timeout_secs": 30 },
+        "gate": { "argv": [fx.join("gate-no-fail")], "timeout_secs": 30 },
+        "loop": {
+            "max_sessions": 3,
+            "prompt": "do work",
+            "scopes": ["src/a.txt"],
+            "require_plan_approval": true
+        }
+    });
+    let mpath = s.0.join("manifest.json");
+    fs::write(&mpath, manifest.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+        .arg("--state-root")
+        .arg(s.state())
+        .args(["fixture-run", "r1", "--manifest"])
+        .arg(&mpath)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+
+    let srv = s.serve();
+    let a = srv.addr.as_str();
+    let v = get(a, "/api/runs/r1").json();
+    assert_eq!(v["phase"], "awaiting_plan_approval");
+    assert_eq!(get(a, "/api/runs/lmloop/r1").json()["state"], "paused");
+    assert_eq!(v["plan_review"]["pending"], true);
+    assert_eq!(v["plan_review"]["revision"], 1);
+    assert_eq!(v["actions"]["resume"]["available"], false);
+
+    // Bad inputs fail closed with 400; stale revision fails closed with 409; no worker runs.
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/plan-decision",
+            json!({"decision": "ship", "revision": 1, "note": ""})
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/plan-decision",
+            json!({"decision": "edit", "revision": 1, "note": "   "})
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/plan-decision",
+            json!({"decision": "approve", "revision": 1, "note": "", "extra": 1})
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/plan-decision",
+            json!({"decision": "approve", "revision": 9, "note": ""})
+        )
+        .status,
+        409
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "1");
+
+    // Valid decision records a 200 receipt only and never spawns a worker.
+    let ok = post(
+        a,
+        "/api/runs/r1/plan-decision",
+        json!({"decision": "approve", "revision": 1, "note": ""}),
+    );
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.json()["action"], "plan_approve");
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "1");
+
+    // Duplicate decision is refused with 409.
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/plan-decision",
+            json!({"decision": "approve", "revision": 1, "note": ""})
+        )
+        .status,
+        409
+    );
+
+    // Explicit resume executes autonomously and completes with no post-completion approval gate.
+    let res = post(a, "/api/runs/r1/resume", json!({}));
+    assert_eq!(res.status, 202, "{}", res.body);
+    let done = wait_phase(a, "r1", "complete");
+    assert_eq!(done["complete"], true);
+    assert_eq!(get(a, "/api/runs/lmloop/r1").json()["state"], "completed");
+    assert_eq!(done["actions"]["approve"]["available"], false);
+    assert_eq!(done["actions"]["request_changes"]["available"], false);
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "2");
+}

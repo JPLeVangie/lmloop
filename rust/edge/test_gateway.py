@@ -338,6 +338,36 @@ class TestWrites(EdgeCase):
         super().setUp()
         Backend.routes[("POST", "/api/runs/r1/control")] = (200, "application/json", b'{"ok":true}', {})
         Backend.routes[("POST", "/api/runs/r1/decision")] = (200, "application/json", b'{"ok":true}', {})
+        Backend.routes[("POST", "/api/runs/r1/plan-decision")] = (200, "application/json", b'{"ok":true}', {})
+
+    def test_plan_decision_forwards_valid_and_fails_closed(self):
+        P, h = "/api/runs/r1/plan-decision", self.post_headers()
+        bad = [b"{}", b"[]", b'{"decision":"approve"}', b'{"revision":1}', b'{"decision":"approved","revision":1}',
+               b'{"decision":"approve","revision":0}', b'{"decision":"approve","revision":-1}', b'{"decision":"approve","revision":true}',
+               b'{"decision":"approve","revision":1.0}', b'{"decision":"approve","revision":"1"}', b'{"decision":"approve","revision":4294967296}',
+               b'{"decision":"approve","revision":1,"x":1}', b'{"decision":"approve","revision":1,"note":5}',
+               b'{"decision":"approve","revision":1,"note":null}', b'{"decision":"edit","revision":1}',
+               b'{"decision":"edit","revision":1,"note":"  \\n"}', b'{"decision":"approve","revision":1,"note":"a\\u0000b"}',
+               b'{"decision":"approve","revision":1,"note":"a\\u007fb"}', b'{"decision":"approve","revision":1,"note":"\\ud800"}',
+               b'{"decision":"approve","revision":1,"note":"' + b"a" * 2001 + b'"}',
+               b'{"decision":"approve","revision":1,"revision":2}']
+        for body in bad:
+            self.assertEqual(self.call("POST", P, h, body)[0], 400, body[:60])
+        self.assertEqual(self.call("POST", P + "?x=1", h, bad[0])[0], 404)
+        self.assertEqual(Backend.seen, [])
+        for name, hh in (("nocsrf", self.post_headers(**{"X-CSRF-Token": "wrong"})), ("bearer", self.post_headers(Authorization=f"Bearer {DEVICE}")),
+                         ("origin", self.post_headers(Origin="https://evil.example"))):
+            self.assertIn(self.call("POST", P, hh, b'{"decision":"approve","revision":1}')[0], (401, 403), name)
+        self.assertEqual(self.call("POST", P, {}, b'{"decision":"approve","revision":1}')[0], 401)
+        self.assertEqual(Backend.seen, [])
+        ok = b'{"decision":"edit","revision":4294967295,"note":"d\xc3\xa9j\xc3\xa0\\n' + b"a" * 1990 + b'"}'
+        s, _, d = self.call("POST", P, h, b" " + ok)
+        self.assertEqual((s, json.loads(d)), (200, {"ok": True}))
+        s, _, _ = self.call("POST", P, h, b'{"decision":"approve","revision":7}')
+        self.assertEqual(s, 200)
+        self.assertEqual([(r["method"], r["path"]) for r in Backend.seen], [("POST", P)] * 2)
+        self.assertEqual(json.loads(Backend.seen[0]["body"]), json.loads(ok))
+        self.assertEqual(json.loads(Backend.seen[1]["body"]), {"decision": "approve", "revision": 7})
 
     def test_every_guard_blocks_before_the_backend(self):
         P = "/api/runs/r1/control"

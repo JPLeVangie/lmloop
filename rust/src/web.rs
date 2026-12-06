@@ -312,6 +312,7 @@ fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/runs/{id}/control", post(control))
         .route("/api/runs/{id}/resume", post(resume))
         .route("/api/runs/{id}/decision", post(decision))
+        .route("/api/runs/{id}/plan-decision", post(plan_decision))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(ctx.clone(), guard))
         .with_state(ctx)
@@ -532,6 +533,15 @@ struct DecisionBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PlanDecisionBody {
+    decision: String,
+    revision: u32,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LogQuery {
     bytes: Option<usize>,
 }
@@ -555,14 +565,16 @@ fn android_state(s: &RunSummary) -> &'static str {
     match (s.kind, s.phase.as_str()) {
         (RunKind::Invalid, _) => "unknown",
         (RunKind::SerialFixture | RunKind::SerialPilot, "complete")
-            if s.tasks_done == s.tasks_total && s.failure.is_none() =>
+            if s.failure.is_none()
+                && ((s.max_sessions.is_some() && s.tasks_done > 0)
+                    || (s.max_sessions.is_none() && s.tasks_done == s.tasks_total)) =>
         {
             "completed"
         }
         // An unverifiable `complete` is not terminal for Android.
         (RunKind::SerialFixture | RunKind::SerialPilot, "complete") => "unknown",
         (_, "stopped" | "interrupted" | "failed" | "gate_finished") => "stopped",
-        (_, "paused") => "paused",
+        (_, "paused" | "awaiting_plan_approval") => "paused",
         _ if held && stop => "stopping",
         _ if held => "running",
         _ => "stale",
@@ -642,6 +654,26 @@ async fn decision(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes
         Err(r) => return r,
     };
     blocking(move || Operator::new(&c.root).decide(&id, b.decision, &b.note)).await
+}
+
+/// Records only: never spawns a worker. The browser resumes afterwards.
+async fn plan_decision(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes) -> Response {
+    let b: PlanDecisionBody = match parse(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let approve = match b.decision.as_str() {
+        "approve" => true,
+        "edit" => false,
+        _ => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "usage",
+                "decision must be approve or edit",
+            );
+        }
+    };
+    blocking(move || Operator::new(&c.root).plan_decision(&id, approve, b.revision, &b.note)).await
 }
 
 #[derive(Serialize, Deserialize)]

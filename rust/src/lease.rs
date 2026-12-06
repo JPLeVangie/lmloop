@@ -52,6 +52,14 @@ pub struct Lease {
     _file: File,
 }
 
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Explicitly unlock before close so a concurrent fork() in another thread of a
+        // multithreaded server/test process cannot keep the flock held until exec().
+        let _ = self._file.unlock();
+    }
+}
+
 pub enum Claim {
     Won(Lease),
     Lost(LeaseInfo),
@@ -109,7 +117,10 @@ pub fn checkout_held(git_dir: &Path) -> Result<bool> {
     };
     check_file(&file, &path)?;
     match file.try_lock() {
-        Ok(()) => Ok(false),
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(e)) => Err(io_err(&path)(e)),
     }
@@ -161,6 +172,7 @@ pub fn peek(run_dir: &Path) -> Result<LeaseInfo> {
     let text = read_bounded(&path)?.unwrap_or_default();
     match file.try_lock_shared() {
         Ok(()) => {
+            let _ = file.unlock();
             let i = info(LeaseState::Free, &text);
             Ok(if i.pid.is_some() {
                 LeaseInfo {

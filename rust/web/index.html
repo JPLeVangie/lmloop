@@ -72,6 +72,31 @@
         <ul class="warns" id="d-warnings" hidden></ul>
       </header>
 
+      <section class="plan-card" id="plan-card" aria-labelledby="plan-h" hidden>
+        <div class="sec-h"><h3 id="plan-h">Plan review</h3><span class="note" id="plan-meta"></span></div>
+        <h4>Decisions needed</h4>
+        <ol class="plan-list" id="plan-decisions"></ol>
+        <h4>Recommended approach</h4>
+        <p class="plan-text" id="plan-approach"></p>
+        <h4>Not included</h4>
+        <p class="plan-text" id="plan-exclusions"></p>
+        <details class="drawer" id="plan-details">
+          <summary class="drawer-sum"><span>Full checklist</span></summary>
+          <pre class="handoff-body" id="plan-full"></pre>
+        </details>
+        <p class="flash" id="plan-status" role="status" hidden></p>
+        <div class="acts-bar" id="plan-btns" hidden>
+          <button type="button" class="btn" id="plan-approve" hidden>Approve plan</button>
+          <button type="button" class="btn ghost" id="plan-edit" hidden>Edit plan</button>
+          <button type="button" class="btn" id="plan-resume" hidden>Resume run</button>
+        </div>
+      </section>
+
+      <section class="plan-card" id="done-card" aria-labelledby="done-h" hidden>
+        <div class="sec-h"><h3 id="done-h">Loop complete</h3></div>
+        <p class="plan-text" id="done-text"></p>
+      </section>
+
       <section class="act-card" id="activity-card" aria-labelledby="act-h" hidden>
         <div class="act-card-head">
           <span class="pulse" id="act-pulse" aria-hidden="true"></span>
