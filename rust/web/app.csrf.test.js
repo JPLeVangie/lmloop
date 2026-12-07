@@ -301,7 +301,7 @@ test("launch: reply without a usable id is rejected", async () => {
 });
 
 function submitFixture(fetchImpl, extra = {}) {
-  const els = { ldlg: { open: false, close() {} }, "ldlg-ack": { checked: true }, "ldlg-obj": { value: " do it " }, "ldlg-err": {}, ...extra };
+  const els = { ldlg: { open: false, close() {} }, "ldlg-obj": { value: " do it " }, "ldlg-err": {}, ...extra };
   const t = load({}, { els, fetch: fetchImpl });
   const limits = { total: 60, startup: null, idle: null, gate: 30 };
   Object.assign(t.state.launch, { enabled: true, max: 4096, opts: [{ id: "lmloop-main", label: "L", scopes: ["a"], limits, revision: "r7" }], sel: "lmloop-main", step: "review", status: "ready" });
@@ -347,7 +347,6 @@ test("launch: stale_revision and ineligible send the operator back to review", a
     const { t, els } = submitFixture((url, o, respond) => (url === "/api/config" ? respond({}) : url === "/api/runs" ? respond({ error: { kind, message: "changed" } }, 409) : respond({ enabled: true, objective_max_bytes: 4096, projects: [] })));
     await t.submitLaunch();
     assert.equal(t.state.launch.step, "form", kind);
-    assert.equal(els["ldlg-ack"].checked, false, kind);
     assert.equal(t.state.launch.locked, false, kind);
     assert.match(els["ldlg-err"].textContent, /Review it again/);
     await t.settle();
@@ -489,7 +488,7 @@ test("run list renders labelled groups, truthful badges, and keeps focus keys ac
 
 /* ── launch selection (lm-1x4.8.1) ── */
 async function loadWith(projects, prior = {}, raw) {
-  const els = { ldlg: { open: false }, "ldlg-ack": { checked: false }, "ldlg-obj": { value: "do it" }, "ldlg-err": {} };
+  const els = { ldlg: { open: false }, "ldlg-obj": { value: "do it" }, "ldlg-err": {} };
   const t = load({}, { els, fetch: (url, o, respond) => (url === "/api/config" ? respond({}) : respond(raw || wrap(...projects))) });
   Object.assign(t.state.launch, prior);
   await t.loadLaunchOptions();
@@ -522,11 +521,10 @@ test("launch select: reload keeps a still-valid choice; stale one among many is 
   assert.equal((await loadWith([P, Q], { sel: "gone" })).state.launch.sel, null);
 });
 
-test("launch select: auto-selected project still needs review and the checkbox before POST", async () => {
+test("launch select: auto-selected project still needs the review step before POST", async () => {
   const t = await loadWith([P]);
   const L = t.state.launch;
   assert.equal(L.step, "form"); // review is a separate explicit step
-  L.step = "review";
   await t.submitLaunch();
   assert.equal(t.calls.filter((c) => c.opts.method === "POST").length, 0);
 });
@@ -555,10 +553,9 @@ const planView = (over = {}, pr = {}) => ({ run_id: "r1", phase: "awaiting_plan_
 function planFixture(fetchImpl, view = planView()) {
   const E = (extra = {}) => ({ ...fakeEl("x"), hidden: false, classList: { toggle() {}, add() {}, remove() {} }, ...extra });
   const els = {};
-  for (const id of ["plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "done-card", "done-text", "dlg-err", "dlg-note", "dlg-ack", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-ack-wrap", "dlg-ack-text", "dlg-cancel"]) els[id] = E();
+  for (const id of ["plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "done-card", "done-text", "dlg-err", "dlg-note", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-cancel"]) els[id] = E();
   els.dlg = E({ open: false, showModal() { this.open = true; }, close() { this.open = false; } });
   els["dlg-note"].value = "";
-  els["dlg-ack"].checked = true;
   const t = load({}, { els, createElement: fakeEl, fetch: fetchImpl || ((url, o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1" }) : url.endsWith("/plan-decision") ? respond({ ok: true }) : url.endsWith("/resume") ? respond({}, 202) : respond({ runs: [] }))) });
   t.state.view = view;
   t.state.selected = "r1";
@@ -610,7 +607,7 @@ test("plan: edit sends feedback once, then resume", async () => {
   assert.equal(posts(t).length, 2);
 });
 
-test("plan: dialog needs checkbox, edit needs a non-empty note within 2000 bytes", () => {
+test("plan: edit needs a non-empty note within 2000 bytes", () => {
   const { t, els } = planFixture();
   t.openConfirm("plan_edit", null);
   assert.equal(els.dlg.open, true);
@@ -620,9 +617,6 @@ test("plan: dialog needs checkbox, edit needs a non-empty note within 2000 bytes
   els["dlg-note"].value = "é".repeat(1001); // 2002 bytes
   assert.equal(t.dialogGap(), "note");
   els["dlg-note"].value = "é".repeat(1000);
-  els["dlg-ack"].checked = false;
-  assert.equal(t.dialogGap(), "ack");
-  els["dlg-ack"].checked = true;
   assert.equal(t.dialogGap(), null);
 });
 

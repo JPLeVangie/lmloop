@@ -1579,7 +1579,7 @@ fn fixture_refuses_the_opencode_launcher_but_a_pilot_commits_with_the_gate() {
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
-        said.contains("pilot") && !said.contains("fixture"),
+        said.contains("committed after the gate passed") && !said.contains("fixture"),
         "{said}"
     );
     assert_eq!(s.commits(), 2);
@@ -1587,7 +1587,7 @@ fn fixture_refuses_the_opencode_launcher_but_a_pilot_commits_with_the_gate() {
         s.git(&["diff", "--name-only", &base, "HEAD"]),
         "src/one.txt"
     );
-    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop pilot: t1");
+    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop: t1");
     assert_eq!(s.git(&["status", "--porcelain"]), "");
 
     let st = s.status("p1");
@@ -1595,7 +1595,7 @@ fn fixture_refuses_the_opencode_launcher_but_a_pilot_commits_with_the_gate() {
     assert_eq!(st["kind"], "serial_pilot");
     assert_eq!(st["run"]["phase"], "complete");
     let text = s.lmloop(&["status", "p1"], None).stdout;
-    assert!(String::from_utf8_lossy(&text).contains("pilot"));
+    assert!(String::from_utf8_lossy(&text).contains("gate-checked commit"));
 
     // Completed pilot: resume is a clean no-op and re-running the same id is refused.
     let head = s.head();
@@ -1741,7 +1741,10 @@ fn pilot_messages_never_point_at_fixture_resume() {
         assert_eq!(code(&out), 2, "{err}");
         assert!(!err.contains("fixture-resume"), "{err}");
     }
-    assert!(String::from_utf8_lossy(&s.lmloop(&["status", "p1"], None).stdout).contains("pilot"));
+    assert!(
+        String::from_utf8_lossy(&s.lmloop(&["status", "p1"], None).stdout)
+            .contains("gate-checked commit")
+    );
 }
 
 #[test]
@@ -1762,10 +1765,7 @@ fn a_three_task_pilot_commits_in_order_with_a_fresh_session_each() {
     assert_eq!(s.commits(), 4);
     assert_eq!(s.git(&["rev-parse", "HEAD~3"]), base);
     let subjects = s.git(&["log", "-3", "--format=%s", "--reverse"]);
-    assert_eq!(
-        subjects,
-        "lmloop pilot: t1\nlmloop pilot: t2\nlmloop pilot: t3"
-    );
+    assert_eq!(subjects, "lmloop: t1\nlmloop: t2\nlmloop: t3");
     assert_eq!(s.git(&["status", "--porcelain"]), "");
 
     let st = s.status("p1");
@@ -2403,7 +2403,7 @@ fn run_with_a_private_manifest_uses_the_pilot_engine_and_its_labels() {
         s.git(&["diff", "--name-only", &base, "HEAD"]),
         "src/one.txt"
     );
-    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop pilot: t1");
+    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop: t1");
     assert_eq!(s.status("r1")["kind"], "serial_pilot");
     // Completed pilot: re-run is refused and resume is a clean no-op.
     let head = s.head();

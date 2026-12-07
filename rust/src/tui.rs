@@ -575,7 +575,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(Operator::new(&root).launch_pilot(&rid, policy));
         });
-        self.status = format!("launching pilot {id} ...");
+        self.status = format!("launching run {id} ...");
         self.resuming = Some((id, "launch", rx));
     }
 }
@@ -605,12 +605,9 @@ fn review_lines(root: &Path, id: &str, manifest: &Path, p: &Policy) -> Vec<Line<
         }
     };
     let banner = if p.tasks.len() == 1 {
-        "PILOT: one task, one shot, not production verification".to_string()
+        "One task, one shot".to_string()
     } else {
-        format!(
-            "PILOT: {} serial tasks, one shot, not production verification",
-            p.tasks.len()
-        )
+        format!("{} serial tasks, one shot", p.tasks.len())
     };
     let mut out = vec![
         Line::styled(banner, bold),
@@ -707,7 +704,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             let mark = |on: bool| if on { "> " } else { "  " };
             popup(
                 f,
-                " Launch PILOT run (not production) ",
+                " Launch run ",
                 vec![
                     Line::from("trusted manifest: absolute path, outside this repo, read once"),
                     Line::from(format!("{}manifest: {}", mark(!on_id), tail160(manifest))),
@@ -732,7 +729,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             let a = f.area();
             popup_scroll(
                 f,
-                " Review PILOT launch ",
+                " Review launch ",
                 review_lines(root, id, manifest, policy),
                 a.width.saturating_sub(2),
                 a.height.saturating_sub(2),
@@ -992,7 +989,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         .map_or(String::new(), |(id, verb, _)| format!("[{verb} {id}] "));
     let hint = match app.mode {
         Mode::Normal if matches!(app.scope, Scope::Repo(_)) => {
-            "? help  q quit  r refresh  j/k run  Enter/Esc open/back  N launch pilot  p s S R a c"
+            "? help  q quit  r refresh  j/k run  Enter/Esc open/back  N launch run  p s S R a c"
         }
         Mode::Normal => "? help  q quit  r refresh  j/k run  Enter/Esc open/back  p s S R a c",
         Mode::Launch { .. } => "type  Tab field  Enter next/review  Esc cancel",
@@ -1025,7 +1022,7 @@ fn help_lines() -> Vec<Line<'static>> {
         "s              stop at next task boundary (confirm)",
         "S              stop now, tears down worker (confirm)",
         "R              resume a paused or stopped run (runs the engine in this process)",
-        "N              launch one pilot task: review the manifest, Ctrl-Y to run (bare lmloop only)",
+        "N              launch one run: review the manifest, Ctrl-Y to run (bare lmloop only)",
         "               stopped runs keep an interrupted task's uncommitted work on resume",
         "a              approve, with optional note (final)",
         "c              request changes, note required (final)",

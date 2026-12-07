@@ -983,7 +983,7 @@ fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), String> {
         return Err("the fixture runner refuses to launch a real opencode".into());
     }
     if pilot && p.tasks.len() > MAX_PILOT_TASKS {
-        return Err(format!("a pilot runs 1-{MAX_PILOT_TASKS} tasks"));
+        return Err(format!("a run has 1-{MAX_PILOT_TASKS} tasks"));
     }
     if let Some(l) = &p.loop_ {
         if !p.tasks.is_empty() {
@@ -2187,7 +2187,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         return stop_now(c, id, "verification, before the commit");
     }
 
-    let label = if c.st.pilot { "lmloop pilot" } else { "lmloop" };
+    let label = "lmloop";
     let oid = match repo.commit_tree(&snap, &format!("{label}: {id}\n")) {
         Ok(o) => o,
         Err(e) => return c.fail(id, e.kind, &e.message),
@@ -2489,7 +2489,7 @@ fn unsynced(c: &Ctx, e: Error) -> Result<Finish> {
     };
     let id = &c.st.run_id;
     let next = if c.st.pilot {
-        "; a pilot run is one-shot and cannot be resumed".into()
+        "; a single-task run is one-shot and cannot be resumed".into()
     } else {
         format!(" before `fixture-resume {id}`")
     };
@@ -2728,7 +2728,7 @@ fn begin(
                 .flatten()
                 .is_some_and(|st| st.pilot);
         return Ok(Finish::Usage(if one_shot {
-            format!("run {run_id} already exists; a pilot run is one-shot, use a new run id")
+            format!("run {run_id} already exists; runs are one-shot, use a new run id")
         } else {
             format!("run {run_id} already exists; use fixture-resume")
         }));
@@ -2992,7 +2992,7 @@ pub fn resume_with_idle(
                 && st.policy.loop_.is_none()
                 && st.policy.tasks.len() <= 1
             {
-                return refuse("single-task pilot is one-shot");
+                return refuse("single-task run is one-shot");
             }
             if st.resume_pending.is_some() {
                 if let Some(retry) = &st.partial_retry {
@@ -3197,9 +3197,9 @@ pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
         RunPhase::Worker | RunPhase::Gate | RunPhase::Committing
     ) && lease.state != lease::LeaseState::Held;
     let text = format!(
-        "run: {run_id} ({}; not production evidence)\nphase: {:?}{}\ntasks committed: {}/{}\nlast commit: {}\nfailure: {}",
+        "run: {run_id} ({})\nphase: {:?}{}\ntasks committed: {}/{}\nlast commit: {}\nfailure: {}",
         if st.pilot {
-            "serial pilot, gate-checked commit; not production verification"
+            "gate-checked commit"
         } else {
             "serial fixture runner"
         },

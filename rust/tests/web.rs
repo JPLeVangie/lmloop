@@ -1337,7 +1337,7 @@ fn launch_starts_one_pilot_through_the_engine_and_names_the_created_run() {
     let v = wait_phase(a, &id, "complete");
     assert_eq!(v["kind"], "serial_pilot");
     assert_ne!(s.git(&["rev-parse", "HEAD"]), head);
-    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop pilot: t1");
+    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "lmloop: t1");
     assert_eq!(
         fs::read_to_string(s.0.join("repo/src/one.txt")).unwrap(),
         "from-template\n"

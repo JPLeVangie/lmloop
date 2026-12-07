@@ -179,7 +179,7 @@ function leaseText(l) {
   if (l.state === "stale") return `stale${l.pid ? ` (was pid ${l.pid})` : ""}`;
   return "free";
 }
-const KIND = { serial_fixture: "Serial fixture run", serial_pilot: "Serial pilot run (not production)", diagnostic_gate: "Diagnostic gate run", invalid: "Unreadable run" };
+const KIND = { serial_fixture: "Serial fixture run", serial_pilot: "Run", diagnostic_gate: "Diagnostic gate run", invalid: "Unreadable run" };
 
 /* ───── sync indicator ───── */
 function renderSync(mode) {
@@ -690,7 +690,6 @@ function renderFacts(v) {
     ["Kind", KIND[v.kind] || words(v.kind)],
     ...(v.branch ? [["Worktree branch", v.branch]] : []),
     ["Lease", leaseText(v.lease) + (v.lease && v.lease.command ? ` · ${v.lease.command}` : "") + (v.lease && v.lease.started_at_unix ? ` · since ${stamp(v.lease.started_at_unix)}` : "")],
-    ["Evidence", words(v.evidence)],
     ["Complete", v.complete ? (v.plan_review ? "Yes: checklist complete" : "Yes: every task committed") : "No"],
     ["Pending", (v.pending_controls || []).join(", ") || "none"],
     [
@@ -946,14 +945,12 @@ const CONFIRM = {
     title: "Stop now",
     ok: "Stop now",
     warn: "Completed tasks stay committed. Resuming later keeps the interrupted task's uncommitted work and continues it.",
-    ack: "I understand this stops the active worker or gate now; its uncommitted work is kept for resume.",
   },
   resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, that task's uncommitted edits are kept and continued in a fresh session." },
   plan_approve: {
     title: "Approve plan",
     ok: "Approve and start",
     warn: "Approving starts bounded implementation of this plan. It is not approval of the result.",
-    ack: "I understand this approves the plan as shown and starts the implementation.",
     note: "Note (optional)",
     plan: "approve",
   },
@@ -961,7 +958,6 @@ const CONFIRM = {
     title: "Edit plan",
     ok: "Send feedback",
     warn: "Your feedback is applied in a fresh planning session that spends planning budget. Nothing is built until you approve the new plan.",
-    ack: "I understand this sends my feedback and starts a fresh planning session.",
     note: "What should change, in plain language (required)",
     needNote: true,
     plan: "edit",
@@ -970,14 +966,12 @@ const CONFIRM = {
     title: "Approve run",
     ok: "Record approval",
     warn: "Nothing is merged.",
-    ack: "I understand this decision is final for this run and changes nothing in Git.",
     note: "Note (optional)",
   },
   request_changes: {
     title: "Request changes",
     ok: "Record request",
     warn: "",
-    ack: "I understand this decision is final for this run.",
     note: "What needs to change (required)",
     needNote: true,
   },
@@ -998,15 +992,12 @@ function openConfirm(action, invoker) {
   $("dlg-note-wrap").hidden = !c.note;
   $("dlg-note").value = "";
   if (c.note) $("dlg-note-label").textContent = c.note;
-  $("dlg-ack-wrap").hidden = !c.ack;
-  $("dlg-ack").checked = false;
-  if (c.ack) $("dlg-ack-text").textContent = c.ack;
   $("dlg-err").hidden = true;
   $("dlg-ok").textContent = c.ok;
   $("dlg-cancel").disabled = false;
   syncDialog();
   $("dlg").showModal();
-  (c.note ? $("dlg-note") : c.ack ? $("dlg-ack") : $("dlg-ok")).focus();
+  (c.note ? $("dlg-note") : $("dlg-ok")).focus();
 }
 
 function dialogGap() {
@@ -1015,7 +1006,6 @@ function dialogGap() {
   if (c.plan && (!planLive(state.dlg.id, state.dlg.revision) || state.plan.has(planKey(state.dlg.id, state.dlg.revision)))) return "stale";
   if (c.note && utf8(note) > NOTE_MAX_BYTES) return "note";
   if (c.needNote && !note.trim()) return "note";
-  if (c.ack && !$("dlg-ack").checked) return "ack";
   return null;
 }
 
@@ -1085,7 +1075,7 @@ async function confirmDialog() {
   }
   if (gap) {
     syncDialog();
-    (gap === "note" ? $("dlg-note") : $("dlg-ack")).focus();
+    $("dlg-note").focus();
     return;
   }
   // Last check against the newest poll: never send what the server now refuses.
@@ -1324,7 +1314,7 @@ function renderLaunch() {
   const p = $("ldlg-primary");
   p.hidden = !ready;
   p.textContent = review ? (L.sending ? "Starting…" : L.locked ? "Start locked" : "Start run") : "Review";
-  const blocked = review ? !$("ldlg-ack").checked || L.sending || L.locked : !selectedOption() || !!gap;
+  const blocked = review ? L.sending || L.locked : !selectedOption() || !!gap;
   p.setAttribute("aria-disabled", String(blocked));
   $("ldlg-back").hidden = !review || L.sending || L.locked;
   $("ldlg-cancel").textContent = L.locked ? "Close and check Runs" : "Cancel";
@@ -1347,7 +1337,7 @@ async function loadLaunchOptions() {
       L.step = "form";
     }
     // Exactly one eligible project is chosen for the operator; with several they must pick.
-    // Review and the acknowledgement are still required before anything is sent.
+    // Review is still required before anything is sent.
     if (!L.sel && L.opts.length === 1) L.sel = L.opts[0].id;
   } catch (e) {
     if (seq !== L.seq) return;
@@ -1365,7 +1355,6 @@ function openLaunch(invoker) {
   const L = state.launch;
   if (L.sending || $("ldlg").open) return;
   Object.assign(L, { invoker, step: "form", locked: false, done: false });
-  $("ldlg-ack").checked = false;
   $("ldlg-err").hidden = true;
   $("ldlg").showModal();
   $("ldlg-title").focus();
@@ -1380,7 +1369,7 @@ async function submitLaunch() {
   const L = state.launch;
   const o = selectedOption();
   const objective = $("ldlg-obj").value.trim();
-  if (!o || L.sending || L.locked || L.step !== "review" || !$("ldlg-ack").checked || objectiveGap(objective)) return;
+  if (!o || L.sending || L.locked || L.step !== "review" || objectiveGap(objective)) return;
   $("ldlg-err").hidden = true;
   const p = launchRun(o, objective); // sets L.sending synchronously
   renderLaunch();
@@ -1410,7 +1399,6 @@ async function submitLaunch() {
     else if (e.kind === "stale_revision" || e.kind === "ineligible") {
       msg += " The approved policy list was reloaded. Review it again.";
       L.step = "form";
-      $("ldlg-ack").checked = false;
       loadLaunchOptions();
     } else if (e.kind === "busy") msg += " Your objective is kept; try again once it finishes.";
     else if (e.status === 413) msg += " Shorten the objective.";
@@ -1430,7 +1418,6 @@ $("ldlg-optlist").addEventListener("change", (ev) => {
   renderLaunch();
 });
 $("ldlg-obj").addEventListener("input", renderLaunch);
-$("ldlg-ack").addEventListener("change", renderLaunch);
 $("ldlg-primary").addEventListener("click", (ev) => {
   const L = state.launch;
   if (ev.currentTarget.getAttribute("aria-disabled") === "true") return;
@@ -1438,12 +1425,11 @@ $("ldlg-primary").addEventListener("click", (ev) => {
     L.step = "review";
     $("ldlg-err").hidden = true;
     renderLaunch();
-    $("ldlg-ack").focus();
+    $("ldlg-primary").focus();
   } else submitLaunch();
 });
 $("ldlg-back").addEventListener("click", () => {
   state.launch.step = "form";
-  $("ldlg-ack").checked = false;
   $("ldlg-err").hidden = true;
   renderLaunch();
   $("ldlg-obj").focus();
@@ -1490,7 +1476,6 @@ $("dlg").addEventListener("close", () => {
   back.focus({ preventScroll: true });
 });
 $("dlg-note").addEventListener("input", syncDialog);
-$("dlg-ack").addEventListener("change", syncDialog);
 
 $("drawer-logs").addEventListener("toggle", () => {
   if (!$("drawer-logs").open) return;

@@ -803,9 +803,9 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
         Available::no("run is not complete: approval needs every task committed")
     } else {
         Available::yes(if st.pilot {
-            "records approval only: no Git change; pilot evidence is not production verification"
+            "records approval only: no Git change"
         } else {
-            "records approval only: no Git change; fixture evidence is not production verification"
+            "records approval only: no Git change (fixture runner)"
         })
     };
     let request_changes = if let Some(b) = blocked {
@@ -827,7 +827,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     let single_task_pilot = |a: Available| {
         if st.pilot && st.policy.loop_.is_none() && st.policy.tasks.len() <= 1 && a.available {
             Available::no(
-                "single-task pilot run: no task boundary to pause or stop at; Stop now interrupts it",
+                "single-task run: no task boundary to pause or stop at; Stop now interrupts it",
             )
         } else {
             a
@@ -847,7 +847,7 @@ fn outcome(run_id: String, f: Finish, pilot: bool) -> ResumeOutcome {
     let (outcome, message) = match f {
         Finish::Complete if pilot => (
             "complete",
-            "pilot task committed after the operator gate passed (pilot evidence; not production verification)".into(),
+            "committed after the gate passed".into(),
         ),
         Finish::Complete => ("complete", "all tasks committed (fixture runner)".into()),
         Finish::TaskFailed => (

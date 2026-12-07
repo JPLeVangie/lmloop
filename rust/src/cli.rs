@@ -384,13 +384,11 @@ fn manifest_prepare(
 
 fn pilot_finish(id: &str, f: Finish) -> Result<u8, Error> {
     if matches!(f, Finish::Complete) {
-        println!(
-            "run {id}: pilot task committed after the operator gate passed (pilot evidence; not production verification)"
-        );
+        println!("run {id}: committed after the gate passed");
         return Ok(0);
     }
     if matches!(f, Finish::Paused) {
-        eprintln!("lmloop: pilot run {id} paused at a task boundary; `resume {id}` continues");
+        eprintln!("lmloop: run {id} paused at a task boundary; `resume {id}` continues");
         return Ok(EXIT_PAUSED);
     }
     finish(id, f)

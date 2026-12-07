@@ -239,8 +239,6 @@ dialog label { display:block; margin-bottom:5px; color:var(--dim); font:10px/1.4
 dialog textarea { display:block; width:100%; min-height:6rem; padding:9px 10px; border:1px solid var(--line); border-radius:var(--r); background:var(--sink); color:var(--text); font:12px/1.55 var(--mono); resize:vertical; }
 .count { margin:5px 0 12px; color:var(--faint); font-size:10px; }
 .count.over { color:var(--bad); font-weight:700; }
-dialog label.ack { display:flex; align-items:flex-start; gap:9px; margin:0 0 12px; color:var(--text); font:11px/1.5 var(--sans); letter-spacing:0; text-transform:none; cursor:pointer; }
-.ack input { width:20px; height:20px; flex:none; margin:0; accent-color:var(--moon); }
 .dlg-btns { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin-top:10px; }
 @media(max-width:420px) { .dlg-btns .btn { flex:1 1 100%; } }
 .new-run { width:100%; margin-bottom:14px; }

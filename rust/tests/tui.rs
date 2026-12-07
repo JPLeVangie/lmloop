@@ -386,7 +386,7 @@ fn scope_lists_only_the_exact_checkout() {
         own.contains(&format!("repo: {}", s.repo().display())),
         "{own}"
     );
-    assert!(own.contains("N launch pilot"), "{own}");
+    assert!(own.contains("N launch run"), "{own}");
     let other = show(Scope::Repo(fs::canonicalize(linked).unwrap()));
     assert!(
         other.contains("Runs (0)") && !other.contains("r1"),
@@ -415,7 +415,7 @@ fn n_reviews_the_loaded_policy_and_launches_exactly_it() {
     fill_launch(&mut app, &m, "p1");
     let review = text(&app, 220, 40);
     for want in [
-        "PILOT: one task, one shot, not production verification",
+        "One task, one shot",
         &format!("repo: {}", s.repo().display()),
         &s.state().display().to_string(),
         "run id: p1",
@@ -436,18 +436,18 @@ fn n_reviews_the_loaded_policy_and_launches_exactly_it() {
     // The manifest is not reread: swap in one that would fail the gate; the reviewed one runs.
     fs::write(&m, "not json").unwrap();
     ctrl_y(&mut app);
-    assert!(
-        app.status.starts_with("launching pilot p1"),
-        "{}",
-        app.status
-    );
+    assert!(app.status.starts_with("launching run p1"), "{}", app.status);
     keys(&mut app, "q");
     assert!(!app.quit, "quit must wait for the in-process launch");
     wait_resume(&mut app);
     assert!(app.status.contains("launch p1: complete"), "{}", app.status);
-    assert!(app.status.contains("pilot evidence"), "{}", app.status);
+    assert!(
+        app.status.contains("committed after the gate passed"),
+        "{}",
+        app.status
+    );
     assert_eq!(s.out(&["rev-list", "--count", "HEAD"]), "2");
-    assert_eq!(s.out(&["log", "-1", "--format=%s"]), "lmloop pilot: t1");
+    assert_eq!(s.out(&["log", "-1", "--format=%s"]), "lmloop: t1");
     assert_eq!(
         s.out(&["diff", "--name-only", &base, "HEAD"]),
         "src/one.txt"
@@ -543,7 +543,7 @@ fn launch_cancel_gate_failure_and_refusals_start_nothing_wrong() {
         ),
     ] {
         assert!(app.status.contains(why), "want {why:?}: {}", app.status);
-        assert!(!text(&app, 160, 30).contains("Review PILOT"), "{why}");
+        assert!(!text(&app, 160, 30).contains("Review launch"), "{why}");
         assert!(!s.state().join("v1/runs/p1").exists(), "{why}");
     }
     assert!(!s.repo().join("src/one.txt").exists());
@@ -677,7 +677,7 @@ fn pty_n_launches_a_fake_worker_through_the_gated_engine() {
 
     // Cancel at review: nothing is launched.
     let out = pty(&sub, &["--state-root", &state], go(&m, "c1", "n"));
-    assert!(out.contains("PILOT"), "{out}");
+    assert!(out.contains("One task, one shot"), "{out}");
     assert!(!s.state().join("v1/runs/c1").exists());
     assert_eq!(s.out(&["rev-parse", "HEAD"]), base);
 
@@ -703,7 +703,7 @@ fn pty_n_launches_a_fake_worker_through_the_gated_engine() {
         s.out(&["diff", "--name-only", &base, "HEAD"]),
         "src/one.txt"
     );
-    assert_eq!(s.out(&["log", "-1", "--format=%s"]), "lmloop pilot: t1");
+    assert_eq!(s.out(&["log", "-1", "--format=%s"]), "lmloop: t1");
     let run = fs::read_to_string(s.state().join("v1/runs/p1/run.json")).unwrap();
     assert!(
         run.contains("\"pilot\": true") && run.contains("\"complete\""),
@@ -737,12 +737,12 @@ fn review_is_private_canonical_and_shows_invisible_characters() {
     let mut app = App::scoped(&s.state(), Scope::Repo(s.repo()), true);
     keys(&mut app, "N");
     app.handle_paste(&format!("{}\n", m.display()));
-    assert!(text(&app, 220, 40).contains("Launch PILOT"));
+    assert!(text(&app, 220, 40).contains("Launch run"));
     key(&mut app, KeyCode::Enter);
     app.handle_paste("p1\ny");
     key(&mut app, KeyCode::Enter);
     app.handle_paste("y\ny");
-    assert!(text(&app, 220, 40).contains("Review PILOT"));
+    assert!(text(&app, 220, 40).contains("Review launch"));
     assert!(!app.is_resuming() && !s.state().join("v1/runs/p1").exists());
 
     // Group/world-accessible, FIFO and dangling manifests are refused without blocking.
@@ -760,7 +760,7 @@ fn review_is_private_canonical_and_shows_invisible_characters() {
     for (bad, why) in [(&writable, "mode 0600"), (&fifo, "regular file")] {
         let app = go(bad);
         assert!(app.status.contains(why), "{why}: {}", app.status);
-        assert!(!text(&app, 160, 30).contains("Review PILOT"), "{why}");
+        assert!(!text(&app, 160, 30).contains("Review launch"), "{why}");
     }
     // A symlink is followed once, by canonicalising; the canonical file is what is shown.
     let link = s.0.join("link.json");
