@@ -1,6 +1,6 @@
 # lmloop Rust rewrite
 
-**Current status:** live. `lmloop-rust-web` and `lmloop-rust-edge` run from an immutable release behind `https://lmloop.levangie.dev`. You start a run in the browser with a plain-language objective. The model drafts a plan, you approve or edit it, and fresh OpenCode sessions then work through the checklist. Each task is committed only after the project's gate passes on the exact tree. Projects come from the launch registry; see [`deploy/README.md`](deploy/README.md#live-service). Results are gate-checked, but they are not tamper-resistant against other processes running as the same user.
+**Current status:** live. `lmloop-rust-web` and `lmloop-rust-edge` run from an immutable release behind your HTTPS proxy. You start a run in the browser with a plain-language objective. The model drafts a plan, you approve or edit it, and fresh OpenCode sessions then work through the checklist. Each task is committed only after the project's gate passes on the exact tree. Projects come from the launch registry; see [`deploy/README.md`](deploy/README.md#live-service). Results are gate-checked, but they are not tamper-resistant against other processes running as the same user.
 
 Everything below "Acceptance gate" is the build history (milestones, earlier trial runs, evidence). It stays for reference and does not describe how to use the service today.
 

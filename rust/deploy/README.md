@@ -1,6 +1,6 @@
 # Rust user-systemd packaging (lm-1x4)
 
-**Current deployment:** live at `https://lmloop.levangie.dev` from an immutable release through `lmloop-rust-web` and `lmloop-rust-edge`. See [Live service](#live-service). The scratch rollout notes further down are history.
+**Current deployment:** live from an immutable release through `lmloop-rust-web` and `lmloop-rust-edge`. See [Live service](#live-service). The scratch rollout notes further down are history.
 
 ## Resume a settled failed run
 
@@ -75,7 +75,7 @@ systemd-analyze verify --user ./lmloop-rust-web.service ./lmloop-rust-edge.servi
 
 ## Live service
 
-- **URL:** `https://lmloop.levangie.dev` (OIDC edge → Basic-auth backend).
+- **URL:** configured via `edge.env` (OIDC edge → Basic-auth backend).
 - **Release:** `~/lmloop-rust/current` points at an immutable release built from a commit (see above). The previous release's path is kept in `~/lmloop-rust/rollback-*.txt`; to roll back, repoint `current` at it and restart both units.
 - **Launch:** the `zz-project.conf` drop-in on `lmloop-rust-web` passes `--launch-registry <project>/cfg/registry.json`. The base unit alone does not enable launch. Projects live under `~/.local/share/lmloop-rust/projects/<id>/` with a pinned `pin/gate.sh`, and their `site/` repo is where gated commits land on `lmloop/<run-id>` branches.
 - **Restarting:** a browser run executes inside the `lmloop-rust-web` process. Check that no run is active before restarting it, or the run stops (it can be resumed).

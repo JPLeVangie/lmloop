@@ -536,7 +536,7 @@ class TestLaunch(EdgeCase):
         for reason, want in (("the checkout has uncommitted changes", "the checkout has uncommitted changes"),
                              ("the one-shot launch was already used", "the one-shot launch was already used"),
                              ("the one-shot claim could not be checked", "the one-shot claim could not be checked"),
-                             ("/home/pierce/secret", "The project is not ready to launch."), ({"a": 1}, None), (["x"], None)):
+                             ("/home/user/secret", "The project is not ready to launch."), ({"a": 1}, None), (["x"], None)):
             p = {"id": "a", "label": "A", "eligible": False, "reason": reason}
             Backend.routes[("GET", self.O)] = (200, "application/json", json.dumps({**OPTIONS, "projects": [p]}).encode(), {})
             s, _, d = self.call("GET", self.O, self.session_headers())
@@ -604,7 +604,7 @@ class TestLaunch(EdgeCase):
         for status, kind in ((400, "usage"), (404, "no_project"), (404, "launch_disabled"), (409, "ineligible"),
                              (409, "stale_revision"), (409, "busy"), (504, "launch_pending")):
             Backend.routes[("POST", self.P)] = (status, "application/json", json.dumps(
-                {"error": {"kind": kind, "message": "/home/pierce/secret objective=hunter2"}}).encode(), {})
+                {"error": {"kind": kind, "message": "/home/user/secret objective=hunter2"}}).encode(), {})
             s, _, d = self.post()
             self.assertEqual((s, typed(d)), (status, kind))
             self.assertNotIn(b"secret", d)
@@ -635,7 +635,7 @@ class TestLaunch(EdgeCase):
             self.assertEqual(gateway.launch_reply(409, err(reason)),
                              (409, {"error": {"kind": "ineligible", "message": reason}}))
         # hostile or near-miss text, e.g. a path or a claim file's contents, is never relayed
-        for reason in ("the one-shot claim could not be checked: /tmp/x/v1/one-shot/demo", "/home/pierce/secret"):
+        for reason in ("the one-shot claim could not be checked: /tmp/x/v1/one-shot/demo", "/home/user/secret"):
             self.assertEqual(gateway.launch_reply(409, err(reason)),
                              (409, {"error": {"kind": "ineligible", "message": gateway.LAUNCH_MSG["ineligible"]}}))
 
