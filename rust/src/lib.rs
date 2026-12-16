@@ -9,6 +9,7 @@ pub mod operator;
 pub mod plan;
 pub mod project;
 pub mod protocol;
+pub mod runner;
 pub mod serial;
 pub mod state;
 pub mod tui;

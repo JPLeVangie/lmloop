@@ -533,7 +533,7 @@ fn launch_cancel_gate_failure_and_refusals_start_nothing_wrong() {
 /// Drive the real binary on a PTY. `args` follow the binary; each step is `[keys, pause_secs]`.
 /// After the steps it sends Esc then `q` until the process exits; prints the screen bytes.
 const PTY: &str = r#"
-import fcntl, json, os, pty, select, struct, sys, termios, time
+import errno, fcntl, json, os, pty, select, struct, sys, termios, time
 cwd, binary, args, steps = sys.argv[1:5]
 pid, fd = pty.fork()
 if pid == 0:
@@ -549,7 +549,13 @@ def pump(seconds):
         if select.select([fd], [], [], 0.05)[0]:
             try:
                 data = os.read(fd, 65536)
-            except OSError:
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    raise
+                data = b""
+            if not data:
+                # The slave can close before waitpid sees the exit. Don't spin through retries.
+                time.sleep(0.05)
                 return
             out += data
 pump(1.5)

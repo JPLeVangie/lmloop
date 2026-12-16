@@ -87,9 +87,23 @@ enum Cmd {
     Tui,
     /// Local JSON/HTTP operator API and UI over the same run store (127.0.0.1 only; fixture evidence).
     Web(WebArgs),
+    /// Host-side runner components.
+    Runner(RunnerArgs),
     /// Internal detached runner invoked by `lmloop web` so runs survive web restarts.
     #[command(hide = true, name = "_worker")]
     InternalWorker(InternalWorkerArgs),
+}
+
+#[derive(Args)]
+struct RunnerArgs {
+    #[command(subcommand)]
+    command: RunnerCmd,
+}
+
+#[derive(Subcommand)]
+enum RunnerCmd {
+    /// Pinned one-endpoint HTTP-over-Unix-socket bridge with optional SSE progress beacon.
+    Bridge(crate::runner::bridge::BridgeArgs),
 }
 
 #[derive(Args)]
@@ -303,6 +317,15 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
                 Err(m) => Ok(usage_error(&m)),
             }
         }
+        Cmd::Runner(r) => match r.command {
+            RunnerCmd::Bridge(a) => match crate::runner::bridge::run(a) {
+                Ok(code) => Ok(code),
+                Err(m) => {
+                    eprintln!("lmloop: {m}");
+                    Ok(EXIT_ERROR)
+                }
+            },
+        },
     }
 }
 
