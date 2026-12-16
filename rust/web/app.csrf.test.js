@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, renderActions, activityHeadline, phaseClass };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -161,6 +161,7 @@ test("refresh recovers lock and timer after a render error", async () => {
 
 /* ───── New run ───── */
 // Shape of rust/src/project.rs `Registry::options`.
+const LIMITS = { note_max_bytes: 2000, loop_max_sessions: 32, wire_max_bytes: 8192, objective_max_bytes: 4096 };
 const BUDGET = { tasks: 1, worker_timeout_secs: 5400, worker_startup_secs: null, worker_idle_secs: null, gate_timeout_secs: 600 };
 const P = { id: "lmloop-main", label: "lmloop main", eligible: true, scopes: ["rust/web"], budget: BUDGET, revision: "r7" };
 const wrap = (...projects) => ({ enabled: true, objective_max_bytes: 4096, projects });
@@ -185,8 +186,9 @@ test("launch options: disabled, eligible, ineligible and malformed entries", () 
   assert.equal(t.normalizeOptions({ enabled: true, projects: [P] }).max, 0);
 });
 
-test("launch options: unset limits stay unset; malformed eligible entries become unavailable", () => {
-  const t = load({});
+test("launch options: unset limits stay unset; malformed eligible entries become unavailable", async () => {
+  const t = load({ limits: LIMITS });
+  await t.settle();
   const dog = { ...BUDGET, tasks: 4, worker_timeout_secs: null, worker_startup_secs: 1200, worker_idle_secs: 300 };
   const [o] = t.normalizeOptions(wrap({ ...P, worktree: true, budget: dog })).options;
   assert.deepEqual({ ...o.limits }, { total: null, startup: 1200, idle: 300, gate: 600 });
@@ -216,8 +218,9 @@ test("launch options: unset limits stay unset; malformed eligible entries become
   }
 });
 
-test("launch options: objective session budget is reviewed as sessions, not fixed tasks", () => {
-  const t = load({});
+test("launch options: objective session budget is reviewed as sessions, not fixed tasks", async () => {
+  const t = load({ limits: LIMITS });
+  await t.settle();
   const [o] = t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 4 } })).options;
   assert.equal(o.sessions, 4);
   assert.match(JSON.stringify(t.launchRows(o, "objective")), /Up to 4 fresh sessions, including planning/);
@@ -234,8 +237,9 @@ test("launch options: scope strings are kept exactly, spaces included, and shown
   assert.equal(t.normalizeOptions(wrap({ ...P, scopes: [7] })).options.length, 0);
 });
 
-test("objective gap mirrors the Rust limits", () => {
-  const t = load({});
+test("objective gap mirrors the Rust limits", async () => {
+  const t = load({ limits: LIMITS });
+  await t.settle();
   t.state.launch.max = 4096;
   assert.match(t.objectiveGap("  "), /required/);
   assert.equal(t.objectiveGap("line one\n\tline two"), "", "newline and tab are allowed");
@@ -544,7 +548,7 @@ function planFixture(fetchImpl, view = planView()) {
   for (const id of ["needs-card", "needs-alert", "needs-acts", "needs-h", "needs-meta", "d-failure", "d-lost", "d-paused", "plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "dlg-err", "dlg-note", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-cancel"]) els[id] = E();
   els.dlg = E({ open: false, showModal() { this.open = true; }, close() { this.open = false; } });
   els["dlg-note"].value = "";
-  const t = load({}, { els, createElement: fakeEl, fetch: fetchImpl || ((url, o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1" }) : url.endsWith("/plan-decision") ? respond({ ok: true }) : url.endsWith("/resume") ? respond({}, 202) : respond({ runs: [] }))) });
+  const t = load({}, { els, createElement: fakeEl, fetch: fetchImpl || ((url, o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1", limits: LIMITS }) : url.endsWith("/plan-decision") ? respond({ ok: true }) : url.endsWith("/resume") ? respond({}, 202) : respond({ runs: [] }))) });
   t.state.view = view;
   t.state.selected = "r1";
   return { t, els };
@@ -595,8 +599,9 @@ test("plan: edit sends feedback once, then resume", async () => {
   assert.equal(posts(t).length, 2);
 });
 
-test("plan: edit needs a non-empty note within 2000 bytes", () => {
+test("plan: edit needs a non-empty note within 2000 bytes", async () => {
   const { t, els } = planFixture();
+  await t.settle();
   t.openConfirm("plan_edit", null);
   assert.equal(els.dlg.open, true);
   assert.equal(t.dialogGap(), "note");
@@ -691,4 +696,43 @@ test("checklist: parses markdown items, highlights first unchecked as Now while 
   const chk = t.state; // verify via parseChecklist + no throw
   assert.ok(chk);
   void items;
+});
+
+test("config limits: obeys non-default /api/config limits and does not enforce hardcoded caps", async () => {
+  // Custom limits smaller than old hardcoded defaults (note: 40, sessions: 7, wire: 256, objective: 120)
+  const custom = { note_max_bytes: 40, loop_max_sessions: 7, wire_max_bytes: 256, objective_max_bytes: 120 };
+  const { t, els } = planFixture((url, _o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1", limits: custom }) : respond({ runs: [] })));
+  await t.settle();
+  assert.deepEqual({ ...t.state.limits }, custom);
+
+  // note_max_bytes = 40
+  t.openConfirm("plan_edit", null);
+  els["dlg-note"].value = "a".repeat(41);
+  t.syncDialog();
+  assert.equal(t.dialogGap(), "note");
+  assert.match(els["dlg-count"].textContent, /41 \/ 40 bytes/);
+  els["dlg-note"].value = "a".repeat(40);
+  t.syncDialog();
+  assert.equal(t.dialogGap(), null);
+
+  // loop_max_sessions = 7 (8 rejected, 7 accepted)
+  assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, tasks: 8 } })).options.length, 0);
+  assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, tasks: 7 } })).options.length, 1);
+  assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 8 } })).options.length, 0);
+  assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 7 } })).options.length, 1);
+
+  // wire_max_bytes = 256 (objective <= 120 bytes but JSON wire > 256 bytes via escaped tabs)
+  assert.equal(t.objectiveGap("a".repeat(121)), "the objective is too large");
+  assert.match(t.objectiveGap(`a${"\t".repeat(115)}a`), /256 B wire limit/);
+
+  // Without /api/config limits, old hardcoded caps (2000, 32, 8192, 4096) are not enforced
+  const bare = load({});
+  await bare.settle();
+  assert.equal(bare.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, tasks: 33, sessions: 33 } })).options.length, 1);
+  assert.equal(bare.objectiveGap("a".repeat(5000)), "");
+  const barePlan = planFixture((url, _o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1" }) : respond({ runs: [] })));
+  await barePlan.t.settle();
+  barePlan.t.openConfirm("plan_edit", null);
+  barePlan.els["dlg-note"].value = "a".repeat(2500);
+  assert.equal(barePlan.t.dialogGap(), null);
 });

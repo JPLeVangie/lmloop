@@ -2,6 +2,7 @@
 //! diagnostic gate, and the CLI over them. No worker, no model, no Git writes.
 
 pub mod cli;
+pub mod edge;
 pub mod gate;
 pub mod git;
 pub mod lease;

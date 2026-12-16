@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Default for `lmloop web --port` (the Python dashboard keeps 8082).
 pub const DEFAULT_PORT: u16 = 18083;
 const MAX_INFLIGHT: usize = 32;
-const MAX_BODY: usize = 8 * 1024;
+pub(crate) const MAX_BODY: usize = 8 * 1024;
 const DEFAULT_LOG_BYTES: usize = 16 * 1024;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -302,7 +302,18 @@ fn router(ctx: Arc<Ctx>) -> Router {
         .route("/health", get(health))
         .route(
             "/api/config",
-            get(|| async { axum::Json(json!({ "poll_seconds": 5.0, "read_only": false })) }),
+            get(|| async {
+                axum::Json(json!({
+                    "poll_seconds": 5.0,
+                    "read_only": false,
+                    "limits": {
+                        "note_max_bytes": crate::operator::MAX_NOTE_BYTES,
+                        "loop_max_sessions": crate::serial::MAX_LOOP_SESSIONS,
+                        "wire_max_bytes": MAX_BODY,
+                        "objective_max_bytes": crate::serial::MAX_OBJECTIVE_BYTES,
+                    }
+                }))
+            }),
         )
         .route("/api/runs", get(list).post(launch))
         .route("/api/launch-options", get(launch_options))

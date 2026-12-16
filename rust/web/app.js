@@ -5,7 +5,6 @@
 
 const POLL_MS = 5000;
 const POLL_MAX_MS = 30000;
-const NOTE_MAX_BYTES = 2000; // operator::MAX_NOTE_BYTES
 const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
 
@@ -26,6 +25,7 @@ const state = {
   dlg: null, // { id, action, invoker, plan?, revision? }
   plan: new Map(), // `${run}:${revision}` -> { st, decision, error }; a key is never reused for a second decision POST
   auth: undefined, // undefined until /api/config answers; then "oidc" (edge) or null (standalone)
+  limits: {}, // populated from /api/config `limits`
   // New run. Filled from /api/launch-options; sending is the duplicate-submit guard and
   // locked blocks a retry whose first attempt may have created a run.
   launch: { enabled: false, max: 0, opts: [], unavail: [], dropped: 0, status: "idle", error: null, readOnly: false, sel: null, step: "form", sending: false, locked: false, done: false, invoker: null, seq: 0 },
@@ -138,10 +138,21 @@ async function api(path, { expect, ...opts } = {}) {
 // and a per-session `csrf`; the token is read per mutation and never stored or put
 // in a URL, so an expired session fails at /api/config instead of using a stale one.
 const edge = () => state.auth === "oidc";
+const posInt = (v) => (Number.isInteger(v) && v > 0 ? v : null);
+const noteMaxBytes = () => posInt(state.limits.note_max_bytes);
+const loopMaxSessions = () => posInt(state.limits.loop_max_sessions);
+const wireMaxBytes = () => posInt(state.limits.wire_max_bytes);
+const objectiveMaxBytes = () => posInt(state.launch.max) || posInt(state.limits.objective_max_bytes);
+
+function applyConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  state.auth = cfg.auth || null;
+  if (cfg.limits && typeof cfg.limits === "object") state.limits = { ...state.limits, ...cfg.limits };
+}
 
 async function post(path, body, action, expect) {
   const cfg = await api("/api/config");
-  state.auth = cfg.auth || null;
+  applyConfig(cfg);
   const headers = { "Content-Type": "application/json" };
   if (cfg.read_only === true) throw new ApiError("read_only", "This console is read-only.");
   if (edge()) {
@@ -274,7 +285,7 @@ async function refresh() {
     const [l, d] = await Promise.allSettled([
       api("/api/runs"),
       id ? api(`/api/runs/${enc(id)}`) : Promise.resolve(null),
-      state.auth === undefined ? api("/api/config").then((c) => (state.auth = c.auth || null)) : null,
+      state.auth === undefined ? api("/api/config").then(applyConfig) : null,
     ]);
     let ok = true;
     const expired = [l, d].some((x) => x.status === "rejected" && x.reason.kind === "session_expired");
@@ -1010,8 +1021,9 @@ function openConfirm(action, invoker) {
 function dialogGap() {
   const c = CONFIRM[state.dlg.action];
   const note = $("dlg-note").value;
+  const max = noteMaxBytes();
   if (c.plan && (!planLive(state.dlg.id, state.dlg.revision) || state.plan.has(planKey(state.dlg.id, state.dlg.revision)))) return "stale";
-  if (c.note && utf8(note) > NOTE_MAX_BYTES) return "note";
+  if (c.note && max && utf8(note) > max) return "note";
   if (c.needNote && !note.trim()) return "note";
   return null;
 }
@@ -1019,9 +1031,10 @@ function dialogGap() {
 function syncDialog() {
   const c = CONFIRM[state.dlg.action];
   const n = utf8($("dlg-note").value);
+  const max = noteMaxBytes();
   const count = $("dlg-count");
-  count.textContent = c.note ? `${n} / ${NOTE_MAX_BYTES} bytes${c.needNote && !$("dlg-note").value.trim() ? " · a note is required" : ""}` : "";
-  count.classList.toggle("over", n > NOTE_MAX_BYTES);
+  count.textContent = c.note ? `${max ? `${n} / ${max} bytes` : `${n} bytes`}${c.needNote && !$("dlg-note").value.trim() ? " · a note is required" : ""}` : "";
+  count.classList.toggle("over", !!max && n > max);
   $("dlg-ok").setAttribute("aria-disabled", String(dialogGap() !== null || $("dlg").dataset.sending === "1"));
 }
 
@@ -1118,7 +1131,6 @@ function closeDialog() {
    revision and the objective. It never accepts or sends a path, command, worker or budget.
    GET /api/launch-options is {enabled, objective_max_bytes, projects[]}; the API names no
    worker, so none is shown. */
-const MAX_LOOP_SESSIONS = 32; // rust/src/serial/policy.rs (a loop template reports tasks = sessions)
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const LAUNCH_EMPTY = "No projects are configured. Add an approved project in the server setup before starting a run.";
 const LAUNCH_OFF = "Starting runs is not configured on this server.";
@@ -1162,14 +1174,15 @@ function normalizeOptions(raw) {
     const limits = { total: secs(b.worker_timeout_secs), startup: secs(b.worker_startup_secs), idle: secs(b.worker_idle_secs), gate: secs(b.gate_timeout_secs) };
     const revision = typeof p.revision === "string" ? p.revision : "";
     const tasks = Number.isInteger(b.tasks) ? b.tasks : 0;
-    const sessions = b.sessions == null ? null : Number.isInteger(b.sessions) && b.sessions > 0 && b.sessions <= MAX_LOOP_SESSIONS ? b.sessions : NaN;
+    const maxSessions = loopMaxSessions();
+    const sessions = b.sessions == null ? null : Number.isInteger(b.sessions) && b.sessions > 0 && (!maxSessions || b.sessions <= maxSessions) ? b.sessions : NaN;
     const worktree = p.worktree === true;
     // Unset limits are shown as unset, not rejected: the server is the authority. Only a
     // malformed value, or a worker with neither a total nor a watchdog, is not reviewable.
     const ok =
       revision &&
       tasks >= 1 &&
-      tasks <= MAX_LOOP_SESSIONS &&
+      (!maxSessions || tasks <= maxSessions) &&
       !Number.isNaN(sessions) &&
       scopes.length > 0 &&
       scopes.every((s) => typeof s === "string" && s.length > 0) &&
@@ -1183,11 +1196,9 @@ function normalizeOptions(raw) {
   return out;
 }
 
-const WIRE_MAX_BYTES = 8 * 1024; // web.rs MAX_BODY: the whole JSON request, escapes included
-
 /** "" when the server would accept this objective, else why not. Mirrors project.rs `prepare`
  *  (trim, non-empty, UTF-8 byte cap, C0/C1 controls refused except \n and \t) plus web.rs's
- *  8 KiB body cap, which JSON escaping (each \n is two bytes) can reach before the 4 KiB one. */
+ *  wire body cap, which JSON escaping (each \n is two bytes) can reach before the objective cap. */
 function objectiveGap(text) {
   const t = text.trim();
   if (!t) return "an objective is required";
@@ -1197,9 +1208,14 @@ function objectiveGap(text) {
     return "the objective is not valid Unicode text";
   }
   if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(t)) return "the objective contains control characters";
-  if (utf8(t) > state.launch.max) return "the objective is too large";
+  const objMax = objectiveMaxBytes();
+  if (objMax && utf8(t) > objMax) return "the objective is too large";
   const o = selectedOption();
-  if (utf8(JSON.stringify({ project: o ? o.id : "", objective: t, revision: o ? o.revision : "" })) > WIRE_MAX_BYTES) return "the request would exceed the 8 KiB wire limit once JSON-escaped; shorten it or use fewer line breaks";
+  const wireMax = wireMaxBytes();
+  if (wireMax && utf8(JSON.stringify({ project: o ? o.id : "", objective: t, revision: o ? o.revision : "" })) > wireMax) {
+    const cap = wireMax >= 1024 && wireMax % 1024 === 0 ? `${wireMax / 1024} KiB` : bytesLabel(wireMax);
+    return `the request would exceed the ${cap} wire limit once JSON-escaped; shorten it or use fewer line breaks`;
+  }
   return "";
 }
 
@@ -1336,7 +1352,7 @@ async function loadLaunchOptions() {
   try {
     const [cfg, raw] = await Promise.all([api("/api/config"), api("/api/launch-options").catch((e) => (e.status === 404 ? null : Promise.reject(e)))]);
     if (seq !== L.seq) return;
-    state.auth = cfg.auth || null;
+    applyConfig(cfg);
     L.readOnly = cfg.read_only === true;
     const n = normalizeOptions(raw);
     Object.assign(L, { enabled: n.enabled, max: n.max, opts: n.options, unavail: n.unavailable, status: "ready" });
