@@ -101,10 +101,10 @@ struct InternalWorkerArgs {
 #[derive(Args)]
 struct WebArgs {
     /// Loopback TCP port; 0 picks a free one (the bound address is printed)
-    #[arg(long, default_value_t = crate::web::DEFAULT_PORT)]
+    #[arg(long, env = "LMLOOP_BACKEND_PORT", default_value_t = crate::web::DEFAULT_PORT)]
     port: u16,
     /// Optional owner-only 0600 file containing `username:password`
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, env = "LMLOOP_BACKEND_AUTH_FILE", value_name = "FILE")]
     auth_file: Option<PathBuf>,
     /// HTTPS origin served by a same-host TLS proxy (requires --auth-file)
     #[arg(long, value_name = "ORIGIN")]
@@ -112,7 +112,7 @@ struct WebArgs {
     /// Opt in to the dashboard's "New run": a private (0600) registry of operator-owned one-task
     /// pilot manifests; needs an explicit --state-root and --auth-file. Without it the server
     /// launches nothing.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, env = "LMLOOP_LAUNCH_REGISTRY", value_name = "FILE")]
     launch_registry: Option<PathBuf>,
 }
 

@@ -11,11 +11,10 @@ Description=lmloop Rust web backend (loopback, behind lmloop-rust-edge)
 Type=simple
 # `current` is a symlink to releases/<id>; point it, then restart. The unit
 # itself never names a commit.
-ExecStart=%h/lmloop-rust/current/rust/target/release/lmloop web \
-  --port ${LMLOOP_RUST_BACKEND_PORT} \
-  --state-root %S/lmloop-rust \
-  --auth-file %h/.config/lmloop-rust/backend-auth
-# Ports only; both units read the same file. Secrets are file: references there.
+# Port, auth file and launch registry come from LMLOOP_* in the env file (see
+# `lmloop web --help`). --state-root stays here: launching requires it explicit.
+ExecStart=%h/lmloop-rust/current/rust/target/release/lmloop web --state-root %S/lmloop-rust
+# Both units read the same file. Secrets are file: references there.
 EnvironmentFile=%h/.config/lmloop-rust/edge.env
 # %S/lmloop-rust, created 0700: the Rust state root insists on it.
 StateDirectory=lmloop-rust

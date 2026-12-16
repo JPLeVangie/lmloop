@@ -89,9 +89,11 @@ systemd-analyze verify --user ./lmloop-rust-web.service ./lmloop-rust-edge.servi
 
 ## Live service
 
+Knobs: every `lmloop` flag that reads an `LMLOOP_*` variable says so in `--help`; both units load them from `edge.env`.
+
 - **URL:** configured via `edge.env` (OIDC edge → Basic-auth backend).
 - **Release:** `~/lmloop-rust/current` points at an immutable release built from a commit (see above). The previous release's path is kept in `~/lmloop-rust/rollback-*.txt`; to roll back, repoint `current` at it and restart both units.
-- **Launch:** the `zz-project.conf` drop-in on `lmloop-rust-web` passes `--launch-registry ~/lmloop/registry.json`. The base unit alone does not enable launch. Projects live under `~/lmloop/<id>/` (see Add a project).
+- **Launch:** `LMLOOP_LAUNCH_REGISTRY` in `edge.env` points at `~/lmloop/registry.json`. Leave it unset and the dashboard launches nothing. Projects live under `~/lmloop/<id>/` (see Add a project).
 - **Restarting:** a browser run executes inside the `lmloop-rust-web` process. Check that no run is active before restarting it, or the run stops (it can be resumed).
 - **Worker route:** lmloop → OpenCode → host bridge (`127.0.0.1:18080`) → 9router `agent-local`. The worker never sees the upstream key.
 - **Limits:** gates are exact and run in a no-network sandbox, but none of this is tamper-resistant against other processes running as the same user.

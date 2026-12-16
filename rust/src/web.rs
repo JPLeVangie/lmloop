@@ -66,7 +66,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Default for `lmloop web --port` (the Python dashboard keeps 8082).
-pub const DEFAULT_PORT: u16 = 8083;
+pub const DEFAULT_PORT: u16 = 18083;
 const MAX_INFLIGHT: usize = 32;
 const MAX_BODY: usize = 8 * 1024;
 const DEFAULT_LOG_BYTES: usize = 16 * 1024;
