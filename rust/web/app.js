@@ -397,8 +397,13 @@ function applyDetail(v) {
   });
   $("d-status").textContent = activityHeadline(v);
   const obj = typeof v.objective === "string" ? v.objective.trim() : "";
+  // Goal collapses to its first sentence; the rest opens on tap (short on mobile).
+  const goal1 = (obj.match(/^[^\n]*?[.!?](?=\s|$)/) || [obj.split("\n")[0]])[0];
+  const rest = obj.slice(goal1.length).trim();
   $("d-objective").hidden = !obj;
-  $("d-objective").textContent = obj;
+  $("d-objective").dataset.single = rest ? "" : "1";
+  $("d-goal").textContent = goal1;
+  $("d-goal-rest").textContent = rest;
   const warns = v.warnings || [];
   $("d-warnings").hidden = !warns.length;
   rebuild($("d-warnings"), JSON.stringify(warns), () => warns.map((w) => el("li", null, w)));

@@ -103,6 +103,13 @@ body[data-view="list"] .detail-pane, body[data-view="detail"] .runs-pane { displ
 #d-phase { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .run-status { margin: 4px 0 0; color: var(--text); font: 500 14px/1.45 var(--sans); }
 .run-objective { margin: 6px 0 0; color: var(--dim); font: 13px/1.5 var(--sans); overflow-wrap: anywhere; }
+.run-objective > summary { cursor: pointer; list-style: none; }
+.run-objective > summary::-webkit-details-marker { display: none; }
+.run-objective > summary::after { content: " ▸ more"; color: var(--faint); font-size: 11px; }
+.run-objective[open] > summary::after { content: " ▾ less"; }
+.run-objective[data-single="1"] > summary { cursor: default; pointer-events: none; }
+.run-objective[data-single="1"] > summary::after { content: none; }
+.run-objective > p { margin: 4px 0 0; white-space: pre-wrap; }
 .warns { margin: 10px 0 0; padding: 0; list-style: none; font: 10.5px/1.55 var(--mono); color: var(--warn); }
 .warns li { margin-top: 5px; padding: 7px 9px; background: var(--raise); border: 1px solid var(--line); border-radius: var(--r); overflow-wrap: anywhere; }
 .warns li::before { content: "WARN "; font-weight: 700; color: var(--bad); }
