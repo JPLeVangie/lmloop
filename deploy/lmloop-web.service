@@ -1,0 +1,31 @@
+# `lmloop web` backend, as a systemd *user* unit.
+#
+# Runs the binary of an immutable release, never a working checkout. Loopback
+# only: the binary binds 127.0.0.1 and cannot be told otherwise. Public traffic
+# reaches it only through lmloop-edge.service. See README.md here.
+[Unit]
+Description=lmloop web backend (loopback, behind lmloop-edge)
+
+[Service]
+Type=simple
+# `current` is a symlink to releases/<id>; point it, then restart. The unit
+# itself never names a commit.
+# Port, auth file and launch registry come from LMLOOP_* in the env file (see
+# `lmloop web --help`). --state-root stays here: launching requires it explicit.
+ExecStart=%h/.local/share/lmloop/current/lmloop web --state-root %S/lmloop
+# Both units read the same file. Secrets are file: references there.
+EnvironmentFile=%h/.config/lmloop/edge.env
+# %S/lmloop, created 0700: the state root insists on it.
+StateDirectory=lmloop
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+# PrivateTmp in a user manager maps root-owned /home to nobody, and the backend
+# then rejects its state-root ancestors (unsafe_path).
+PrivateTmp=false
+
+[Install]
+WantedBy=default.target

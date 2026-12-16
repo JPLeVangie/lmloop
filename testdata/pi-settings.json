@@ -1,7 +1,0 @@
-{
-  "packages": [
-    "npm:@vtstech/pi-security"
-  ],
-  "lastChangelogVersion": "0.84.2",
-  "theme": "dark"
-}

@@ -1,11 +1,5 @@
-__pycache__/
-*.pyc
-
-# Build artefacts from `pip install .`; the source is the flat modules at the
-# repo root, and these are regenerated on demand.
-build/
-dist/
-*.egg-info/
+# Build output (Cargo.lock is tracked).
+/target/
 
 # Beads / Dolt files (added by bd init)
 .dolt/
