@@ -83,6 +83,7 @@ IO_TIMEOUT = 10
 UPSTREAM_DEADLINE = 15
 REQUEST_DEADLINE = 30   # total wall clock per request, whatever the client or upstream drips
 MAX_INFLIGHT = 16
+MAX_LOOP_SESSIONS = 32   # rust/src/serial/policy.rs MAX_LOOP_SESSIONS
 MAX_SESSION_HOURS = 24
 LEGACY_COOKIE = "lmloop_session"   # the Python dashboard's name; never read here, only expired at logout
 BEARER = re.compile(r"Bearer ([\x21-\x7e]{1,512})")
@@ -419,7 +420,7 @@ def clean_options(raw):
             if not (isinstance(sc, list) and all(isinstance(x, str) for x in sc) and isinstance(bd, dict)
                     and BUDGET_KEYS <= set(bd) <= BUDGET_KEYS | {"sessions"}
                     and all(v is None or type(v) is int for v in bd.values())
-                    and (bd.get("sessions") is None or 1 <= bd["sessions"] <= 16)
+                    and (bd.get("sessions") is None or 1 <= bd["sessions"] <= MAX_LOOP_SESSIONS)
                     and isinstance(rev, str) and REVISION.fullmatch(rev)):
                 return None
             q.update(scopes=sc, budget=bd, revision=rev)

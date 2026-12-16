@@ -202,7 +202,7 @@ test("launch options: unset limits stay unset; malformed eligible entries become
     { ...BUDGET, gate_timeout_secs: null }, // the backend always has a hard gate limit
     { ...BUDGET, gate_timeout_secs: undefined },
     { ...BUDGET, tasks: 0 },
-    { ...BUDGET, tasks: 17 },
+    { ...BUDGET, tasks: 33 },
     { ...BUDGET, worker_timeout_secs: 0 },
     { ...BUDGET, worker_timeout_secs: "9" },
     { ...BUDGET, worker_timeout_secs: null }, // neither a total nor a watchdog
@@ -221,7 +221,7 @@ test("launch options: objective session budget is reviewed as sessions, not fixe
   const [o] = t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 4 } })).options;
   assert.equal(o.sessions, 4);
   assert.match(JSON.stringify(t.launchRows(o, "objective")), /Up to 4 fresh sessions, including planning/);
-  for (const sessions of [0, 17, true, "4", 1.5]) assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions } })).options.length, 0);
+  for (const sessions of [0, 33, true, "4", 1.5]) assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions } })).options.length, 0);
 });
 
 test("launch options: scope strings are kept exactly, spaces included, and shown quoted", () => {

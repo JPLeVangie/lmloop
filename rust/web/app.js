@@ -1118,6 +1118,7 @@ function closeDialog() {
    revision and the objective. It never accepts or sends a path, command, worker or budget.
    GET /api/launch-options is {enabled, objective_max_bytes, projects[]}; the API names no
    worker, so none is shown. */
+const MAX_LOOP_SESSIONS = 32; // rust/src/serial/policy.rs (a loop template reports tasks = sessions)
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const LAUNCH_EMPTY = "No projects are configured. Add an approved project in the server setup before starting a run.";
 const LAUNCH_OFF = "Starting runs is not configured on this server.";
@@ -1161,14 +1162,14 @@ function normalizeOptions(raw) {
     const limits = { total: secs(b.worker_timeout_secs), startup: secs(b.worker_startup_secs), idle: secs(b.worker_idle_secs), gate: secs(b.gate_timeout_secs) };
     const revision = typeof p.revision === "string" ? p.revision : "";
     const tasks = Number.isInteger(b.tasks) ? b.tasks : 0;
-    const sessions = b.sessions == null ? null : Number.isInteger(b.sessions) && b.sessions > 0 && b.sessions <= 16 ? b.sessions : NaN;
+    const sessions = b.sessions == null ? null : Number.isInteger(b.sessions) && b.sessions > 0 && b.sessions <= MAX_LOOP_SESSIONS ? b.sessions : NaN;
     const worktree = p.worktree === true;
     // Unset limits are shown as unset, not rejected: the server is the authority. Only a
     // malformed value, or a worker with neither a total nor a watchdog, is not reviewable.
     const ok =
       revision &&
       tasks >= 1 &&
-      tasks <= 16 &&
+      tasks <= MAX_LOOP_SESSIONS &&
       !Number.isNaN(sessions) &&
       scopes.length > 0 &&
       scopes.every((s) => typeof s === "string" && s.length > 0) &&

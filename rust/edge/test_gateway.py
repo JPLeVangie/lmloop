@@ -529,6 +529,11 @@ class TestLaunch(EdgeCase):
         Backend.routes[("GET", self.O)] = (200, "application/json", json.dumps(multi).encode(), {})
         s, _, d = self.call("GET", self.O, self.session_headers())
         self.assertEqual((s, json.loads(d)), (200, multi))
+        # A loop template may use the full Rust session cap (32); one more is refused.
+        for n, want in ((32, 200), (33, 502)):
+            loop = {**OPTIONS, "projects": [{**multi["projects"][0], "budget": {**multi["projects"][0]["budget"], "tasks": n, "sessions": n}}]}
+            Backend.routes[("GET", self.O)] = (200, "application/json", json.dumps(loop).encode(), {})
+            self.assertEqual(self.call("GET", self.O, self.session_headers())[0], want, n)
         for raw in (b"[" * 5000, b"x", b"\xff"):
             Backend.routes[("GET", self.O)] = (200, "application/json", raw, {})
             self.assertEqual(self.call("GET", self.O, self.session_headers())[0], 502)
