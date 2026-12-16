@@ -23,7 +23,8 @@
     {"action": "write", "resource": "*", "effect": "allow"},
     {"action": "edit", "resource": "*.git*", "effect": "deny"},
     {"action": "write", "resource": "*.git*", "effect": "deny"},
-    {"action": "opencode_worktree_remove", "resource": "*", "effect": "deny"}
+    {"action": "opencode_worktree_remove", "resource": "*", "effect": "deny"},
+    {"action": "external_directory", "resource": "*/lmloop-rust/projects/*/plans/*", "effect": "allow"}
   ],
   "agents": {"title": {"disabled": true}, "summary": {"disabled": true}, "compaction": {"disabled": true}}
 }

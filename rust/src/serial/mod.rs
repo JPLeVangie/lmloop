@@ -231,6 +231,9 @@ pub struct Failure {
 pub struct PartialRetry {
     pub task: String,
     pub snapshot: git::Snapshot,
+    /// Run-relative log of the failed gate that triggered an automatic retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_log: Option<String>,
 }
 
 // Flush the retained export before publishing its reference in failure evidence/run.json.
@@ -839,6 +842,17 @@ fn retry_repo(st: &RunState, dir: &Path, retry: &PartialRetry) -> Result<Repo> {
     Ok(repo)
 }
 
+/// Tail of a failed gate's log for the retry prompt; at most 2 KiB, never fatal.
+fn gate_failure_block(log: &Path) -> String {
+    const TAIL: usize = 2048;
+    let bytes = fs::read(log).unwrap_or_default();
+    let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(TAIL)..]);
+    format!(
+        "\nThe previous attempt at this item failed the verification gate. Fix the cause; the gate output ended with:\n```\n{}\n```\n",
+        tail.trim()
+    )
+}
+
 fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     let policy = c.st.policy.clone();
     let looped = policy.loop_.is_some();
@@ -938,8 +952,11 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             render_handoff(&c.st.done, &repo.head, &t.scopes)
         )
     };
-    if c.st.partial_retry.is_some() {
+    if let Some(retry) = &c.st.partial_retry {
         prompt.push_str(RETRY_NOTE);
+        if let Some(log) = &retry.gate_log {
+            prompt.push_str(&gate_failure_block(&c.dir.join(log)));
+        }
     }
     if planning && let Some(ps) = &c.st.plan {
         // A stale summary must never be re-read as this session's: the worker rewrites it.
@@ -1073,6 +1090,27 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     }
     if grec.outcome != Outcome::Passed {
         let reason = format!("gate_{:?}", grec.outcome).to_lowercase();
+        // One automatic retry per item: keep the edits, show the next session why it failed.
+        let first_try =
+            c.st.partial_retry
+                .as_ref()
+                .is_none_or(|r| r.gate_log.is_none());
+        if looped && first_try && !c.st.loop_exhausted() {
+            sync_export(&snap.export)?;
+            c.st.partial_retry = Some(PartialRetry {
+                task: id.into(),
+                snapshot: snap,
+                gate_log: grec.log.clone(),
+            });
+            c.st.phase = RunPhase::Idle;
+            c.save()?;
+            c.emit(
+                "task_retry",
+                Some(id),
+                json!({ "reason": reason, "log": grec.log }),
+            )?;
+            return Ok(None);
+        }
         return c.fail(id, &reason, "gate did not pass; nothing committed");
     }
     if grec.output_incomplete {
@@ -1780,6 +1818,7 @@ pub fn resume_with_idle(
                         partial_retry = Some(PartialRetry {
                             task: cp_id.clone(),
                             snapshot,
+                            gate_log: None,
                         });
                     }
                     Err(e) => {

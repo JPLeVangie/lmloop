@@ -297,23 +297,29 @@ fn reused_session_id_after_planning_is_rejected() {
 }
 
 #[test]
-fn gate_failure_retains_work_and_budget_and_stored_counter_tamper_refuses() {
+fn gate_failure_retries_once_with_the_log_then_fails_and_stored_counter_tamper_refuses() {
     let e = Env::new("gate");
     e.act(1, &format!("{PLAN}echo FAIL > src/a.txt\n"));
-    e.run(3);
+    e.act(2, "echo ok > src/a.txt\n"); // the automatic retry fixes it
+    e.act(3, "echo FAIL > src/b.txt\n");
+    e.run(5); // s4 retries s3 without fixing it: a second gate failure stops the run
     let st = e.run_json();
     assert_eq!(st["phase"], "failed");
     assert_eq!(st["failure"]["reason"], "gate_failed");
-    assert_eq!(st["loop_state"]["sessions_started"], 1);
+    assert_eq!(st["loop_state"]["sessions_started"], 4);
+    assert_eq!(st["done"][0]["task"], "s2");
+    assert_eq!(e.kinds("task_retry").len(), 2);
+    assert!(e.prompt(2).contains("failed the verification gate"));
+    assert!(!e.prompt(3).contains("failed the verification gate"));
     assert_eq!(
-        fs::read_to_string(e.0.join("repo/src/a.txt")).unwrap(),
+        fs::read_to_string(e.0.join("repo/src/b.txt")).unwrap(),
         "FAIL\n"
     );
     // Tamper: a counter below the committed sessions is refused.
-    e.act(2, "echo ok > src/a.txt\n");
+    e.act(5, "echo ok > src/b.txt\n");
     e.lmloop(&["fixture-resume", "r1"]);
     let good = e.run_json();
-    assert_eq!(good["done"][0]["task"], "s2");
+    assert_eq!(good["done"][1]["task"], "s5");
     let mut bad = good.clone();
     bad["loop_state"]["sessions_started"] = 1.into();
     fs::write(e.dir().join("run.json"), bad.to_string()).unwrap();
