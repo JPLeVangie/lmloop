@@ -16,6 +16,8 @@
 //! rather than a cryptographic seal; the template's owner is the operator. The registry file
 //! itself is read once at startup.
 
+pub mod scaffold;
+
 use crate::cli::pilot_prepare;
 use crate::git::{Repo, check_scope};
 use crate::operator::clean;

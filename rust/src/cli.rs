@@ -91,9 +91,23 @@ enum Cmd {
     Edge(crate::edge::Args),
     /// Host-side runner components.
     Runner(RunnerArgs),
+    /// Launch-registry projects.
+    Project(ProjectArgs),
     /// Internal detached runner invoked by `lmloop web` so runs survive web restarts.
     #[command(hide = true, name = "_worker")]
     InternalWorker(InternalWorkerArgs),
+}
+
+#[derive(Args)]
+struct ProjectArgs {
+    #[command(subcommand)]
+    command: ProjectCmd,
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// Create ROOT/ID from the built-in templates and add it to ROOT/registry.json.
+    New(crate::project::scaffold::NewArgs),
 }
 
 #[derive(Args)]
@@ -287,6 +301,12 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
             Ok(0)
         }
         Cmd::Edge(a) => crate::edge::run_cli(a),
+        Cmd::Project(p) => match p.command {
+            ProjectCmd::New(a) => match crate::project::scaffold::run(a) {
+                Err(e) if e.kind == "usage" => Ok(usage_error(&e.message)),
+                r => r,
+            },
+        },
         Cmd::FixtureResume(a) | Cmd::Resume(a) => {
             let store = Store::new(&state::resolve_root(cli.state_root)?);
             match state::validate_run_id(&a.run_id) {
