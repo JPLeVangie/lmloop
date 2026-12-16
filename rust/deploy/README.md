@@ -41,6 +41,13 @@ Whichever you choose, the proxy must send the public `Host` unchanged (the edge 
 The edge imports `config.py`, `harness*.py`, `models.py` and `web/` from the
 release root, so a release is the whole tree, not just `rust/`.
 
+## Add a project
+
+`deploy/new-project.sh NEW_ID "Label" FROM_ID REGISTRY` copies an existing project's runner,
+sandbox policy, gate and manifest, creates an empty `site/` repo, and appends the project to the
+`--launch-registry` file. Check the copied `loop.prompt` in `cfg/manifest.json`, then restart
+`lmloop-rust-web`. The objective itself is typed in the browser's New run dialog.
+
 ## Build a release (from a commit, never the dirty checkout)
 
 ```sh
