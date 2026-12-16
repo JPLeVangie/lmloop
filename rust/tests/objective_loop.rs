@@ -333,7 +333,7 @@ fn loop_is_validated_and_manifest_mode_is_unchanged() {
     let m = e.manifest(3);
     let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
     for mutate in [
-        |v: &mut Value| v["loop"]["max_sessions"] = 17.into(),
+        |v: &mut Value| v["loop"]["max_sessions"] = 33.into(),
         |v: &mut Value| v["loop"]["max_sessions"] = 0.into(),
         |v: &mut Value| {
             v.as_object_mut().unwrap().remove("objective");

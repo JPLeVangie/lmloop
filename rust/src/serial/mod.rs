@@ -1210,6 +1210,15 @@ fn auto_complete(c: &mut Ctx) -> Result<bool> {
         None,
         json!({ "commits": c.st.done.len(), "reason": "checklist_complete" }),
     )?;
+    // A finished loop leaves no worktree behind: land it on the base branch and remove it.
+    // A refusal (diverged or dirty base) keeps it for a manual merge; the run stays complete.
+    if let Some(w) = c.st.worktree.clone() {
+        let landed = match git::close_worktree(&c.st.policy.repo, &w.path, &w.branch) {
+            Ok(head) => json!({ "landed": true, "head": head }),
+            Err(e) => json!({ "landed": false, "reason": e.message }),
+        };
+        c.emit("worktree_closed", None, landed)?;
+    }
     Ok(true)
 }
 

@@ -225,6 +225,28 @@ pub fn create_worktree(
     })
 }
 
+/// Land a run's worktree into the base checkout and remove it: the base fast-forwards to the
+/// branch, then the worktree and branch go. Uncommitted edits, a diverged base or anything
+/// Git's own guards refuse keeps the worktree; nothing is forced. Returns the base's new HEAD.
+pub fn close_worktree(base_repo: &Path, worktree: &Path, branch: &str) -> Result<String> {
+    let base = Repo::open(base_repo)?;
+    let wt = worktree
+        .to_str()
+        .ok_or_else(|| err("worktree", "worktree path is not UTF-8"))?;
+    let on = text(&ok(worktree, None, &["symbolic-ref", "-q", "HEAD"], None)?);
+    if on != format!("refs/heads/{branch}") {
+        return Err(err("worktree", "the worktree is not on its run branch"));
+    }
+    if !status(worktree, None)?.is_empty() {
+        return Err(err("worktree", "the worktree has uncommitted edits"));
+    }
+    let full = format!("refs/heads/{branch}");
+    ok(&base.root, None, &["merge", "--ff-only", "-q", &full], None)?;
+    ok(&base.root, None, &["worktree", "remove", "--", wt], None)?;
+    ok(&base.root, None, &["branch", "-d", "-q", branch], None)?;
+    Ok(Repo::open(&base.root)?.head)
+}
+
 fn err(kind: &'static str, message: impl Into<String>) -> Error {
     Error::new(kind, message)
 }

@@ -571,3 +571,39 @@ fn successful_publish_runs_no_hooks() {
     assert_eq!(s.git(&["rev-parse", "HEAD"]), commit);
     assert!(!marker.exists(), "a hook ran");
 }
+
+#[test]
+fn close_worktree_lands_the_branch_and_removes_it_but_keeps_unfinished_work() {
+    let s = Scratch::new("close-wt");
+    let root = s.0.join("worktrees");
+    mkdir_private(&root);
+    let wt = lmloop::git::create_worktree(&s.repo(), &root, "r1", "lmloop").unwrap();
+    fs::write(wt.path.join("src/a.txt"), "landed\n").unwrap();
+    git_in(&wt.path, &["commit", "-q", "-am", "work"]);
+    fs::write(wt.path.join("stray.txt"), "keep me\n").unwrap();
+    assert!(lmloop::git::close_worktree(&s.repo(), &wt.path, &wt.branch).is_err());
+    assert!(
+        wt.path.join("stray.txt").exists(),
+        "uncommitted edits are never dropped"
+    );
+    fs::remove_file(wt.path.join("stray.txt")).unwrap();
+
+    let head = lmloop::git::close_worktree(&s.repo(), &wt.path, &wt.branch).unwrap();
+    assert_eq!(head, s.git(&["rev-parse", "HEAD"]));
+    assert_eq!(
+        fs::read_to_string(s.repo().join("src/a.txt")).unwrap(),
+        "landed\n"
+    );
+    assert!(!wt.path.exists(), "worktree removed");
+    assert!(
+        s.git(&["branch", "--list", &wt.branch]).is_empty(),
+        "branch deleted"
+    );
+
+    // A diverged base is refused and the worktree is kept.
+    let wt = lmloop::git::create_worktree(&s.repo(), &root, "r2", "lmloop").unwrap();
+    git_in(&wt.path, &["commit", "-q", "--allow-empty", "-m", "side"]);
+    s.git(&["commit", "-q", "--allow-empty", "-m", "base moved"]);
+    assert!(lmloop::git::close_worktree(&s.repo(), &wt.path, &wt.branch).is_err());
+    assert!(wt.path.exists());
+}

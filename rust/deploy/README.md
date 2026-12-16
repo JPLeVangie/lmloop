@@ -43,10 +43,17 @@ release root, so a release is the whole tree, not just `rust/`.
 
 ## Add a project
 
-`deploy/new-project.sh NEW_ID "Label" FROM_ID REGISTRY` copies an existing project's runner,
-sandbox policy, gate and manifest, creates an empty `site/` repo, and appends the project to the
-`--launch-registry` file. Check the copied `loop.prompt` in `cfg/manifest.json`, then restart
-`lmloop-rust-web`. The objective itself is typed in the browser's New run dialog.
+`deploy/new-project.sh ID "Label"` builds a project from this release's templates (sandbox policy,
+`project/gate.sh`, manifest and runner pins computed on the spot; nothing is copied from another
+project) under `~/lmloop/ID/`, creates an empty `site/` repo and registers it in
+`~/lmloop/registry.json`. Restart `lmloop-rust-web` afterwards. The objective is typed in the
+browser's New run dialog.
+
+Each run gets one worktree, `~/lmloop/ID/worktrees/RUN`. When a loop finishes its checklist the
+branch fast-forwards onto `site/main` and the worktree and branch are removed (`worktree_closed`
+event). A diverged or dirty tree is kept for a manual merge. Stopped runs keep theirs so they can
+resume; delete an abandoned one with `git -C ~/lmloop/ID/site worktree remove --force ../worktrees/RUN`
+then `git -C ~/lmloop/ID/site branch -D lmloop/RUN`.
 
 ## Build a release (from a commit, never the dirty checkout)
 
@@ -84,7 +91,7 @@ systemd-analyze verify --user ./lmloop-rust-web.service ./lmloop-rust-edge.servi
 
 - **URL:** configured via `edge.env` (OIDC edge → Basic-auth backend).
 - **Release:** `~/lmloop-rust/current` points at an immutable release built from a commit (see above). The previous release's path is kept in `~/lmloop-rust/rollback-*.txt`; to roll back, repoint `current` at it and restart both units.
-- **Launch:** the `zz-project.conf` drop-in on `lmloop-rust-web` passes `--launch-registry <project>/cfg/registry.json`. The base unit alone does not enable launch. Projects live under `~/.local/share/lmloop-rust/projects/<id>/` with a pinned `pin/gate.sh`, and their `site/` repo is where gated commits land on `lmloop/<run-id>` branches.
+- **Launch:** the `zz-project.conf` drop-in on `lmloop-rust-web` passes `--launch-registry ~/lmloop/registry.json`. The base unit alone does not enable launch. Projects live under `~/lmloop/<id>/` (see Add a project).
 - **Restarting:** a browser run executes inside the `lmloop-rust-web` process. Check that no run is active before restarting it, or the run stops (it can be resumed).
 - **Worker route:** lmloop → OpenCode → host bridge (`127.0.0.1:18080`) → 9router `agent-local`. The worker never sees the upstream key.
 - **Limits:** gates are exact and run in a no-network sandbox, but none of this is tamper-resistant against other processes running as the same user.

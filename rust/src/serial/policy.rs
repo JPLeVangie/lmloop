@@ -24,7 +24,7 @@ pub(super) const MAX_TIMEOUT_SECS: u64 = 3600;
 /// and the retry suffix are reserved before the task prompt, objective and handoff are counted.
 const MAX_PLAN_PROMPT_BYTES: usize = 34 * 1024;
 pub(super) const RETRY_NOTE: &str = "\n\nThis task is being retried in a fresh session. Its existing uncommitted partial edits are preserved and snapshotted. Inspect and continue that work; do not reset, clean, or discard it. Verify the complete task before finishing.\n";
-pub const MAX_LOOP_SESSIONS: u32 = 16;
+pub const MAX_LOOP_SESSIONS: u32 = 32;
 pub(super) const MAX_OBSERVED_SESSION_IDS: usize =
     MAX_LOOP_SESSIONS as usize * MAX_LOOP_SESSIONS as usize;
 /// Objective loop: every session prompt carries task prompt + objective + plan block + findings
