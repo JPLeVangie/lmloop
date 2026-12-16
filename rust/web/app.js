@@ -169,9 +169,14 @@ function phaseClass(p) {
 function badge(text, cls) {
   return el("span", `badge ${cls || ""}`.trim(), text);
 }
+const PHASE_LABEL = {
+  idle: "Queued", worker: "Working", gate: "Checking", gate_running: "Checking", gate_finished: "Checked",
+  committing: "Saving", paused: "Paused", stopped: "Stopped", complete: "Done", failed: "Failed",
+  interrupted: "Interrupted", awaiting_plan_approval: "Plan review", invalid: "Unreadable",
+};
+const phaseLabel = (p) => PHASE_LABEL[p] || words(p);
 function phaseBadge(r) {
-  const b = badge(words(r.phase), phaseClass(r.phase));
-  return b;
+  return badge(phaseLabel(r.phase), phaseClass(r.phase));
 }
 function leaseText(l) {
   if (!l) return "unknown";
@@ -356,10 +361,10 @@ function runRow(r) {
   const head = el("span", "run-id", r.repo_label || r.run_id);
   const badges = el("span", "run-badges");
   badges.append(phaseBadge(r));
-  if (r.owner_lost) badges.append(badge("owner lost", "lost"));
+  if (r.owner_lost) badges.append(badge("worker gone", "lost"));
   const meta = el("span", "run-meta");
   if (r.kind && r.kind.startsWith("serial_")) meta.append(el("span", null, `${r.tasks_done}/${r.tasks_total} tasks`));
-  else if (r.kind) meta.append(el("span", null, words(r.kind)));
+  else if (r.kind) meta.append(el("span", null, KIND[r.kind] || words(r.kind)));
   if (r.updated_at_unix) meta.append(el("span", null, ago(r.updated_at_unix)));
   a.append(head, badges, meta);
   li.append(a);
@@ -385,7 +390,7 @@ function applyDetail(v) {
   const sig = JSON.stringify([v.phase, v.owner_lost, v.pending_controls, v.decision && v.decision.decision]);
   rebuild(ph, sig, () => {
     const out = [phaseBadge(v)];
-    if (v.owner_lost) out.push(badge("owner lost", "lost"));
+    if (v.owner_lost) out.push(badge("worker gone", "lost"));
     if (v.decision) out.push(badge(words(v.decision.decision), v.decision.decision === "approved" ? "ok" : "warn"));
     for (const c of v.pending_controls || []) out.push(badge(`${c} pending`, "warn"));
     return out;
@@ -442,7 +447,7 @@ function activityHeadline(v) {
   if (v.phase === "paused") return t ? `Paused before ${t}` : "Paused";
   if (v.phase === "stopped") return v.tasks_total ? `Stopped (${v.tasks_done} of ${v.tasks_total} tasks done)` : "Stopped";
   if (v.phase === "interrupted") return "Interrupted";
-  return words(v.phase);
+  return phaseLabel(v.phase);
 }
 
 function activityMode(v) {
@@ -502,9 +507,10 @@ function tickLive() {
 
 function renderActivity(v) {
   const card = $("activity-card");
-  card.hidden = false;
+  const running = RUNNING_PHASES.has(v.phase) && !v.owner_lost;
+  card.hidden = !running && !(v.activity || []).length;
   card.dataset.mode = activityMode(v);
-  $("act-h").textContent = activityHeadline(v);
+  $("act-h").textContent = running ? "Live activity" : "Last activity";
   tickLive();
 
   const items = (v.activity || []).slice().reverse();
@@ -626,7 +632,7 @@ function renderNeeds(v) {
   card.hidden = !planShown && !alertNeeded;
   card.dataset.kind = fail || v.owner_lost ? "bad" : "";
   $("needs-h").textContent = planShown && !alertNeeded ? "Needs you · Plan review" : "Needs you";
-  $("needs-meta").textContent = planShown ? $("plan-meta").textContent : alertNeeded ? words(v.phase) : "";
+  $("needs-meta").textContent = planShown ? $("plan-meta").textContent : alertNeeded ? phaseLabel(v.phase) : "";
 }
 
 function renderActions(v) {

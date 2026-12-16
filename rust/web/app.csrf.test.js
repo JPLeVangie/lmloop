@@ -461,7 +461,7 @@ test("run list renders one flat list, truthful badges, and keeps focus keys acro
   assert.equal(lostRow.attrs["aria-current"], "true");
   const labels = [];
   walk(lostRow, (n) => n.className.startsWith("badge") && labels.push(n.textContent));
-  assert.deepEqual(labels, ["worker", "owner lost"]);
+  assert.deepEqual(labels, ["Working", "worker gone"]);
   assert.match(rows()[0].textContent, /1\/3 tasks/);
   const before = box.kids;
   t.renderRuns();
