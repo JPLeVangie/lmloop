@@ -78,9 +78,10 @@ const PROGRESS_ARG: &str = "{progress_file}";
 const PLAN_ARG: &str = "{plan_file}";
 const PLAN_FILE: &str = "plan.md";
 const MAX_PLAN_DIR_BYTES: usize = 1024;
-/// With a plan, the whole prompt may reach 32 KiB; headers, the path line, the maximum plan,
+/// With a plan, the whole prompt may reach 34 KiB (32 KiB plus the one-item focus block and its
+/// planning guidance, so every template valid before them stays valid); headers, the path line, the maximum plan,
 /// and the retry suffix are reserved before the task prompt, objective and handoff are counted.
-const MAX_PLAN_PROMPT_BYTES: usize = 32 * 1024;
+const MAX_PLAN_PROMPT_BYTES: usize = 34 * 1024;
 const PLAN_RESERVE: usize = plan::MAX_PLAN_BYTES + 2 * MAX_PLAN_DIR_BYTES + 1024;
 const RETRY_NOTE: &str = "\n\nThis task is being retried in a fresh session. Its existing uncommitted partial edits are preserved and snapshotted. Inspect and continue that work; do not reset, clean, or discard it. Verify the complete task before finishing.\n";
 const FINDINGS_ARG: &str = "{findings_file}";
@@ -97,6 +98,7 @@ const LOOP_RESERVE: usize = PLAN_RESERVE
     + RETRY_NOTE.len()
     + plan::MAX_FINDINGS_BYTES
     + MAX_PLAN_DIR_BYTES
+    + FOCUS_RESERVE
     + 512
     + LOOP_RECEIPT_HEADER.len()
     + MAX_HANDOFF_BYTES;
@@ -299,6 +301,32 @@ fn plan_block(st: &RunState, accepted: Option<&str>) -> String {
         out.push_str(text);
     }
     out
+}
+
+/// Longest item label quoted in the focus block; the full item is in the plan block anyway.
+const FOCUS_LABEL_BYTES: usize = 300;
+const FOCUS_RESERVE: usize = FOCUS_LABEL_BYTES + 512;
+
+/// The first unchecked checklist item, if any (ETHOS.md: one bite per session).
+pub fn next_item(plan: &str) -> Option<&str> {
+    plan.lines()
+        .find_map(|l| l.strip_prefix("- [ ] "))
+        .map(str::trim)
+}
+
+/// Prompt block for a loop work session: the one item it must finish, then stop.
+fn focus_block(accepted: Option<&str>) -> String {
+    let Some(item) = accepted.and_then(next_item) else {
+        return String::new();
+    };
+    let mut end = item.len().min(FOCUS_LABEL_BYTES);
+    while !item.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "\n\nThis session's item (the first unchecked one): {}\nDo ONLY this item. Finish it, verify it, mark it `- [x]` in the checklist, then stop; do not start the next item. If it is too big for one session, split it into smaller unchecked items in its place, do the first, and stop.",
+        &item[..end]
+    )
 }
 
 /// The accepted plan text, re-read from the engine's own versioned file; never the worker's.
@@ -650,7 +678,7 @@ pub struct PlanReview {
 pub const MAX_PLAN_NOTE_BYTES: usize = 2000;
 const REVIEW_FILE: &str = "review.json";
 const REVIEW_RESERVE: usize =
-    plan::MAX_REVIEW_BYTES + MAX_PLAN_NOTE_BYTES + MAX_PLAN_DIR_BYTES + 1024;
+    plan::MAX_REVIEW_BYTES + MAX_PLAN_NOTE_BYTES + MAX_PLAN_DIR_BYTES + 1536;
 
 /// Durable loop counters. `sessions_started` is saved before each worker spawns and is never
 /// refunded; `seen_session_ids` holds every valid session ID observed, committed or not.
@@ -2011,6 +2039,11 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         findings_block(&c.st, findings.as_deref()),
         review_block(&c.st, planning, review_state.as_ref())
     );
+    let task_prompt = if looped && !planning {
+        task_prompt + &focus_block(accepted.as_deref())
+    } else {
+        task_prompt
+    };
     let mut prompt = if looped {
         // The trusted receipt is always present, even before the first commit.
         format!(
@@ -2234,6 +2267,16 @@ fn review_block(st: &RunState, planning: bool, review: Option<&PlanReview>) -> S
             ps.dir.join(REVIEW_FILE).display(),
             plan::MAX_REVIEW_BYTES
         );
+        let left = st
+            .policy
+            .loop_
+            .as_ref()
+            .map_or(0, |l| l.max_sessions)
+            .saturating_sub(st.loop_state.as_ref().map_or(0, |l| l.sessions_started));
+        out.push_str(&format!(
+            "\nExpand the objective into a complete spec, then break it into checklist items. Each later session works on exactly one item, so size each one for a single session to finish and verify (one module, screen or behaviour, with its test), order them so each builds on the last, and use at most {} items.",
+            left.max(1)
+        ));
         if let Some(fb) = review.and_then(|r| r.feedback.as_deref()) {
             out.push_str(&format!(
                 "\n\nOperator feedback on your previous plan ({note}); revise the plan and summary:\n{fb}"
@@ -3362,5 +3405,18 @@ mod tests {
         let mut cut = record();
         cut.log_truncated = true;
         assert!(worker_verdict(&cut, ok.as_bytes(), &[]).is_err());
+    }
+
+    #[test]
+    fn a_work_session_is_focused_on_the_first_unchecked_item_only() {
+        let plan = "- [x] scaffold\n- [ ] timer button\n- [ ] project list\n";
+        assert_eq!(next_item(plan), Some("timer button"));
+        assert_eq!(next_item("- [x] a\n- [x] b\n"), None);
+        let block = focus_block(Some(plan));
+        assert!(block.contains("item (the first unchecked one): timer button\n"));
+        assert!(!block.contains("project list"));
+        assert_eq!(focus_block(None), "");
+        let long = format!("- [ ] {}\n", "é".repeat(400));
+        assert!(focus_block(Some(&long)).len() < FOCUS_RESERVE);
     }
 }
