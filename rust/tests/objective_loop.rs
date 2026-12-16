@@ -384,6 +384,23 @@ fn cli_run_and_browser_review_use_the_loop_template() {
     assert_eq!(option["eligible"], true, "{option}");
     assert_eq!(option["budget"]["sessions"], 1);
     assert_eq!(option["scopes"], json!(["src/a.txt", "src/b.txt"]));
+    // The launch gate must allow the full loop session cap, not the 16-task pilot cap.
+    let big = e.0.join("big.json");
+    let mut b = v.clone();
+    b["loop"]["max_sessions"] = lmloop::serial::MAX_LOOP_SESSIONS.into();
+    fs::write(&big, b.to_string()).unwrap();
+    fs::set_permissions(&big, fs::Permissions::from_mode(0o600)).unwrap();
+    let big_reg = e.0.join("big-registry.json");
+    fs::write(
+        &big_reg,
+        json!({"registry_version":1,"projects":[{"id":"big","label":"Big","manifest":big}]})
+            .to_string(),
+    )
+    .unwrap();
+    let big_opt = lmloop::project::Registry::load(&big_reg)
+        .unwrap()
+        .options(&e.0.join("state"));
+    assert_eq!(big_opt["projects"][0]["eligible"], true, "{big_opt}");
     let (policy, _) = r
         .prepare(
             &e.0.join("state"),

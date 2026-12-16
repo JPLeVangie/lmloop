@@ -192,7 +192,10 @@ fn template(root: &Path, e: &Entry) -> Result<Policy> {
     if manifest.starts_with(&repo) {
         return Err(bad("manifest lives inside its repository".into()));
     }
-    if policy.task_count() == 0 || policy.task_count() > serial::MAX_PILOT_TASKS {
+    // Loop templates are bounded by validate() (loop.max_sessions <= MAX_LOOP_SESSIONS).
+    if policy.loop_.is_none()
+        && (policy.task_count() == 0 || policy.task_count() > serial::MAX_PILOT_TASKS)
+    {
         return Err(bad(format!(
             "a launch template must have 1-{} tasks",
             serial::MAX_PILOT_TASKS
