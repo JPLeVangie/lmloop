@@ -2189,10 +2189,13 @@ fn test_login_callback_sets_session_only_for_allowlisted_subject() {
         .unwrap()
         .to_owned();
 
-    // 2. Allowlisted operator succeeds
+    // 2. Allowlisted operator succeeds, with the percent-encoded RFC 9207
+    // `iss` Keycloak sends (a whole-target `%` ban broke live login).
     let cb = h.call(
         "GET",
-        &format!("/oauth/callback?code=c&state={state}"),
+        &format!(
+            "/oauth/callback?state={state}&session_state=s&iss=https%3A%2F%2Fsso.example%2Frealms%2Fm&code=c"
+        ),
         &[("Cookie", &tx_cookie)],
         b"",
     );

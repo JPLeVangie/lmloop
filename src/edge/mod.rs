@@ -1416,11 +1416,10 @@ fn valid_target_grammar(target: &str) -> bool {
     if !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return false;
     }
-    if target.contains('%')
-        || target.contains("//")
-        || target.contains('\\')
-        || target.contains('#')
-    {
+    // Path only, as gateway.py did: the OIDC callback query carries a
+    // percent-encoded `iss` (RFC 9207), which Keycloak always sends.
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    if path.contains('%') || path.contains("//") || path.contains('\\') || target.contains('#') {
         return false;
     }
     if let Some((_, q)) = target.split_once('?')
