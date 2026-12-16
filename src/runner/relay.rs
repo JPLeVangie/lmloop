@@ -1,7 +1,7 @@
 //! Sandbox-side TCP-to-Unix-socket relay (`127.0.0.1:PORT -> SOCKET`).
 //!
 //! Runs inside the no-network sandbox; the host bridge enforces policy.
-//! Bounds simultaneous connections (4) and per-direction inactivity (90s).
+//! Bounds simultaneous connections (4) and per-direction inactivity (660s).
 //! Optional `-- CMD [ARGS...]` runs directly (no shell) only after
 //! `127.0.0.1:PORT` is bound and listening, preserving exit/signal status.
 
@@ -17,7 +17,10 @@ use std::thread;
 use std::time::Duration;
 
 const CAP: usize = 4;
-const IDLE: Duration = Duration::from_secs(90);
+// Must exceed the bridge's `--idle-secs 600` (launcher.rs): a slow first byte
+// is the bridge's call. A shorter relay timeout resets the worker's socket
+// mid-request; the worker retries and the bridge then latches closed.
+const IDLE: Duration = Duration::from_secs(660);
 
 #[derive(Args)]
 pub struct RelayArgs {
