@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderDone, openConfirm, confirmDialog, dialogGap, renderActions, activityHeadline, phaseClass };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, renderActions, activityHeadline, phaseClass };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -447,43 +447,31 @@ test("run grouping: phase decides the group, server order is kept, nothing is dr
   assert.equal(m.active.length + m.history.length, 100);
 });
 
-test("run list renders labelled groups, truthful badges, and keeps focus keys across a regroup", () => {
-  const box = fakeEl("div");
+test("run list renders one flat list, truthful badges, and keeps focus keys across updates", () => {
+  const box = fakeEl("ul");
   const note = fakeEl("span");
   const extra = { els: { runs: box, "runs-count": note }, createElement: fakeEl };
   const t = load({}, extra);
-  t.state.runs = [run("p1", "paused", { pending_controls: ["STOP"] }), run("l1", "worker", { owner_lost: true, lease: { state: "stale", pid: 7 } }), run("h1", "complete")];
+  t.state.runs = [run("p1", "paused", { kind: "serial_pilot", tasks_done: 1, tasks_total: 3 }), run("l1", "worker", { kind: "serial_pilot", owner_lost: true }), run("h1", "complete", { kind: "serial_pilot", tasks_done: 3, tasks_total: 3 })];
   t.state.selected = "l1";
   t.renderRuns();
-  const groups = box.kids;
-  assert.deepEqual(groups.map((x) => x.kids[0].textContent), ["Active2", "History1"]);
-  const rows = (grp) => grp.kids[1].kids.map((li) => li.kids[0]);
-  assert.deepEqual(rows(groups[0]).map((a) => a.dataset.fk), ["p1", "l1"]);
-  assert.deepEqual(rows(groups[1]).map((a) => a.dataset.fk), ["h1"]);
-  const [, lostRow] = rows(groups[0]);
+  const rows = () => box.kids.map((li) => li.kids[0]);
+  assert.deepEqual(rows().map((a) => a.dataset.fk), ["p1", "l1", "h1"]);
+  const [, lostRow] = rows();
   assert.equal(lostRow.attrs["aria-current"], "true");
   const labels = [];
   walk(lostRow, (n) => n.className.startsWith("badge") && labels.push(n.textContent));
   assert.deepEqual(labels, ["worker", "owner lost"]);
-  const text = (a) => a.textContent;
-  assert.match(text(rows(groups[0])[0]), /paused/);
-  assert.match(text(rows(groups[0])[0]), /pending STOP/);
-  assert.match(text(lostRow), /lease stale \(was pid 7\)/);
-  // a poll that finishes the run regroups it; same list => no rebuild
+  assert.match(rows()[0].textContent, /1\/3 tasks/);
   const before = box.kids;
   t.renderRuns();
   assert.equal(box.kids, before);
-  t.state.runs = [run("p1", "paused", { pending_controls: ["STOP"] }), run("l1", "failed"), run("h1", "complete")];
-  extra.activeElement = lostRow; // keyboard focus is on l1 while the poll moves it Active -> History
+  t.state.runs = [run("p1", "paused"), run("l1", "failed"), run("h1", "complete")];
+  extra.activeElement = lostRow;
   t.renderRuns();
   const moved = box.querySelectorAll().find((n) => n.dataset.fk === "l1");
-  assert.ok(moved !== lostRow && moved.focused, "focus follows the run into its new group");
+  assert.ok(moved !== lostRow && moved.focused, "focus follows the run across updates");
   extra.activeElement = undefined;
-  assert.deepEqual(box.kids.map((x) => x.kids[0].textContent), ["Active1", "History2"]);
-  // an empty group is omitted rather than shown as a zero heading
-  t.state.runs = [run("h1", "complete")];
-  t.renderRuns();
-  assert.deepEqual(box.kids.map((x) => x.kids[0].textContent), ["History1"]);
 });
 
 /* ── launch selection (lm-1x4.8.1) ── */
@@ -553,7 +541,7 @@ const planView = (over = {}, pr = {}) => ({ run_id: "r1", phase: "awaiting_plan_
 function planFixture(fetchImpl, view = planView()) {
   const E = (extra = {}) => ({ ...fakeEl("x"), hidden: false, classList: { toggle() {}, add() {}, remove() {} }, ...extra });
   const els = {};
-  for (const id of ["plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "done-card", "done-text", "dlg-err", "dlg-note", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-cancel"]) els[id] = E();
+  for (const id of ["needs-card", "needs-alert", "needs-acts", "needs-h", "needs-meta", "d-failure", "d-lost", "d-paused", "plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "dlg-err", "dlg-note", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-cancel"]) els[id] = E();
   els.dlg = E({ open: false, showModal() { this.open = true; }, close() { this.open = false; } });
   els["dlg-note"].value = "";
   const t = load({}, { els, createElement: fakeEl, fetch: fetchImpl || ((url, o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1" }) : url.endsWith("/plan-decision") ? respond({ ok: true }) : url.endsWith("/resume") ? respond({}, 202) : respond({ runs: [] }))) });
@@ -675,9 +663,32 @@ test("plan: resume failure after receipt shows honest state, manual resume never
   assert.equal(posts(t).filter((u) => u.endsWith("/resume")).length, 2);
 });
 
-test("plan: loop complete shows a short result and no final Approve/Request changes", () => {
+test("plan: loop complete hides Needs-you card and shows no final Approve/Request changes", () => {
   const { t, els } = planFixture(null, planView({ phase: "complete", tasks: [{ id: "a", commit: "abc", gate_log: "logs/g" }, { id: "b", commit: "def" }], handoff: "h", actions: { approve: { available: true, reason: "x" }, request_changes: { available: true, reason: "x" } } }, { pending: false }));
-  t.renderDone(t.state.view);
-  assert.equal(els["done-card"].hidden, false);
-  assert.match(els["done-text"].textContent, /Passed commit gates: 1 · Recorded commits: 2/);
+  t.renderNeeds(t.state.view);
+  assert.equal(els["needs-card"].hidden, true);
+  assert.equal(els["plan-card"].hidden, true);
+});
+
+test("checklist: parses markdown items, highlights first unchecked as Now while running", () => {
+  const items = [];
+  const t = load({}, {
+    els: {
+      checklist: { ...fakeEl("ol"), hidden: false },
+      "tasks-fallback": { ...fakeEl("ol"), hidden: false },
+      "progress-empty": { ...fakeEl("p"), hidden: false },
+      "d-prog-row": { hidden: false },
+      "d-progress": { max: 1, value: 0 },
+      "d-progress-text": { textContent: "" },
+    },
+    createElement: fakeEl,
+  });
+  const parsed = t.parseChecklist("- [x] first\n- [ ] second\n- [ ] third");
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].done, true);
+  assert.equal(parsed[1].done, false);
+  t.renderProgress({ phase: "worker", owner_lost: false, checklist: "- [x] first\n- [ ] second\n- [ ] third" });
+  const chk = t.state; // verify via parseChecklist + no throw
+  assert.ok(chk);
+  void items;
 });

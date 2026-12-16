@@ -339,16 +339,8 @@ function applyList(runs) {
   renderRuns();
 }
 
-// Unfinished phases, from engine RunPhase and the diagnostic Phase. A lost owner never moves a run
-// by itself: serial runs stay in worker/gate/committing, and a diagnostic gate whose owner died is
-// already reported by the server as the terminal `interrupted`. Unknown phases are not claimed active.
-const ACTIVE_PHASES = new Set(["idle", "worker", "gate", "committing", "paused", "gate_running", "awaiting_plan_approval"]); // the last needs the operator; it is not in RUNNING_PHASES
+const ACTIVE_PHASES = new Set(["idle", "worker", "gate", "committing", "paused", "gate_running", "awaiting_plan_approval"]);
 const RUNNING_PHASES = new Set(["worker", "gate", "committing", "gate_running"]);
-const RUN_GROUPS = [
-  { key: "active", title: "Active" },
-  { key: "history", title: "History" },
-];
-/** Split by phase only, keeping the server's newest-first order inside each group. */
 function groupRuns(runs) {
   const g = { active: [], history: [] };
   for (const r of runs) g[ACTIVE_PHASES.has(r.phase) ? "active" : "history"].push(r);
@@ -366,15 +358,10 @@ function runRow(r) {
   badges.append(phaseBadge(r));
   if (r.owner_lost) badges.append(badge("owner lost", "lost"));
   const meta = el("span", "run-meta");
-  if (r.kind.startsWith("serial_")) meta.append(el("span", null, `${r.tasks_done}/${r.tasks_total} tasks`));
-  else meta.append(el("span", null, words(r.kind)));
-  if (r.active_task) meta.append(el("span", null, r.active_task));
+  if (r.kind && r.kind.startsWith("serial_")) meta.append(el("span", null, `${r.tasks_done}/${r.tasks_total} tasks`));
+  else if (r.kind) meta.append(el("span", null, words(r.kind)));
   if (r.updated_at_unix) meta.append(el("span", null, ago(r.updated_at_unix)));
-  if (r.repo_label) meta.append(el("span", null, r.run_id.slice(-10)));
-  if (r.owner_lost && r.lease) meta.append(el("span", null, `lease ${leaseText(r.lease)}`));
-  if (r.pending_controls && r.pending_controls.length) meta.append(el("span", null, `pending ${r.pending_controls.join(", ")}`));
   a.append(head, badges, meta);
-  if (r.failure || r.problem) a.append(el("span", "run-fail", r.failure || r.problem));
   li.append(a);
   return li;
 }
@@ -382,22 +369,7 @@ function runRow(r) {
 function renderRuns() {
   const box = $("runs");
   const runs = state.runs || [];
-  // One container for both groups so focus on a row survives it moving between them.
-  rebuild(box, JSON.stringify([runs, state.selected]), () => {
-    const groups = groupRuns(runs);
-    return RUN_GROUPS.filter((g) => groups[g.key].length).map((g) => {
-      const sec = el("div", "run-group");
-      sec.setAttribute("role", "group");
-      sec.setAttribute("aria-labelledby", `runs-g-${g.key}`);
-      const h = el("h3", null, g.title);
-      h.id = `runs-g-${g.key}`;
-      h.append(el("span", "tally", String(groups[g.key].length)));
-      const ul = el("ul", "runs");
-      ul.append(...groups[g.key].map(runRow));
-      sec.append(h, ul);
-      return sec;
-    });
-  });
+  rebuild(box, JSON.stringify([runs, state.selected]), () => runs.map(runRow));
 }
 
 /* ───── run detail ───── */
@@ -407,15 +379,8 @@ function applyDetail(v) {
   const first = $("detail").hidden;
   $("detail").hidden = false;
 
+  // 1. Header
   $("detail-title").textContent = v.repo_label || v.run_id;
-  const subParts = [];
-  if (v.repo_label) subParts.push(v.run_id);
-  if (v.branch) subParts.push(`branch ${v.branch}`);
-  if (v.updated_at_unix) subParts.push(`updated ${ago(v.updated_at_unix)}`);
-  const sub = $("d-sub");
-  sub.hidden = !subParts.length;
-  sub.textContent = subParts.join(" · ");
-
   const ph = $("d-phase");
   const sig = JSON.stringify([v.phase, v.owner_lost, v.pending_controls, v.decision && v.decision.decision]);
   rebuild(ph, sig, () => {
@@ -425,30 +390,36 @@ function applyDetail(v) {
     for (const c of v.pending_controls || []) out.push(badge(`${c} pending`, "warn"));
     return out;
   });
-
-  const total = v.tasks_total || 0;
-  $("d-prog-row").hidden = total === 0;
-  $("d-progress").max = Math.max(1, total);
-  $("d-progress").value = v.tasks_done || 0;
-  $("d-progress-text").textContent = `${v.tasks_done} of ${total} tasks committed`;
-
-  const fail = v.failure || v.problem;
-  $("d-failure").hidden = !fail;
-  $("d-failure").textContent = fail ? `${v.problem ? "Problem" : "Failure"}: ${fail}` : "";
-  $("d-lost").hidden = !v.owner_lost;
+  $("d-status").textContent = activityHeadline(v);
+  const obj = typeof v.objective === "string" ? v.objective.trim() : "";
+  $("d-objective").hidden = !obj;
+  $("d-objective").textContent = obj;
   const warns = v.warnings || [];
   $("d-warnings").hidden = !warns.length;
   rebuild($("d-warnings"), JSON.stringify(warns), () => warns.map((w) => el("li", null, w)));
 
-  renderActions(v);
-  renderPlan(v);
-  renderDone(v);
+  // 2. Needs you
+  renderNeeds(v);
+  // 3. Progress (checklist primary, fallback to tasks)
+  renderProgress(v);
+  // 4. Live activity
   renderActivity(v);
-  renderTasks(v);
+  // 5. Quiet run controls
+  renderActions(v);
+  // 6. Details (sessions, handoff, logs, events, facts)
+  renderTasks(v, $("tasks"));
+  $("tasks-empty").hidden = (v.tasks || []).length > 0;
+  $("tasks").hidden = (v.tasks || []).length === 0;
+  $("tasks-note").textContent = (v.tasks || []).length ? `${v.tasks_done}/${(v.tasks || []).length} done` : "";
   renderHandoff(v);
   renderFacts(v);
   renderLogs(v);
   renderEvents(v);
+  const tally = [];
+  if ((v.tasks || []).length) tally.push(`${v.tasks.length} sessions`);
+  if ((v.logs || []).length) tally.push(`${v.logs.length} logs`);
+  if ((v.events || []).length) tally.push(`${v.events.length} events`);
+  $("details-tally").textContent = tally.join(" · ");
   renderFlash();
 
   if (state.focusTitle) {
@@ -583,16 +554,92 @@ function actionInfo(v, a) {
   return (v.actions && v.actions[a]) || { available: false, reason: "not reported by the server" };
 }
 
+function parseChecklist(md) {
+  if (typeof md !== "string" || !md.trim()) return [];
+  return md.split(/\r?\n/).flatMap((l) => {
+    const m = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/.exec(l);
+    return m ? [{ done: m[1].toLowerCase() === "x", text: m[2].trim() }] : [];
+  });
+}
+
+function renderProgress(v) {
+  const items = parseChecklist(v.checklist || (v.plan_review && v.plan_review.plan) || "");
+  const running = RUNNING_PHASES.has(v.phase) && !v.owner_lost;
+  const chk = $("checklist"), fb = $("tasks-fallback"), empty = $("progress-empty");
+  if (items.length) {
+    const done = items.filter((i) => i.done).length;
+    $("d-prog-row").hidden = false;
+    $("d-progress").max = items.length;
+    $("d-progress").value = done;
+    $("d-progress-text").textContent = `${done} of ${items.length} items`;
+    chk.hidden = false; fb.hidden = true; empty.hidden = true;
+    let firstOpen = false;
+    rebuild(chk, JSON.stringify([items, running]), () => items.map((it) => {
+      const now = !it.done && !firstOpen && ((firstOpen = true), running);
+      const li = el("li", "chk-item");
+      li.dataset.done = String(it.done);
+      if (now) li.dataset.now = "true";
+      const box = el("span", "chk-box", it.done ? "✓" : now ? "▸" : "");
+      box.setAttribute("aria-hidden", "true");
+      li.append(box, el("span", "chk-text", it.text));
+      if (now) li.append(el("span", "badge live chk-now", "Now"));
+      return li;
+    }));
+    return;
+  }
+  chk.hidden = true;
+  const tasks = v.tasks || [], total = v.tasks_total || 0;
+  $("d-prog-row").hidden = total === 0;
+  $("d-progress").max = Math.max(1, total);
+  $("d-progress").value = v.tasks_done || 0;
+  $("d-progress-text").textContent = total ? `${v.tasks_done} of ${total} tasks` : "";
+  fb.hidden = tasks.length === 0;
+  empty.hidden = tasks.length > 0;
+  if (tasks.length) renderTasks(v, fb);
+}
+
+function renderNeeds(v) {
+  const planShown = renderPlan(v);
+  const fail = v.failure || v.problem, paused = v.phase === "paused", alertNeeded = !!(fail || v.owner_lost || paused);
+  $("needs-alert").hidden = !alertNeeded;
+  $("d-failure").hidden = !fail;
+  $("d-failure").textContent = fail ? `${v.problem ? "Problem" : "Failure"}: ${fail}` : "";
+  $("d-lost").hidden = !v.owner_lost;
+  $("d-paused").hidden = !paused || !!fail || !!v.owner_lost;
+  const pr = planOf(v), btns = [];
+  if (alertNeeded) {
+    for (const a of ["resume", "approve", "request_changes", "stop", "stop_now"]) {
+      if (pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true))) continue;
+      const info = actionInfo(v, a), busy = busyFor(v.run_id, a);
+      if (!info.available && !busy) continue;
+      const b = el("button", `btn${a === "stop_now" ? " risk" : a === "resume" || a === "approve" ? "" : " ghost"}`, busy ? BUSY_LABEL[a] : LABEL[a]);
+      b.type = "button"; b.dataset.action = a; b.dataset.fk = `needs:${a}`;
+      b.setAttribute("aria-disabled", info.available && !busy ? "false" : "true");
+      b.title = info.reason || "";
+      if (busy) b.setAttribute("aria-busy", "true");
+      btns.push(b);
+    }
+  }
+  $("needs-acts").hidden = btns.length === 0;
+  rebuild($("needs-acts"), JSON.stringify(btns.map((b) => [b.dataset.action, b.getAttribute("aria-disabled"), b.textContent])), () => btns);
+  const card = $("needs-card");
+  card.hidden = !planShown && !alertNeeded;
+  card.dataset.kind = fail || v.owner_lost ? "bad" : "";
+  $("needs-h").textContent = planShown && !alertNeeded ? "Needs you · Plan review" : "Needs you";
+  $("needs-meta").textContent = planShown ? $("plan-meta").textContent : alertNeeded ? words(v.phase) : "";
+}
+
 function renderActions(v) {
+  const alertActive = !$("needs-alert").hidden;
   let shown = 0;
   for (const a of ACTIONS) {
-    const btn = document.querySelector(`[data-action="${a}"]`);
+    const btn = document.querySelector(`#acts [data-action="${a}"]`);
     const info = actionInfo(v, a);
     const busy = busyFor(v.run_id, a);
-    // A plan-review run decides through the plan card; the final Approve/Request changes loop is gone.
     const pr = planOf(v);
     const planHide = pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true));
-    const visible = !planHide && (info.available || busy);
+    const inNeeds = alertActive && ["resume", "approve", "request_changes", "stop", "stop_now"].includes(a);
+    const visible = !planHide && !inNeeds && (info.available || busy);
     btn.hidden = !visible;
     if (!visible) continue;
     shown++;
@@ -615,49 +662,29 @@ function renderActions(v) {
   $("acts-wrap").hidden = shown === 0 && !mine.length && !hasFlash;
 }
 
-function renderTasks(v) {
+function renderTasks(v, box = $("tasks")) {
   const tasks = v.tasks || [];
-  $("sec-tasks").hidden = tasks.length === 0 && v.kind === "diagnostic_gate";
-  $("tasks-empty").hidden = tasks.length > 0;
-  $("tasks").hidden = tasks.length === 0;
-  $("tasks-note").textContent = tasks.length ? `${v.tasks_done}/${tasks.length} done` : "";
-  rebuild($("tasks"), JSON.stringify(tasks), () =>
-    tasks.map((t, i) => {
-      const li = el("li", "task");
-      li.dataset.state = t.state;
-      const pip = el("span", "pip");
-      pip.setAttribute("aria-hidden", "true");
-      const id = el("span", "task-id");
-      id.append(pip, document.createTextNode(t.id));
-      const sb = badge(words(t.state), t.state === "committed" ? "ok" : t.state === "running" ? "live" : t.state === "failed" ? "bad" : "neutral");
-      const sub = el("span", "task-sub");
-      if (t.commit) {
-        const changed = Array.isArray(t.changed) ? t.changed : [];
-        const preview = changed.length
-          ? ` · ${changed.slice(0, 3).join(", ")}${changed.length > 3 ? ` +${changed.length - 3}` : ""}`
-          : "";
-        sub.append(el("span", "task-files", `${t.commit.slice(0, 8)}${preview}`));
-      } else {
-        sub.append(el("span", null, t.state === "running" ? "in progress" : t.state === "pending" ? "queued" : "no commit"));
-      }
-      if (t.gate_log) {
-        const b = el("button", "linkbtn", "Gate log");
-        b.type = "button";
-        b.dataset.fk = `gate:${t.id}`;
-        b.addEventListener("click", () => {
-          $("drawer-logs").open = true;
-          selectLog(t.gate_log.replace(/^logs\//, ""));
-          $("drawer-logs").scrollIntoView({ block: "nearest" });
-        });
-        sub.append(b);
-      }
-      li.append(el("span", "task-n", String(i + 1).padStart(2, "0")), id, sb, sub);
-      return li;
-    }),
-  );
+  rebuild(box, JSON.stringify(tasks), () => tasks.map((t, i) => {
+    const li = el("li", "task"); li.dataset.state = t.state;
+    const pip = el("span", "pip"); pip.setAttribute("aria-hidden", "true");
+    const id = el("span", "task-id"); id.append(pip, document.createTextNode(t.id));
+    const sb = badge(words(t.state), t.state === "committed" ? "ok" : t.state === "running" ? "live" : t.state === "failed" ? "bad" : "neutral");
+    const sub = el("span", "task-sub");
+    if (t.commit) {
+      const ch = Array.isArray(t.changed) ? t.changed : [];
+      const prev = ch.length ? ` · ${ch.slice(0, 3).join(", ")}${ch.length > 3 ? ` +${ch.length - 3}` : ""}` : "";
+      sub.append(el("span", "task-files", `${t.commit.slice(0, 8)}${prev}`));
+    } else sub.append(el("span", null, t.state === "running" ? "in progress" : t.state === "pending" ? "queued" : "no commit"));
+    if (t.gate_log) {
+      const b = el("button", "linkbtn", "Gate log"); b.type = "button"; b.dataset.fk = `gate:${t.id}`;
+      b.addEventListener("click", () => { $("drawer-details").open = true; $("drawer-logs").open = true; selectLog(t.gate_log.replace(/^logs\//, "")); $("drawer-logs").scrollIntoView({ block: "nearest" }); });
+      sub.append(b);
+    }
+    li.append(el("span", "task-n", String(i + 1).padStart(2, "0")), id, sb, sub);
+    return li;
+  }));
 }
 
-/** Rows for the recorded watchdog evidence (watchdog.json). Completed-only: there is no in-flight tool state. */
 function watchdogRows(w) {
   if (!w) return [];
   const at = (t) => (t ? stamp(t) : "never");
@@ -667,13 +694,7 @@ function watchdogRows(w) {
   const rows = [
     ["Watchdog", `${words(w.state)} · task ${w.task}\nrecorded ${at(w.updated_at_unix)} · idle limit ${w.idle_secs}s`],
     ["Model", model],
-    [
-      "Last tool",
-      w.last_tool
-        ? `${w.last_tool} (completed) · ${at(w.last_tool_unix)}\n${w.tools_completed} completed, in-flight tools are not tracked`
-        : `No tool completed yet\n${w.tools_completed} completed, in-flight tools are not tracked`,
-      !w.last_tool,
-    ],
+    ["Last tool", w.last_tool ? `${w.last_tool} (completed) · ${at(w.last_tool_unix)}\n${w.tools_completed} completed, in-flight tools are not tracked` : `No tool completed yet\n${w.tools_completed} completed, in-flight tools are not tracked`, !w.last_tool],
   ];
   if (w.repeat_count > 1) rows.push(["Repeats", `${w.repeat_count} identical completed calls over unchanged files`]);
   if (w.warning) rows.push(["Warning", `${w.warning}\nAdvisory only; it does not stop the worker.`]);
@@ -685,30 +706,15 @@ function renderFacts(v) {
   const dec = v.decision;
   $("tech-tally").textContent = dec ? words(dec.decision) : words(v.kind);
   const rows = [
-    ["Run ID", v.run_id],
-    ["Phase", words(v.phase)],
-    ["Kind", KIND[v.kind] || words(v.kind)],
+    ["Run ID", v.run_id], ["Phase", words(v.phase)], ["Kind", KIND[v.kind] || words(v.kind)],
     ...(v.branch ? [["Worktree branch", v.branch]] : []),
     ["Lease", leaseText(v.lease) + (v.lease && v.lease.command ? ` · ${v.lease.command}` : "") + (v.lease && v.lease.started_at_unix ? ` · since ${stamp(v.lease.started_at_unix)}` : "")],
     ["Complete", v.complete ? (v.plan_review ? "Yes: checklist complete" : "Yes: every task committed") : "No"],
     ["Pending", (v.pending_controls || []).join(", ") || "none"],
-    [
-      "Decision",
-      dec
-        ? `${words(dec.decision)} · ${stamp(dec.at_unix)}\n${dec.note ? `Note: ${dec.note}\n` : ""}Effect: ${words(dec.effect)}`
-        : "None recorded.",
-      !dec,
-    ],
+    ["Decision", dec ? `${words(dec.decision)} · ${stamp(dec.at_unix)}\n${dec.note ? `Note: ${dec.note}\n` : ""}Effect: ${words(dec.effect)}` : "None recorded.", !dec],
     ...watchdogRows(v.watchdog),
   ];
-  rebuild($("facts"), JSON.stringify(rows), () =>
-    rows.map(([k, val, dim]) => {
-      const row = el("div");
-      const dd = el("dd", dim ? "dim" : null, val);
-      row.append(el("dt", null, k), dd);
-      return row;
-    }),
-  );
+  rebuild($("facts"), JSON.stringify(rows), () => rows.map(([k, val, dim]) => { const r = el("div"); r.append(el("dt", null, k), el("dd", dim ? "dim" : null, val)); return r; }));
 }
 
 function renderEvents(v) {
@@ -885,9 +891,11 @@ async function runPlan(d, note) {
 
 function renderPlan(v) {
   const p = planOf(v);
+  const S = p ? state.plan.get(planKey(v.run_id, p.revision)) : null;
+  const show = !!(p && ((p.pending === true && v.phase === "awaiting_plan_approval") || S));
   const card = $("plan-card");
-  card.hidden = !p;
-  if (!p) return;
+  card.hidden = !show;
+  if (!show) return false;
   const put = (id, t) => {
     const n = $(id);
     if (n.textContent !== t) n.textContent = t;
@@ -900,7 +908,6 @@ function renderPlan(v) {
   put("plan-approach", typeof p.approach === "string" ? p.approach : "");
   put("plan-exclusions", typeof p.exclusions === "string" && p.exclusions ? p.exclusions : "None stated.");
   put("plan-full", typeof p.plan === "string" ? p.plan : ""); // <details> stays static so its open state survives polls
-  const S = state.plan.get(planKey(v.run_id, p.revision));
   let msg = "";
   if (S) {
     msg = { deciding: "Recording your decision…", locked: S.error, receipt: "Decision recorded. Starting the run…", resuming: "Decision recorded. Starting the run…", done: "Decision recorded and the run is starting.", resume_failed: `Your decision was recorded, but starting the run failed (${S.error}). Use Resume run to start it. The decision will not be sent again.` }[S.st];
@@ -923,18 +930,7 @@ function renderPlan(v) {
     }
     syncDialog();
   }
-}
-
-/** A finished plan-review run reports what happened; there is no further approval step. */
-function renderDone(v) {
-  const box = $("done-card");
-  const show = !!planOf(v) && v.phase === "complete";
-  box.hidden = !show;
-  if (!show) return;
-  const tasks = v.tasks || [];
-  const gated = tasks.filter((t) => t.commit).length;
-  const checks = tasks.filter((t) => t.gate_log).length;
-  $("done-text").textContent = `Passed commit gates: ${checks} · Recorded commits: ${gated}. Review the progress summary and logs for details.`;
+  return true;
 }
 
 /* ───── actions and confirmation ───── */
@@ -1448,11 +1444,13 @@ $("ldlg").addEventListener("close", () => {
   L.invoker?.focus({ preventScroll: true });
   if (document.activeElement !== L.invoker) $("refresh").focus({ preventScroll: true });
 });
-$("acts").addEventListener("click", (ev) => {
-  const btn = ev.target.closest("[data-action]");
-  if (!btn || btn.getAttribute("aria-disabled") === "true") return;
-  openConfirm(btn.dataset.action, btn);
-});
+for (const id of ["acts", "needs-acts"]) {
+  $(id).addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-action]");
+    if (!btn || btn.getAttribute("aria-disabled") === "true") return;
+    openConfirm(btn.dataset.action, btn);
+  });
+}
 $("plan-approve").addEventListener("click", (ev) => openConfirm("plan_approve", ev.currentTarget));
 $("plan-edit").addEventListener("click", (ev) => openConfirm("plan_edit", ev.currentTarget));
 $("plan-resume").addEventListener("click", () => {
