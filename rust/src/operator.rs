@@ -223,6 +223,8 @@ pub struct RunView {
     pub warnings: Vec<String>,
     /// Upfront plan review of an opted-in objective loop, else null.
     pub plan_review: Option<PlanReviewView>,
+    /// The loop's current accepted checklist (`- [ ]`/`- [x]` lines), else null.
+    pub checklist: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -422,8 +424,17 @@ impl Operator {
                 }),
             Loaded::Diagnostic(_) => None,
         };
+        let checklist = match &ins.loaded {
+            Loaded::Serial(st) if st.policy.loop_.is_some() => st
+                .plan
+                .as_ref()
+                .and_then(|p| serial::plan_at(&dir, p.version).ok().flatten())
+                .map(|p| clean(&p, true)),
+            _ => None,
+        };
         Ok(RunView {
             plan_review,
+            checklist,
             summary: summarize(&id, &dir, &ins),
             actions: ins.actions,
             tasks,

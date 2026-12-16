@@ -661,6 +661,11 @@ fn approval_resumes_autonomous_work_and_all_checked_completes() {
     assert_eq!(st["loop_state"]["sessions_started"], 2);
     assert!(e.prompt(2).contains("Operator-approved plan summary"));
     assert!(!e.prompt(2).contains("PLANNING ONLY"));
+    assert!(e.prompt(1).contains("use at most 1 items"));
+    assert!(e.prompt(2).contains("item (the first unchecked one): step\n"));
+    assert!(!e.prompt(1).contains("first unchecked one"));
+    let view = serde_json::to_value(e.op().view("r1").unwrap()).unwrap();
+    assert_eq!(view["checklist"], "- [x] step\n");
     let pr = pending(&e);
     assert_eq!(
         (pr["approved"].clone(), pr["pending"].clone()),
