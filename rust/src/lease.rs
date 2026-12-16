@@ -130,14 +130,23 @@ pub fn checkout_held(git_dir: &Path) -> Result<bool> {
 pub fn claim(run_dir: &Path, command: &str) -> Result<Claim> {
     let path = run_dir.join(FILE);
     let mut file = open_lock(&path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            let mut text = String::new();
-            let _ = file.read_to_string(&mut text);
-            return Ok(Claim::Lost(info(LeaseState::Held, &text)));
+    // `peek` holds a shared lock for an instant; retry briefly so a probe racing this
+    // claim (the web server polls) is not mistaken for a live owner.
+    let mut tries = 0;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let mut text = String::new();
+                let _ = file.read_to_string(&mut text);
+                return Ok(Claim::Lost(info(LeaseState::Held, &text)));
+            }
+            Err(TryLockError::Error(e)) => return Err(io_err(&path)(e)),
         }
-        Err(TryLockError::Error(e)) => return Err(io_err(&path)(e)),
     }
     let meta = Meta {
         pid: std::process::id(),
@@ -153,8 +162,8 @@ pub fn claim(run_dir: &Path, command: &str) -> Result<Claim> {
 }
 
 /// Read-only look at ownership: never creates the file, never opens it for
-/// writing. It probes with a shared lock, held for an instant, so a claimer
-/// racing this exact instant can lose spuriously and must just retry.
+/// writing. It probes with a shared lock, held for an instant; `claim` retries
+/// briefly so a claimer racing this instant does not lose spuriously.
 pub fn peek(run_dir: &Path) -> Result<LeaseInfo> {
     let path = run_dir.join(FILE);
     let file = match OpenOptions::new()
