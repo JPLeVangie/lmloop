@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn parent_binding_survives_exec() {
+    // Linux ties PDEATHSIG to the spawning thread. spawn() returns after exec.
+    let mut child = thread::spawn(|| {
+        let mut cmd = Command::new("/bin/sleep");
+        bind_to_parent(&mut cmd);
+        cmd.arg("5").spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
+
+#[test]
 fn refuses_reparented_child_and_kills_armed_child() {
     for before_registration in [true, false] {
         // Fork an isolated subreaper; never change the test harness's reaping.

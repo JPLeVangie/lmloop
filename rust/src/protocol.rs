@@ -45,11 +45,14 @@ pub fn observed_session_ids(
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        let Some(id) = v
-            .get("sessionID")
-            .and_then(Value::as_str)
-            .filter(|id| valid_session(id))
-        else {
+        let id = if v.get("type").and_then(Value::as_str) == Some("session") {
+            v.get("id")
+        } else {
+            v.get("sessionID")
+        }
+        .and_then(Value::as_str)
+        .filter(|id| valid_session(id));
+        let Some(id) = id else {
             continue;
         };
         if !ids.iter().any(|seen| seen == id) {
@@ -65,8 +68,12 @@ pub fn observed_session_ids(
 /// `Err` carries the reason the stream is not acceptable evidence of a clean stop.
 pub fn parse(stdout: &str) -> std::result::Result<Summary, String> {
     let mut session: Option<String> = None;
+    let mut is_pi = false;
     let (mut events, mut tools) = (0, 0);
     let (mut last_type, mut last_reason) = (String::new(), String::new());
+    let (mut saw_agent_end_final, mut retry_failed) = (false, false);
+    let (mut last_turn_stop, mut last_settled_aborted): (Option<String>, Option<bool>) =
+        (None, None);
     for (n, line) in stdout
         .lines()
         .enumerate()
@@ -79,27 +86,77 @@ pub fn parse(stdout: &str) -> std::result::Result<Summary, String> {
             .get("type")
             .and_then(Value::as_str)
             .ok_or(format!("line {n}: no type"))?;
-        let sid = v
-            .get("sessionID")
-            .and_then(Value::as_str)
-            .filter(|s| valid_session(s))
-            .ok_or(format!("line {n}: missing or invalid sessionID"))?;
-        match &session {
-            None => session = Some(sid.to_string()),
-            Some(s) if s != sid => return Err(format!("line {n}: sessionID changed mid-stream")),
-            Some(_) => {}
+        if events == 0 && kind == "session" {
+            is_pi = true;
         }
-        match kind {
-            "error" => return Err(format!("line {n}: error event")),
-            "tool_use" => tools += 1,
-            "step_finish" => {
-                last_reason = v
-                    .pointer("/part/reason")
+        if is_pi {
+            if kind == "session" {
+                let sid = v
+                    .get("id")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                    .filter(|s| valid_session(s))
+                    .ok_or(format!("line {n}: missing or invalid session id"))?;
+                match &session {
+                    None => session = Some(sid.to_string()),
+                    Some(s) if s != sid => {
+                        return Err(format!("line {n}: session id changed mid-stream"));
+                    }
+                    Some(_) => {}
+                }
             }
-            _ => {}
+            match kind {
+                "error" => return Err(format!("line {n}: error event")),
+                "tool_execution_end" => tools += 1,
+                "turn_start" => {
+                    saw_agent_end_final = false;
+                    last_turn_stop = None;
+                }
+                "turn_end" => {
+                    last_turn_stop = v
+                        .pointer("/message/stopReason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                "agent_end" => {
+                    if v.get("willRetry").and_then(Value::as_bool) != Some(true) {
+                        saw_agent_end_final = true;
+                    }
+                }
+                "auto_retry_end" => {
+                    if v.get("success").and_then(Value::as_bool) == Some(false) {
+                        retry_failed = true;
+                    }
+                }
+                "agent_settled" => {
+                    last_settled_aborted = v.get("aborted").and_then(Value::as_bool);
+                }
+                _ => {}
+            }
+        } else {
+            let sid = v
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .filter(|s| valid_session(s))
+                .ok_or(format!("line {n}: missing or invalid sessionID"))?;
+            match &session {
+                None => session = Some(sid.to_string()),
+                Some(s) if s != sid => {
+                    return Err(format!("line {n}: sessionID changed mid-stream"));
+                }
+                Some(_) => {}
+            }
+            match kind {
+                "error" => return Err(format!("line {n}: error event")),
+                "tool_use" => tools += 1,
+                "step_finish" => {
+                    last_reason = v
+                        .pointer("/part/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                }
+                _ => {}
+            }
         }
         last_type = kind.to_string();
         events += 1;
@@ -107,7 +164,18 @@ pub fn parse(stdout: &str) -> std::result::Result<Summary, String> {
     let Some(session_id) = session else {
         return Err("no events: nothing shows the worker ran".into());
     };
-    if last_type != "step_finish" || last_reason != "stop" {
+    if is_pi {
+        if last_type != "agent_settled"
+            || last_settled_aborted != Some(false)
+            || !saw_agent_end_final
+            || retry_failed
+            || last_turn_stop.as_deref() != Some("stop")
+        {
+            return Err(format!(
+                "no clean Pi final stop (last event {last_type:?}, aborted {last_settled_aborted:?}, agent_end_final {saw_agent_end_final}, retry_failed {retry_failed}, turn_stop {last_turn_stop:?})"
+            ));
+        }
+    } else if last_type != "step_finish" || last_reason != "stop" {
         return Err(format!(
             "no clean final stop (last event {last_type:?}, reason {last_reason:?})"
         ));
@@ -186,22 +254,8 @@ fn tool_target(state: Option<&Value>) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-pub fn tool_event(line: &[u8]) -> Option<ToolEvent> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let v: Value = serde_json::from_slice(line).ok()?;
-    if v.get("type")?.as_str()? != "tool_use" || !valid_session(v.get("sessionID")?.as_str()?) {
-        return None;
-    }
-    let state = v.pointer("/part/state");
-    let status = state.and_then(|s| s.get("status")).and_then(Value::as_str);
-    if status.is_some_and(|s| s != "completed") {
-        return None;
-    }
-    let name: String = v
-        .pointer("/part/tool")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .chars()
+fn clean_label(raw: &str) -> String {
+    raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || "_.:-".contains(c) {
                 c
@@ -210,25 +264,68 @@ pub fn tool_event(line: &[u8]) -> Option<ToolEvent> {
             }
         })
         .take(64)
-        .collect();
-    let target = tool_target(state);
-    let at_unix = v
-        .get("timestamp")
+        .collect()
+}
+
+fn parse_at_unix(v: &Value) -> Option<u64> {
+    v.get("timestamp")
         .and_then(Value::as_u64)
-        .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts });
-    let fingerprint = state
-        .and_then(|s| Some((s.get("input").filter(|v| !v.is_null())?, s.get("output")?)))
-        .map(|(i, o)| {
-            let mut h = DefaultHasher::new();
-            (i.to_string(), o.to_string()).hash(&mut h);
-            h.finish()
-        });
-    Some(ToolEvent {
-        name,
-        target,
-        at_unix,
-        fingerprint,
-    })
+        .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts })
+}
+
+pub fn tool_event(line: &[u8]) -> Option<ToolEvent> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let v: Value = serde_json::from_slice(line).ok()?;
+    match v.get("type")?.as_str()? {
+        "tool_use" => {
+            if !valid_session(v.get("sessionID")?.as_str()?) {
+                return None;
+            }
+            let state = v.pointer("/part/state");
+            let status = state.and_then(|s| s.get("status")).and_then(Value::as_str);
+            if status.is_some_and(|s| s != "completed") {
+                return None;
+            }
+            let name = clean_label(
+                v.pointer("/part/tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+            );
+            let target = tool_target(state);
+            let at_unix = parse_at_unix(&v);
+            let fingerprint = state
+                .and_then(|s| Some((s.get("input").filter(|v| !v.is_null())?, s.get("output")?)))
+                .map(|(i, o)| {
+                    let mut h = DefaultHasher::new();
+                    (i.to_string(), o.to_string()).hash(&mut h);
+                    h.finish()
+                });
+            Some(ToolEvent {
+                name,
+                target,
+                at_unix,
+                fingerprint,
+            })
+        }
+        "tool_execution_end" => {
+            let raw_name = v.get("toolName").and_then(Value::as_str);
+            let name = clean_label(raw_name.unwrap_or("?"));
+            let at_unix = parse_at_unix(&v);
+            let fingerprint = v.get("result").map(|result| {
+                let is_error = v.get("isError").and_then(Value::as_bool);
+                let mut h = DefaultHasher::new();
+                (raw_name.unwrap_or(""), result.to_string(), is_error).hash(&mut h);
+                h.finish()
+            });
+            Some(ToolEvent {
+                name,
+                target: None,
+                at_unix,
+                fingerprint,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The bridge wire: an external trusted writer appends the literal record `model\n` to a private

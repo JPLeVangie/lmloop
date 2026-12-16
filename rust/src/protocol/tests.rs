@@ -235,3 +235,125 @@ fn tool_events_are_completed_only_and_bounded() {
     assert_eq!(ev2.target.as_deref(), Some("node --test echo ok"));
     assert_eq!(ev2.at_unix, Some(1795755705));
 }
+
+fn pi_session(id: &str) -> String {
+    format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}}\n"
+    )
+}
+
+#[test]
+fn pi_accepts_clean_multi_turn_and_retry_then_succeed_and_rejects_failures() {
+    let sid = "550e8400-e29b-41d4-a716-446655440000";
+    let ok_multi = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"tool_execution_end\",\"toolCallId\":\"call_1\",\"toolName\":\"read\",\"result\":{\"content\":\"a\"},\"isError\":false,\"durationMs\":6}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"toolUse\"}}\n"
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"tool_execution_end\",\"toolCallId\":\"call_2\",\"toolName\":\"edit\",\"result\":{\"ok\":true},\"isError\":false,\"durationMs\":4}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\"}}\n"
+        + "{\"type\":\"agent_end\",\"willRetry\":false}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let s = parse(&ok_multi).unwrap();
+    assert_eq!((s.session_id.as_str(), s.events, s.tools), (sid, 9, 2));
+
+    let retry_ok = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"error\"}}\n"
+        + "{\"type\":\"agent_end\",\"willRetry\":true}\n"
+        + "{\"type\":\"auto_retry_start\"}\n"
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\"}}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"auto_retry_end\",\"success\":true}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let s2 = parse(&retry_ok).unwrap();
+    assert_eq!((s2.session_id.as_str(), s2.events, s2.tools), (sid, 10, 0));
+
+    let stop_err = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"error\"}}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let stop_len = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"length\"}}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let settled_aborted = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\"}}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":true}\n";
+    let changed_sid = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + &pi_session("660e8400-e29b-41d4-a716-446655440001")
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\"}}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let retry_fail = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\"}}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"auto_retry_end\",\"success\":false}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let error_ev = pi_session(sid)
+        + "{\"type\":\"error\",\"message\":\"boom\"}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+    let stale_turn_stop = pi_session(sid)
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\"}}\n"
+        + "{\"type\":\"turn_start\"}\n"
+        + "{\"type\":\"agent_end\"}\n"
+        + "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+
+    for bad in [
+        stop_err,
+        stop_len,
+        settled_aborted,
+        changed_sid,
+        retry_fail,
+        error_ev,
+        stale_turn_stop,
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn pi_observed_session_ids_and_tool_events() {
+    let sid1 = "550e8400-e29b-41d4-a716-446655440000";
+    let sid2 = "660e8400-e29b-41d4-a716-446655440001";
+    let stream = pi_session(sid1) + "{\"type\":\"turn_start\"}\n" + &pi_session(sid1);
+    assert_eq!(
+        observed_session_ids(stream.as_bytes(), 2).unwrap(),
+        vec![sid1.to_string()]
+    );
+    let two = pi_session(sid1) + &pi_session(sid2);
+    assert_eq!(
+        observed_session_ids(two.as_bytes(), 1).unwrap_err(),
+        "too many valid session IDs"
+    );
+
+    let t1 = br#"{"type":"tool_execution_end","toolCallId":"call_1","toolName":"re ad\u001b","result":{"a":1},"isError":false,"durationMs":6,"timestamp":1795755704040}"#;
+    let t1_same = br#"{"type":"tool_execution_end","toolCallId":"call_2","toolName":"re ad\u001b","result":{"a":1},"isError":false,"durationMs":9}"#;
+    let t1_diff_result = br#"{"type":"tool_execution_end","toolCallId":"call_3","toolName":"re ad\u001b","result":{"a":2},"isError":false,"durationMs":6}"#;
+    let t1_diff_err = br#"{"type":"tool_execution_end","toolCallId":"call_4","toolName":"re ad\u001b","result":{"a":1},"isError":true,"durationMs":6}"#;
+    let t_no_result = br#"{"type":"tool_execution_end","toolCallId":"call_5","toolName":"bash"}"#;
+
+    let ev1 = tool_event(t1).unwrap();
+    assert_eq!(ev1.name, "re?ad?");
+    assert_eq!(ev1.target, None);
+    assert_eq!(ev1.at_unix, Some(1795755704));
+    assert!(ev1.fingerprint.is_some());
+    assert_eq!(ev1.fingerprint, tool_event(t1_same).unwrap().fingerprint);
+    assert_ne!(
+        ev1.fingerprint,
+        tool_event(t1_diff_result).unwrap().fingerprint
+    );
+    assert_ne!(
+        ev1.fingerprint,
+        tool_event(t1_diff_err).unwrap().fingerprint
+    );
+    assert_eq!(tool_event(t_no_result).unwrap().fingerprint, None);
+}

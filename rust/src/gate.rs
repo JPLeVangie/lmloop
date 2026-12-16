@@ -159,6 +159,15 @@ impl Drop for SignalScope {
     }
 }
 
+/// The spawning thread must monitor until exit. Never use for the detached web worker.
+pub(crate) fn bind_to_parent(command: &mut Command) {
+    let owner_pid = std::process::id() as libc::pid_t;
+    // SAFETY: only async-signal-safe syscalls; compare against the PID captured before fork.
+    unsafe {
+        command.pre_exec(move || arm_parent_death(owner_pid));
+    }
+}
+
 fn arm_parent_death(expected: libc::pid_t) -> io::Result<()> {
     // SAFETY: no pointers or allocation; valid in a pre_exec hook.
     unsafe {
@@ -257,15 +266,8 @@ pub fn run_monitored(
         return done(record);
     };
     let started = Instant::now();
-    let owner_pid = std::process::id() as libc::pid_t;
     let mut command = Command::new(program);
-    // SAFETY: the hook only makes async-signal-safe Linux syscalls and checks
-    // the PID captured BEFORE fork, not a possibly already-reparented getppid().
-    // PDEATHSIG tracks the spawning thread: this thread monitors until exit.
-    // Do not apply this hook to the deliberately detached web worker.
-    unsafe {
-        command.pre_exec(move || arm_parent_death(owner_pid));
-    }
+    bind_to_parent(&mut command);
     let spawned = command
         .args(args)
         .current_dir(cwd)

@@ -104,6 +104,10 @@ struct RunnerArgs {
 enum RunnerCmd {
     /// Pinned one-endpoint HTTP-over-Unix-socket bridge with optional SSE progress beacon.
     Bridge(crate::runner::bridge::BridgeArgs),
+    /// Sandbox-side 127.0.0.1:PORT -> Unix socket TCP relay with optional worker command.
+    Relay(crate::runner::relay::RelayArgs),
+    /// Pinned worker launcher (Pi default or OpenCode).
+    Launch(crate::runner::launcher::LaunchArgs),
 }
 
 #[derive(Args)]
@@ -325,6 +329,14 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
                     Ok(EXIT_ERROR)
                 }
             },
+            RunnerCmd::Relay(a) => match crate::runner::relay::run(a) {
+                Ok(code) => Ok(code),
+                Err(m) => {
+                    eprintln!("lmloop: {m}");
+                    Ok(EXIT_ERROR)
+                }
+            },
+            RunnerCmd::Launch(a) => Ok(crate::runner::launcher::run(a)),
         },
     }
 }

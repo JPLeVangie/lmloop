@@ -1,0 +1,790 @@
+//! Real-bwrap sandbox integration tests for `lmloop runner launch`.
+
+use lmloop::protocol::{observed_session_ids, parse};
+use lmloop::runner::launcher::{hash_dir_tree, hash_file};
+use serde_json::{Value, json};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lmloop");
+const VAULT_SECRET: &str = "test-vault-secret-999";
+const OPENCODE_POLICY: &str = include_str!("../src/runner/opencode_policy.json");
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("{prefix}.{}.{nanos}.{seq}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&p).unwrap();
+        Self(fs::canonicalize(&p).unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_node() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("node");
+        if cand.is_file() {
+            return fs::canonicalize(&cand).ok();
+        }
+    }
+    None
+}
+
+fn mkdir_700(path: &Path) {
+    DirBuilder::new().mode(0o700).create(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn write_mode(path: &Path, content: &[u8], mode: u32) {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(mode)
+        .open(path)
+        .unwrap()
+        .write_all(content)
+        .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn init_git_repo(dir: &Path) {
+    mkdir_700(dir);
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    write_mode(&dir.join("hello.txt"), b"hello from repo\n", 0o600);
+    run_git(&["add", "hello.txt"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+    // Ensure .git tree is private 0700/0600 regardless of caller umask.
+    let status = Command::new("chmod")
+        .args(["-R", "go-rwx"])
+        .arg(dir.join(".git"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[derive(Clone)]
+struct CapturedRequest {
+    auth: Option<String>,
+    body: Value,
+}
+
+type HandlerFn = Arc<dyn Fn(usize, &Value) -> Vec<u8> + Send + Sync>;
+
+struct MockUpstream {
+    port: u16,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MockUpstream {
+    fn start(handler: HandlerFn) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let reqs_clone = Arc::clone(&requests);
+        let stop_clone = Arc::clone(&stop);
+
+        thread::spawn(move || {
+            let mut idx = 0usize;
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let mut raw = Vec::new();
+                        let mut auth = None;
+                        let mut body_bytes = Vec::new();
+                        let mut got_headers = false;
+                        loop {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                got_headers = true;
+                                let head = String::from_utf8_lossy(&raw[..pos]);
+                                let mut cl = 0usize;
+                                for line in head.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        let kl = k.trim().to_ascii_lowercase();
+                                        if kl == "content-length" {
+                                            cl = v.trim().parse().unwrap_or(0);
+                                        } else if kl == "authorization" {
+                                            auth = Some(v.trim().to_string());
+                                        }
+                                    }
+                                }
+                                while raw.len() < pos + 4 + cl {
+                                    let m = stream.read(&mut buf).unwrap_or(0);
+                                    if m == 0 {
+                                        break;
+                                    }
+                                    raw.extend_from_slice(&buf[..m]);
+                                }
+                                let end = (pos + 4 + cl).min(raw.len());
+                                body_bytes = raw[pos + 4..end].to_vec();
+                                break;
+                            }
+                        }
+                        if !got_headers {
+                            continue;
+                        }
+
+                        let body: Value =
+                            serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                        reqs_clone.lock().unwrap().push(CapturedRequest {
+                            auth,
+                            body: body.clone(),
+                        });
+                        let sse = handler(idx, &body);
+                        idx += 1;
+
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sse.len()
+                        );
+                        let _ = stream.write_all(resp_head.as_bytes());
+                        let _ = stream.write_all(&sse);
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            requests,
+            stop,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1/chat/completions", self.port)
+    }
+}
+
+impl Drop for MockUpstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn sse_text_response(text: &str) -> Vec<u8> {
+    let c1 = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1700000000u64,
+        "model": "agent-local",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]
+    });
+    let c2 = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1700000000u64,
+        "model": "agent-local",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+    });
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n").into_bytes()
+}
+
+fn sse_tool_call_response(call_id: &str, name: &str, args_json: &str) -> Vec<u8> {
+    let c1 = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1700000000u64,
+        "model": "agent-local",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "index": 0,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": ""}
+                }]
+            },
+            "finish_reason": null
+        }]
+    });
+    let c2 = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1700000000u64,
+        "model": "agent-local",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": args_json}
+                }]
+            },
+            "finish_reason": null
+        }]
+    });
+    let c3 = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1700000000u64,
+        "model": "agent-local",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    });
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n").into_bytes()
+}
+
+struct SandboxFixture {
+    _tmp: TempDir,
+    repo: PathBuf,
+    proj_dir: PathBuf,
+    progress_file: PathBuf,
+    plan_dir: PathBuf,
+    vault_env: PathBuf,
+    config_path: PathBuf,
+    node: PathBuf,
+}
+
+impl SandboxFixture {
+    fn new(name: &str) -> Self {
+        let node = find_node().expect("node executable must be on PATH");
+        let tmp = TempDir::new(name);
+        let root = tmp.path();
+
+        let base = root.join("base");
+        init_git_repo(&base);
+
+        let wt_root = root.join("wt_root");
+        mkdir_700(&wt_root);
+
+        let repo = wt_root.join("run1");
+        let wt_out = Command::new("git")
+            .args(["worktree", "add", "-q"])
+            .arg(&repo)
+            .args(["-b", "run1"])
+            .current_dir(&base)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            wt_out.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(repo.join(".git"), fs::Permissions::from_mode(0o600)).unwrap();
+        let chmod_base = Command::new("chmod")
+            .args(["-R", "go-rwx"])
+            .arg(base.join(".git"))
+            .status()
+            .unwrap();
+        assert!(chmod_base.success());
+
+        let proj_dir = root.join("proj");
+        mkdir_700(&proj_dir);
+        write_mode(
+            &proj_dir.join("approved_base"),
+            format!("{}\n", base.display()).as_bytes(),
+            0o600,
+        );
+        write_mode(
+            &proj_dir.join("approved_wt_root"),
+            format!("{}\n", wt_root.display()).as_bytes(),
+            0o600,
+        );
+
+        let prog_dir = root.join("prog");
+        mkdir_700(&prog_dir);
+        let progress_file = prog_dir.join("progress.jsonl");
+        write_mode(&progress_file, b"", 0o600);
+
+        let plan_dir = root.join("plan");
+        mkdir_700(&plan_dir);
+
+        let vault_env = root.join("vault_env");
+        let vault_script = format!("#!/bin/sh\necho \"NINE_ROUTER_API_KEY={VAULT_SECRET}\"\n");
+        write_mode(&vault_env, vault_script.as_bytes(), 0o700);
+
+        let config_path = root.join("runner.json");
+
+        Self {
+            _tmp: tmp,
+            repo,
+            proj_dir,
+            progress_file,
+            plan_dir,
+            vault_env,
+            config_path,
+            node,
+        }
+    }
+
+    fn write_pi_models(&self) -> String {
+        let models = json!({
+            "providers": {
+                "9router": {
+                    "baseUrl": "http://127.0.0.1:18080/v1",
+                    "api": "openai-completions",
+                    "apiKey": "synthetic",
+                    "models": [{"id": "agent-local", "input": ["text"]}]
+                }
+            }
+        });
+        let p = self.proj_dir.join("pi-models.json");
+        write_mode(&p, models.to_string().as_bytes(), 0o600);
+        hash_file(&p).unwrap()
+    }
+
+    fn write_pi_config(&self, upstream_url: &str, pi_bundle: &Path, pi_package_json: &Path) {
+        let pi_models_sha = self.write_pi_models();
+        let cfg = json!({
+            "node": self.node,
+            "upstream": upstream_url,
+            "model": "agent-local",
+            "vault_env": self.vault_env,
+            "vault_profile": "default",
+            "pi_bundle": pi_bundle,
+            "pi_package_json": pi_package_json,
+            "sha256": {
+                "node": hash_file(&self.node).unwrap(),
+                "vault_env": hash_file(&self.vault_env).unwrap(),
+                "pi_bundle": hash_dir_tree(pi_bundle).unwrap(),
+                "pi_package_json": hash_file(pi_package_json).unwrap(),
+                "pi_models": pi_models_sha,
+            }
+        });
+        write_mode(&self.config_path, cfg.to_string().as_bytes(), 0o600);
+    }
+
+    fn launch(&self, cwd: &Path, extra_args: &[&str], prompt: &str) -> Output {
+        Command::new(BIN)
+            .args([
+                "runner",
+                "launch",
+                "--config",
+                self.config_path.to_str().unwrap(),
+                "--project-dir",
+                self.proj_dir.to_str().unwrap(),
+                "--progress-file",
+                self.progress_file.to_str().unwrap(),
+            ])
+            .args(extra_args)
+            .arg(prompt)
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    }
+}
+
+fn create_mock_pi_bundle(root: &Path) -> (PathBuf, PathBuf) {
+    let bundle = root.join("pi_bundle");
+    mkdir_700(&bundle);
+    let cli_js = r#"
+const fs = require('fs');
+const assert = require('assert');
+
+(async () => {
+  const args = process.argv.slice(2);
+  const prompt = args[args.length - 1];
+  const cfg = JSON.parse(prompt);
+
+  assert.strictEqual(process.env.PI_OFFLINE, '1', 'PI_OFFLINE');
+  for (const flag of ['-na', '--no-extensions', '--no-skills', '--no-mcp', '--no-session', '--tools']) {
+    assert(args.includes(flag), 'missing flag ' + flag);
+  }
+  assert(!('NINE_ROUTER_API_KEY' in process.env), 'NINE_ROUTER_API_KEY leaked');
+
+  let gitRo = false;
+  try {
+    fs.writeFileSync('/work/site/.git/pwn', 'x');
+  } catch (_) {
+    gitRo = true;
+  }
+  assert(gitRo, '/work/site/.git must be read-only');
+
+  const modelsText = fs.readFileSync('/sbcfg/pi-agent/models.json', 'utf8');
+  assert(modelsText.includes('agent-local'), 'models.json readable');
+  let modelsRo = false;
+  try {
+    fs.appendFileSync('/sbcfg/pi-agent/models.json', 'x');
+  } catch (_) {
+    modelsRo = true;
+  }
+  assert(modelsRo, 'models.json must be read-only');
+
+  assert.strictEqual(process.env.HOME, '/sbhome', 'sandbox HOME must be /sbhome');
+  assert(!fs.existsSync(cfg.host_home + '/.local'), 'host HOME/.local must not be visible');
+  assert(!fs.existsSync(cfg.host_home + '/.config'), 'host HOME/.config must not be visible');
+
+  fs.writeFileSync('/work/site/probe.txt', 'probe-ok\n');
+  fs.writeFileSync(cfg.plan_file, 'plan-ok\n');
+
+  const resp = await fetch('http://127.0.0.1:18080/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'agent-local',
+      tools: [{ name: 'read' }],
+      messages: [{ role: 'user', content: 'ping' }],
+      stream: true
+    })
+  });
+  assert.strictEqual(resp.status, 200, 'bridge status ' + resp.status);
+  await resp.text();
+
+  console.log(JSON.stringify({ type: 'session', id: 'pi-fixture-1' }));
+  console.log(JSON.stringify({ type: 'turn_start' }));
+  console.log(JSON.stringify({ type: 'turn_end', message: { stopReason: 'stop' } }));
+  console.log(JSON.stringify({ type: 'agent_end', willRetry: false }));
+  console.log(JSON.stringify({ type: 'agent_settled', aborted: false }));
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"#;
+    write_mode(&bundle.join("cli.js"), cli_js.as_bytes(), 0o644);
+    write_mode(&bundle.join("chunk.js"), b"export const v = 1;\n", 0o644);
+
+    let pkg = root.join("package.json");
+    write_mode(&pkg, b"{\"name\":\"mock-pi\"}\n", 0o600);
+    (bundle, pkg)
+}
+
+#[test]
+fn pi_sandbox_isolation_and_bridge_roundtrip() {
+    let fx = SandboxFixture::new("lmloop-pi-sbx");
+    let upstream = MockUpstream::start(Arc::new(|_, _| sse_text_response("ok")));
+    let (bundle, pkg) = create_mock_pi_bundle(fx._tmp.path());
+    fx.write_pi_config(&upstream.url(), &bundle, &pkg);
+
+    let plan_file = fx.plan_dir.join("plan.md");
+    write_mode(&plan_file, b"initial\n", 0o600);
+    let host_home = std::env::var("HOME").unwrap_or_else(|_| "/home/pierce".into());
+    let prompt = json!({
+        "host_home": host_home,
+        "plan_file": plan_file,
+    })
+    .to_string();
+
+    let out = fx.launch(
+        &fx.repo,
+        &["--plan-file", plan_file.to_str().unwrap()],
+        &prompt,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={stderr}\nstdout={stdout}"
+    );
+
+    let reqs = upstream.requests.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "unexpected reqs: {:?}",
+        reqs.iter().map(|r| (&r.auth, &r.body)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reqs[0].auth.as_deref(),
+        Some("Bearer test-vault-secret-999")
+    );
+    assert_eq!(reqs[0].body["model"], "agent-local");
+
+    assert_eq!(fs::read_to_string(&fx.progress_file).unwrap(), "model\n");
+    let bridge_log = PathBuf::from(format!("{}.bridge.log", fx.progress_file.display()));
+    let log_text = fs::read_to_string(&bridge_log).unwrap();
+    assert!(!log_text.trim().is_empty());
+    let first_log: Value = serde_json::from_str(log_text.lines().next().unwrap()).unwrap();
+    assert_eq!(first_log["status"], 200);
+
+    assert_eq!(
+        fs::read_to_string(fx.repo.join("probe.txt")).unwrap(),
+        "probe-ok\n"
+    );
+    assert_eq!(fs::read_to_string(&plan_file).unwrap(), "plan-ok\n");
+    assert!(!fx.repo.join(".git/pwn").exists());
+
+    let summary = parse(&stdout).expect("protocol::parse should accept mock Pi stream");
+    assert_eq!(summary.session_id, "pi-fixture-1");
+}
+
+#[test]
+fn opencode_sandbox_end_to_end_and_policy_enforcement() {
+    let fx = SandboxFixture::new("lmloop-oc-sbx");
+    let upstream = MockUpstream::start(Arc::new(|_, _| sse_text_response("ok")));
+
+    let oc_cfg_path = fx.proj_dir.join("opencode.jsonc");
+    write_mode(&oc_cfg_path, OPENCODE_POLICY.as_bytes(), 0o600);
+
+    let mock_oc = fx._tmp.path().join("opencode");
+    let oc_script = r#"#!/bin/sh
+exec /opt/node-bin/node -e '
+const fs = require("fs");
+const assert = require("assert");
+(async () => {
+  assert.strictEqual(process.env.NINEROUTER_API_KEY, "synthetic");
+  assert.strictEqual(process.env.OPENCODE_DISABLE_MODELS_FETCH, "1");
+  const cfgPath = "/sbhome/.config/opencode/opencode.jsonc";
+  const txt = fs.readFileSync(cfgPath, "utf8");
+  assert(txt.includes("agent-local"));
+  let ro = false;
+  try { fs.appendFileSync(cfgPath, "x"); } catch (_) { ro = true; }
+  assert(ro, "opencode.jsonc must be read-only");
+  const resp = await fetch("http://127.0.0.1:18080/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "agent-local",
+      tools: [{ name: "read" }],
+      messages: [{ role: "user", content: "ping" }],
+      stream: true
+    })
+  });
+  assert.strictEqual(resp.status, 200);
+  await resp.text();
+  console.log(JSON.stringify({ type: "step_start", sessionID: "oc-fixture-1" }));
+  console.log(JSON.stringify({ type: "step_finish", sessionID: "oc-fixture-1", part: { reason: "stop" } }));
+})().catch((e) => { console.error(e); process.exit(1); });
+'
+"#;
+    write_mode(&mock_oc, oc_script.as_bytes(), 0o700);
+
+    let write_oc_cfg = |oc_sha: &str| {
+        let cfg = json!({
+            "harness": "opencode",
+            "opencode": mock_oc,
+            "node": fx.node,
+            "upstream": upstream.url(),
+            "model": "agent-local",
+            "vault_env": fx.vault_env,
+            "vault_profile": "default",
+            "sha256": {
+                "opencode": hash_file(&mock_oc).unwrap(),
+                "node": hash_file(&fx.node).unwrap(),
+                "vault_env": hash_file(&fx.vault_env).unwrap(),
+                "opencode_config": oc_sha,
+            }
+        });
+        write_mode(&fx.config_path, cfg.to_string().as_bytes(), 0o600);
+    };
+
+    write_oc_cfg(&hash_file(&oc_cfg_path).unwrap());
+
+    let out = fx.launch(&fx.repo, &[], "run opencode");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={stderr}\nstdout={stdout}"
+    );
+    assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+    assert_eq!(parse(&stdout).unwrap().session_id, "oc-fixture-1");
+
+    // Mutate opencode.jsonc AND update its sha256 in runner.json -> policy mismatch must exit 76.
+    let mut mutated: Value = serde_json::from_str(OPENCODE_POLICY).unwrap();
+    mutated["snapshots"] = Value::Bool(true);
+    write_mode(&oc_cfg_path, mutated.to_string().as_bytes(), 0o600);
+    write_oc_cfg(&hash_file(&oc_cfg_path).unwrap());
+
+    let bad_out = fx.launch(&fx.repo, &[], "run opencode");
+    assert_eq!(bad_out.status.code(), Some(76));
+}
+
+#[test]
+fn launcher_rejects_tampered_pins_and_bad_paths() {
+    let fx = SandboxFixture::new("lmloop-tamper");
+    let dummy_node = fx._tmp.path().join("dummy_node");
+    write_mode(&dummy_node, b"#!/bin/sh\nexit 0\n", 0o700);
+    let mut fx = fx;
+    fx.node = dummy_node;
+    let (bundle, pkg) = create_mock_pi_bundle(fx._tmp.path());
+    fx.write_pi_config("http://127.0.0.1:18080/v1/chat/completions", &bundle, &pkg);
+
+    // 1. Tamper secondary file inside pi_bundle while leaving cli.js untouched.
+    write_mode(&bundle.join("chunk.js"), b"export const v = 2;\n", 0o644);
+    let out = fx.launch(&fx.repo, &[], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("sha256 mismatch for pi_bundle"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Restore valid pi_bundle hash.
+    fx.write_pi_config("http://127.0.0.1:18080/v1/chat/completions", &bundle, &pkg);
+
+    // 2. Unapproved git repo.
+    let rogue_repo = fx._tmp.path().join("rogue_repo");
+    init_git_repo(&rogue_repo);
+    let out = fx.launch(&rogue_repo, &[], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checkout guard rejected"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. --plan-file inside repo.
+    let bad_plan = fx.repo.join("plan.md");
+    let out = fx.launch(&fx.repo, &["--plan-file", bad_plan.to_str().unwrap()], "hi");
+    assert_eq!(out.status.code(), Some(76));
+
+    // 4. --findings-file without --plan-file.
+    let findings = fx.plan_dir.join("findings.md");
+    let out = fx.launch(
+        &fx.repo,
+        &["--findings-file", findings.to_str().unwrap()],
+        "hi",
+    );
+    assert_eq!(out.status.code(), Some(76));
+}
+
+#[test]
+fn real_pi_cli_end_to_end_inside_bwrap() {
+    let Some(node) = find_node() else {
+        eprintln!("skipping real_pi_cli_end_to_end_inside_bwrap: node not found");
+        return;
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let Some(pi_root) =
+        home.map(|h| h.join(".local/lib/node_modules/@earendil-works/pi-coding-agent"))
+    else {
+        return;
+    };
+    let pi_bundle = pi_root.join("dist/bundle");
+    let pi_pkg = pi_root.join("package.json");
+    if !pi_bundle.join("cli.js").is_file() || !pi_pkg.is_file() {
+        eprintln!("skipping real_pi_cli_end_to_end_inside_bwrap: real Pi not installed");
+        return;
+    }
+
+    let fx = SandboxFixture::new("lmloop-real-pi");
+    assert_eq!(fx.node, node);
+
+    let upstream = MockUpstream::start(Arc::new(|idx, body| match idx {
+        0 => sse_tool_call_response("call_read_1", "read", r#"{"path":"hello.txt"}"#),
+        1 => {
+            thread::sleep(Duration::from_millis(1100));
+            let msgs = body["messages"].to_string();
+            assert!(
+                msgs.contains("hello from repo"),
+                "expected read tool result in req 2, got: {msgs}"
+            );
+            let cmd = json!({
+                "command": "test ! -d /home/pierce && test ! -e /sbhome/.pi && touch /work/site/.git/fail 2>/dev/null && echo LEAK || echo SANDBOX_OK"
+            })
+            .to_string();
+            sse_tool_call_response("call_bash_2", "bash", &cmd)
+        }
+        2 => {
+            thread::sleep(Duration::from_millis(1100));
+            let last_msg = body["messages"]
+                .as_array()
+                .and_then(|a| a.last())
+                .expect("expected tool result message in req 3");
+            let content = last_msg["content"].as_str().unwrap_or("");
+            assert!(
+                content.contains("SANDBOX_OK") && !content.contains("LEAK"),
+                "expected SANDBOX_OK without LEAK in req 3 tool result, got: {last_msg}"
+            );
+            sse_text_response("Done verifying sandbox.")
+        }
+        other => panic!("unexpected upstream request #{other}: {body}"),
+    }));
+
+    fx.write_pi_config(&upstream.url(), &pi_bundle, &pi_pkg);
+
+    let out = fx.launch(
+        &fx.repo,
+        &[],
+        "Read hello.txt, then run the sandbox check command via bash, then summarize.",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={stderr}\nstdout={stdout}"
+    );
+
+    let reqs = upstream.requests.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "expected 3 upstream turns, got {}",
+        reqs.len()
+    );
+    for (i, r) in reqs.iter().enumerate() {
+        assert_eq!(
+            r.auth.as_deref(),
+            Some("Bearer test-vault-secret-999"),
+            "req {i} auth"
+        );
+        assert_eq!(r.body["model"], "agent-local", "req {i} model");
+    }
+
+    let summary = parse(&stdout).expect("protocol::parse must accept real Pi JSONL output");
+    assert_eq!(summary.tools, 2, "expected 2 tool calls, got {summary:?}");
+    assert!(!summary.session_id.is_empty());
+
+    let observed = observed_session_ids(stdout.as_bytes(), 8).unwrap();
+    assert_eq!(observed, vec![summary.session_id.clone()]);
+
+    let prog = fs::read_to_string(&fx.progress_file).unwrap();
+    assert_eq!(prog.lines().count(), 3, "progress.jsonl={prog:?}");
+}
