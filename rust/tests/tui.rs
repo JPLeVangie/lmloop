@@ -1,6 +1,9 @@
 //! Operator console: fixed-size buffer renders, key-driven behaviour against a
 //! real fixture run, and a PTY run of the real binary.
 
+mod common;
+
+use common::{git_in, init_git, scratch_dir, write_private};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lmloop::tui::{App, Scope, draw};
 use ratatui::Terminal;
@@ -16,20 +19,11 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let base = std::env::var_os("LMLOOP_TEST_TMP")
-            .map_or_else(|| PathBuf::from("/tmp/opencode"), PathBuf::from);
-        let dir = base.join(format!("lmloop-tui-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch_dir("tui", name);
         fs::create_dir_all(dir.join("repo")).unwrap();
         fs::create_dir_all(dir.join("state")).unwrap();
         let s = Self(dir);
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@example.com"],
-        ] {
-            s.git(args);
-        }
+        init_git(&s.0.join("repo"));
         fs::write(s.0.join("repo/README"), "base\n").unwrap();
         s.git(&["add", "-A"]);
         s.git(&["commit", "-q", "-m", "base"]);
@@ -37,14 +31,7 @@ impl Scratch {
     }
 
     fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(self.0.join("repo"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}");
+        git_in(&self.0.join("repo"), args);
     }
 
     fn state(&self) -> PathBuf {
@@ -108,12 +95,6 @@ impl Scratch {
             .unwrap();
         assert_eq!(out.status.code(), Some(12), "{out:?}");
     }
-}
-
-/// The TUI only loads owner-only (0600) manifests.
-fn write_private(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 impl Drop for Scratch {

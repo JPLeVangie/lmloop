@@ -2,27 +2,23 @@
 //! unless explicitly told to, never touches the real index, and refuses
 //! anything it cannot prove is exactly the tree it hashed.
 
+mod common;
+
+use common::{git_in, init_git, mkdir_private, scratch_dir};
 use lmloop::git::Repo;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let base = std::env::var_os("LMLOOP_TEST_TMP")
-            .map_or_else(|| PathBuf::from("/tmp/opencode"), PathBuf::from);
-        let dir = base.join(format!("lmloop-git-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch_dir("git", name);
         fs::create_dir_all(dir.join("repo")).unwrap();
-        fs::create_dir_all(dir.join("scratch")).unwrap();
-        fs::set_permissions(dir.join("scratch"), PermissionsExt::from_mode(0o700)).unwrap();
+        mkdir_private(&dir.join("scratch"));
         let s = Self(dir);
-        s.git(&["init", "-q", "-b", "main"]);
-        s.git(&["config", "user.name", "t"]);
-        s.git(&["config", "user.email", "t@example.com"]);
+        init_git(&s.repo());
         s.write("src/a.txt", "one\n");
         s.write("other/b.txt", "two\n");
         s.git(&["add", "-A"]);
@@ -64,22 +60,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn git_in(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 fn kind<T>(r: lmloop::state::Result<T>) -> &'static str {

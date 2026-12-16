@@ -1,9 +1,12 @@
 //! Black-box tests: the real `lmloop` binary, real fixture processes, and
 //! competing OS processes, all in per-test scratch directories.
 
+mod common;
+
+use common::{lmloop_cmd, mkdir_private as mkdirs, scratch_dir, write_private};
 use serde_json::Value;
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -12,10 +15,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let base = std::env::var_os("LMLOOP_TEST_TMP")
-            .map_or_else(|| PathBuf::from("/tmp/opencode"), PathBuf::from);
-        let dir = base.join(format!("lmloop-it-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch_dir("it", name);
         // Explicit 0700: the binary refuses a group-writable state root, and
         // the inherited umask (e.g. 0002 in CI) would create one.
         mkdirs(&dir.join("state"));
@@ -34,12 +34,7 @@ impl Scratch {
         p.display().to_string()
     }
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_lmloop"));
-        c.env_remove("LMLOOP_RUST_STATE_ROOT")
-            .arg("--state-root")
-            .arg(self.state())
-            .current_dir(&self.0);
-        c
+        lmloop_cmd(&self.0, &self.state())
     }
     fn repo(&self) -> PathBuf {
         let r = self.0.join("repo");
@@ -53,19 +48,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn mkdirs(p: &Path) {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(p)
-        .unwrap();
-}
-
-fn write_private(p: &Path, body: &str) {
-    fs::write(p, body).unwrap();
-    fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn alive(pid: i32) -> bool {

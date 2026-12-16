@@ -1,5 +1,8 @@
 //! lm-1x4.8.7: worker plan validation, versioning and injection (real git, fake worker).
 
+mod common;
+
+use common::{git_in, init_git, lmloop_cmd, mkdir_private, scratch_dir};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -10,39 +13,20 @@ struct Env(PathBuf);
 
 impl Env {
     fn new(name: &str) -> Self {
-        let base = std::env::var_os("LMLOOP_TEST_TMP")
-            .map_or_else(|| PathBuf::from("/tmp/opencode"), PathBuf::from);
-        let d = base.join(format!("lmloop-plan-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        let d = scratch_dir("plan", name);
         for s in ["repo", "state"] {
             fs::create_dir_all(d.join(s)).unwrap();
         }
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(d.join("plans"))
-            .unwrap();
+        mkdir_private(&d.join("plans"));
         let e = Self(d);
-        for a in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@example.com"],
-        ] {
-            e.git(a);
-        }
+        init_git(&e.0.join("repo"));
         fs::write(e.0.join("repo/README"), "base\n").unwrap();
         e.git(&["add", "-A"]);
         e.git(&["commit", "-q", "-m", "base"]);
         e
     }
     fn git(&self, args: &[&str]) {
-        let o = Command::new("git")
-            .current_dir(self.0.join("repo"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "git {args:?}");
+        git_in(&self.0.join("repo"), args);
     }
     /// Worker `$1`=plan path (or absent), last arg=prompt. Task N saves its prompt to
     /// `prompt.N`, writes `src/N.txt`, then runs `act.N` (if any) with the plan path.
@@ -85,12 +69,8 @@ impl Env {
         p
     }
     fn lmloop(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_lmloop"))
-            .env_remove("LMLOOP_RUST_STATE_ROOT")
-            .arg("--state-root")
-            .arg(self.0.join("state"))
+        lmloop_cmd(&self.0, &self.0.join("state"))
             .args(args)
-            .current_dir(&self.0)
             .output()
             .unwrap()
     }
