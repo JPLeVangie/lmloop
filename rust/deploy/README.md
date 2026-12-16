@@ -43,11 +43,13 @@ release root, so a release is the whole tree, not just `rust/`.
 
 ## Add a project
 
-`deploy/new-project.sh ID "Label"` builds a project from this release's templates (sandbox policy,
-`project/gate.sh`, manifest and runner pins computed on the spot; nothing is copied from another
-project) under `~/lmloop/ID/`, creates an empty `site/` repo and registers it in
-`~/lmloop/registry.json`. Restart `lmloop-rust-web` afterwards. The objective is typed in the
-browser's New run dialog.
+`~/lmloop-rust/current/lmloop project new ID "Label"` builds a project from the templates built into
+the binary (sandbox policy, `project/gate.sh`, manifest and runner pins computed on the spot from
+`~/.config/lmloop-rust/runner.conf`; nothing is copied from another project) under `~/lmloop/ID/`,
+creates an empty `site/` repo and registers it in `~/lmloop/registry.json`. New projects run Pi;
+pass `--harness opencode` for OpenCode. Run it through `current` so the worker argv survives a
+release switch. Restart `lmloop-rust-web` afterwards. The objective is typed in the browser's New
+run dialog.
 
 Each run gets one worktree, `~/lmloop/ID/worktrees/RUN`. When a loop finishes its checklist the
 branch fast-forwards onto `site/main` and the worktree and branch are removed (`worktree_closed`

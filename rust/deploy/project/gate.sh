@@ -1,5 +1,5 @@
 #!/bin/sh
-# Built-in lmloop gate for an offline vanilla-JS app in app/. new-project.sh pins a copy per
+# Built-in lmloop gate for an offline vanilla-JS app in app/. `lmloop project new` pins a copy per
 # project with @NODE@ filled in. It checks only what exists, so a scaffold-only item passes;
 # tests run whenever app/test/*.test.mjs exist (the loop prompt asks for them).
 set -eu
