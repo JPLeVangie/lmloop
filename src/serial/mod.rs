@@ -1472,6 +1472,45 @@ fn check_worktree_bounds(
     Ok(())
 }
 
+/// The run's own copy of the runner config, which its saved worker argv points at.
+const RUNNER_SNAPSHOT: &str = "runner.json";
+
+/// `runner launch` rereads `--config` for every task, so copy it into the new run and point the
+/// saved argv at the copy: a later edit of the project's runner.json then never changes, or
+/// breaks the resume of, a run already started (lm-dqa). Other workers are left as they are.
+fn snapshot_runner_config(dir: &Path, policy: &mut Policy) -> Result<()> {
+    let argv = &mut policy.worker.argv;
+    if argv.get(1).map(String::as_str) != Some("runner")
+        || argv.get(2).map(String::as_str) != Some("launch")
+    {
+        return Ok(());
+    }
+    let Some(i) = argv.iter().position(|a| a == "--config") else {
+        return Ok(());
+    };
+    let Some(src) = argv.get(i + 1).map(PathBuf::from) else {
+        return Ok(());
+    };
+    // The launcher refuses configs over 16 KiB; one byte more keeps that refusal intact.
+    let mut bytes = Vec::new();
+    File::open(&src)
+        .and_then(|f| f.take(16 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(io_err(&src))?;
+    let dst = dir.join(RUNNER_SNAPSHOT);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&dst)
+        .map_err(io_err(&dst))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(io_err(&dst))?;
+    argv[i + 1] = dst.to_string_lossy().into_owned();
+    Ok(())
+}
+
 fn begin(
     store: &Store,
     run_id: &str,
@@ -1521,6 +1560,7 @@ fn begin(
     // ponytail: a later pre-save failure leaves the file and that run ID refuses; use a new ID.
     let mut policy = policy;
     allocate_progress(&mut policy, pinned_wt_root.as_deref(), run_id)?;
+    snapshot_runner_config(&dir, &mut policy)?;
     let plan_state = allocate_plan(store, &policy, pinned_wt_root.as_deref(), run_id)?;
     let log = match journal(&dir, run_id, false)? {
         Ok(l) => l,

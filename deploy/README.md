@@ -117,11 +117,16 @@ retrying. Nothing is merged or deployed.
 ## Worker sandbox
 
 The engine starts each session through `lmloop runner launch`, which checks
-every pinned digest in `cfg/runner.json`, then runs the agent under bubblewrap:
+every pinned digest in the run's copy of `cfg/runner.json`, then runs the agent
+under bubblewrap:
 private PID namespace (children that call `setsid()` included), no network
 except a relay to the host bridge, the worktree at `/work/site`, and the per-run
 plan directory at its exact host path. Progress and project-control directories
 stay outside the sandbox.
+
+A new run copies `cfg/runner.json` into its run directory as `runner.json`, and
+every task and resume of that run reads the copy. Editing the project's config
+affects new runs only. Runs started before this change still read the live file.
 
 Model route: worker → `lmloop runner relay` (in the sandbox) → Unix socket →
 `lmloop runner bridge` (host, one endpoint) → the upstream in `runner.json`. The

@@ -118,3 +118,37 @@ fn a_work_session_is_focused_on_the_first_unchecked_item_only() {
     let long = format!("- [ ] {}\n", "é".repeat(400));
     assert!(focus_block(Some(&long)).len() < FOCUS_RESERVE);
 }
+
+#[test]
+fn a_new_run_reads_its_own_runner_config_copy_not_the_live_one() {
+    let d = tmp("runner-snapshot");
+    let (live, run) = (d.join("runner.json.live"), d.join("run"));
+    fs::create_dir(&run).unwrap();
+    fs::write(&live, b"{\"v\":1}").unwrap();
+    let policy = |worker: &[&str]| -> Policy {
+        serde_json::from_value(json!({"manifest_version": 1, "repo": d,
+            "worker": {"argv": worker}, "gate": {"argv": ["/bin/true"]}}))
+        .unwrap()
+    };
+    let launch = [
+        "/bin/lmloop",
+        "runner",
+        "launch",
+        "--config",
+        live.to_str().unwrap(),
+    ];
+    let mut p = policy(&launch);
+    snapshot_runner_config(&run, &mut p).unwrap();
+    let copy = run.join(RUNNER_SNAPSHOT);
+    assert_eq!(p.worker.argv[4], copy.to_str().unwrap());
+    fs::write(&live, b"{\"v\":2}").unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"{\"v\":1}");
+    assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o777, 0o600);
+    // Never overwrites an existing copy; other workers keep their argv untouched.
+    assert!(snapshot_runner_config(&run, &mut policy(&launch)).is_err());
+    let other = ["/bin/w", "--config", live.to_str().unwrap()];
+    let mut q = policy(&other);
+    snapshot_runner_config(&run, &mut q).unwrap();
+    assert_eq!(q.worker.argv, other);
+    fs::remove_dir_all(&d).unwrap();
+}
