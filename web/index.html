@@ -17,20 +17,17 @@
 <body data-view="list">
 <a class="skip" href="#detail-title">Skip to run detail</a>
 
-<header class="top">
-  <div class="wrap top-row">
-    <div class="brand"><span class="dot" aria-hidden="true"></span>lmloop</div>
-    <p class="sync" id="sync" role="status" data-state="loading">Connecting…</p>
-    <button type="button" class="btn ghost small" id="refresh">Refresh</button>
-  </div>
-</header>
+<div class="toasts" id="toasts" aria-live="polite"></div>
 
-<div class="wrap shell">
+<div class="shell">
   <aside class="runs-pane" id="runs-pane" aria-labelledby="runs-h">
+    <div class="brand-row">
+      <h1 class="brand-h"><span class="brand"><span class="dot" aria-hidden="true"></span>lmloop</span></h1>
+      <p class="sync" id="sync" role="status" data-state="loading"></p>
+    </div>
     <button type="button" class="btn new-run" id="new-run" aria-haspopup="dialog">New run</button>
     <div class="sec-h">
       <h2 id="runs-h">Runs</h2>
-      <span class="note" id="runs-count"></span>
     </div>
     <div id="runs-state" class="state" role="status"></div>
     <ul class="runs" id="runs"></ul>
@@ -40,20 +37,30 @@
     <div id="detail-state" class="state" role="status"></div>
 
     <article id="detail" hidden aria-labelledby="detail-title">
-      <a class="back" href="#/" id="back">&larr; All runs</a>
+      <a class="back" href="#/">← All runs</a>
 
-      <!-- 1. Header -->
+      <!-- 1. Header: what it is, what it is doing, how far along -->
       <header class="mast">
         <div class="title-row">
           <h2 id="detail-title" tabindex="-1"></h2>
           <span id="d-phase"></span>
         </div>
         <p class="run-status" id="d-status"></p>
+        <div class="prog-row" id="d-prog-row" hidden>
+          <progress id="d-progress" max="1" value="0" aria-labelledby="d-progress-text"></progress>
+          <span class="prog-text" id="d-progress-text"></span>
+        </div>
         <details class="run-objective" id="d-objective" hidden><summary id="d-goal"></summary><p id="d-goal-rest"></p></details>
         <ul class="warns" id="d-warnings" hidden></ul>
       </header>
 
-      <!-- 2. Needs you (only when operator must act) -->
+      <!-- 2. Run controls, sticky under the header -->
+      <div class="acts-wrap control-bar" id="acts-wrap" hidden>
+        <div class="acts-bar" id="acts"></div>
+        <p class="busy" id="act-busy" hidden></p>
+      </div>
+
+      <!-- 3. Needs you (only when the operator must act) -->
       <section class="needs-card" id="needs-card" aria-labelledby="needs-h" hidden>
         <div class="sec-h"><h3 id="needs-h">Needs you</h3><span class="note" id="needs-meta"></span></div>
 
@@ -85,14 +92,13 @@
           <p class="alert" id="d-failure" hidden></p>
           <p class="alert amber" id="d-lost" hidden>The worker process exited mid-task. The workspace may hold uncommitted edits; nothing was discarded.</p>
           <p class="alert amber" id="d-paused" hidden>This run is paused and waiting for you to resume or stop it.</p>
-          <div class="acts-bar" id="needs-acts" hidden></div>
         </div>
       </section>
 
-      <!-- 3. Live activity (compact; above the checklist so "working" is visible first) -->
-      <section class="act-card sec" id="activity-card" aria-labelledby="act-h" hidden>
+      <!-- 4. Live activity -->
+      <section class="act-card" id="activity-card" aria-labelledby="act-h" hidden>
         <div class="act-card-head">
-          <span class="pulse" id="act-pulse" aria-hidden="true"></span>
+          <span class="pulse" aria-hidden="true"></span>
           <h3 class="act-headline" id="act-h"></h3>
           <span class="act-elapsed" id="act-elapsed"></span>
         </div>
@@ -101,42 +107,24 @@
         <p class="act-empty" id="act-empty" hidden></p>
       </section>
 
-      <!-- 4. Progress (checklist primary, fallback to tasks) -->
+      <!-- 5. Progress checklist -->
       <section class="sec" id="sec-progress" aria-labelledby="h-progress">
-        <div class="sec-h"><h3 id="h-progress">Progress</h3><span class="note" id="d-progress-text"></span></div>
-        <div class="prog-row" id="d-prog-row">
-          <progress id="d-progress" max="1" value="0" aria-labelledby="d-progress-text"></progress>
-        </div>
+        <div class="sec-h"><h3 id="h-progress">Progress</h3></div>
         <ol class="checklist" id="checklist" hidden></ol>
         <ol class="tasks" id="tasks-fallback" hidden></ol>
         <p class="empty" id="progress-empty" hidden>No checklist or task list for this run.</p>
       </section>
 
-      <!-- 5. Run controls (quiet row) -->
-      <div class="acts-wrap acts-quiet" id="acts-wrap" hidden>
-        <div class="acts-bar" id="acts">
-          <button type="button" class="btn ghost small" data-action="pause" hidden>Pause</button>
-          <button type="button" class="btn ghost small" data-action="stop" hidden>Stop</button>
-          <button type="button" class="btn risk small" data-action="stop_now" hidden>Stop now</button>
-          <button type="button" class="btn ghost small" data-action="resume" hidden>Resume</button>
-          <button type="button" class="btn ghost small" data-action="approve" hidden>Approve</button>
-          <button type="button" class="btn ghost small" data-action="request_changes" hidden>Request changes</button>
-        </div>
-        <p class="busy" id="act-busy" hidden></p>
-        <p class="flash ok" id="act-ok" role="status" hidden></p>
-        <p class="flash bad" id="act-err" role="alert" hidden></p>
-      </div>
-
-      <!-- 6. Everything else collapsed under Details -->
+      <!-- 6. Details, collapsed: sessions & commits, handoff, raw logs, engine events, facts -->
       <details class="drawer sec" id="drawer-details">
         <summary class="drawer-sum"><span>Details</span><span class="drawer-meta" id="details-tally"></span></summary>
         <div class="drawer-body drawers">
           <details class="drawer" id="drawer-sessions">
-            <summary class="drawer-sum"><span>Sessions &amp; commits</span><span class="drawer-meta" id="tasks-note"></span></summary>
-            <div class="drawer-body"><ol class="tasks" id="tasks"></ol><p class="empty" id="tasks-empty" hidden>No sessions recorded for this run.</p></div>
+            <summary class="drawer-sum"><span>Sessions & commits</span><span class="drawer-meta" id="tasks-note"></span></summary>
+            <div class="drawer-body"><ol class="tasks" id="tasks" hidden></ol><p class="empty" id="tasks-empty" hidden>No sessions recorded for this run.</p></div>
           </details>
           <details class="drawer" id="sec-handoff" hidden>
-            <summary class="drawer-sum"><span>Progress summary</span><span class="drawer-meta">Commits and findings</span></summary>
+            <summary class="drawer-sum"><span>Handoff</span><span class="drawer-meta">Commits and findings</span></summary>
             <pre class="handoff-body" id="d-handoff"></pre>
           </details>
           <details class="drawer" id="drawer-logs">
@@ -144,7 +132,7 @@
             <div class="drawer-body">
               <div class="logbar">
                 <div class="chips" id="log-chips" role="group" aria-label="Log files"></div>
-                <label class="bytes">Tail <select id="log-bytes"><option value="4096">4 KiB</option><option value="16384" selected>16 KiB</option><option value="65536">64 KiB</option></select></label>
+                <label class="bytes">Tail <select id="log-bytes" aria-label="Tail size"><option value="4096">4 KiB</option><option value="16384" selected>16 KiB</option><option value="65536">64 KiB</option></select></label>
                 <button type="button" class="btn ghost small" id="log-reload" aria-disabled="true">Reload</button>
               </div>
               <p class="empty" id="logs-empty" hidden>No logs recorded for this run.</p>
@@ -155,7 +143,7 @@
           <details class="drawer" id="drawer-events">
             <summary class="drawer-sum"><span>Engine events</span><span class="drawer-meta" id="events-tally">0 events</span></summary>
             <div class="drawer-body">
-              <div class="term"><div class="term-bar"><i></i><i></i><span id="events-label">events.jsonl</span></div><ol class="term-body" id="events" tabindex="0" aria-label="Engine events"></ol></div>
+              <div class="term"><div class="term-bar"><span id="events-label">events.jsonl</span></div><ol class="term-body" id="events" tabindex="0" aria-label="Engine events"></ol></div>
             </div>
           </details>
           <details class="drawer" id="drawer-tech">
@@ -168,13 +156,25 @@
   </main>
 </div>
 
+<div class="runbar" id="runbar" hidden>
+  <button type="button" class="runbar-strip" id="runbar-strip" aria-expanded="false" aria-controls="runbar-panel">
+    <span class="badge dot" id="runbar-dot" aria-hidden="true"></span>
+    <span class="runbar-text" id="runbar-text"></span>
+    <span class="runbar-count" id="runbar-count"></span>
+  </button>
+  <div class="runbar-panel" id="runbar-panel" hidden>
+    <div class="acts-bar" id="bar-acts"></div>
+    <a class="btn ghost small" id="bar-open" href="#/">Open run</a>
+  </div>
+</div>
+
 <dialog id="dlg" aria-labelledby="dlg-title" aria-describedby="dlg-reason">
   <h2 id="dlg-title"></h2>
   <p class="dlg-run" id="dlg-run"></p>
   <p id="dlg-reason" class="dlg-reason"></p>
   <div id="dlg-note-wrap" hidden>
     <label for="dlg-note" id="dlg-note-label">Note</label>
-    <textarea id="dlg-note" rows="4" autocomplete="off"></textarea>
+    <textarea id="dlg-note" rows="4" name="note" autocomplete="off"></textarea>
     <p class="count" id="dlg-count"></p>
   </div>
   <p class="flash bad" id="dlg-err" role="alert" hidden></p>
@@ -189,25 +189,25 @@
   <p id="ldlg-lede" class="dlg-reason"></p>
   <div id="ldlg-state" class="state" role="status"></div>
   <div id="ldlg-form" hidden>
-    <fieldset id="ldlg-opts"><legend>Approved checkout policy</legend><div id="ldlg-optlist"></div></fieldset>
+    <fieldset id="ldlg-opts"><legend>Project</legend><div id="ldlg-optlist"></div></fieldset>
     <div id="ldlg-objwrap">
       <label for="ldlg-obj">Objective</label>
-      <textarea id="ldlg-obj" rows="5" autocomplete="off" required aria-describedby="ldlg-count"></textarea>
-      <p class="count" id="ldlg-count"></p>
+      <textarea id="ldlg-obj" rows="5" name="objective" autocomplete="off" required aria-describedby="ldlg-count" placeholder="Describe the outcome you want…"></textarea>
+      <p class="count" id="ldlg-count" hidden></p>
     </div>
+    <details class="drawer" id="ldlg-more" hidden>
+      <summary class="drawer-sum"><span>More options</span></summary>
+      <div class="drawer-body"><dl class="facts" id="ldlg-facts"></dl></div>
+    </details>
     <div id="ldlg-offwrap" hidden>
       <h3 class="off-h" id="ldlg-off-h">Not available</h3>
       <ul class="offs" id="ldlg-off" aria-labelledby="ldlg-off-h"></ul>
     </div>
   </div>
-  <div id="ldlg-review" hidden>
-    <dl class="facts" id="ldlg-facts"></dl>
-  </div>
   <p class="flash bad" id="ldlg-err" role="alert" hidden></p>
   <div class="dlg-btns">
     <button type="button" class="btn ghost" id="ldlg-cancel">Cancel</button>
-    <button type="button" class="btn ghost" id="ldlg-back" hidden>Back</button>
-    <button type="button" class="btn" id="ldlg-primary" aria-disabled="true" hidden>Review</button>
+    <button type="button" class="btn" id="ldlg-primary" aria-disabled="true" hidden>Start run</button>
   </div>
 </dialog>
 

@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass, receiptLive, activityLine, collapseLines };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -151,7 +151,9 @@ test("invalid or missing run detail reads as no such run", async () => {
 });
 
 test("refresh recovers lock and timer after a render error", async () => {
-  const els = { "runs-count": { set textContent(_) { throw new Error("render boom"); } } };
+  // The old runs-count note was deleted in the design pass; the render error is
+  // now injected through the run list inside the same render path.
+  const els = { runs: { replaceChildren() { throw new Error("render boom"); } } };
   const t = load({}, { els, fetch: (url, _o, respond) => respond(url === "/api/runs" ? { runs: [] } : {}) });
   await t.settle();
   assert.equal(t.state.refreshing, false);
@@ -769,4 +771,42 @@ test("config limits: obeys non-default /api/config limits and does not enforce h
   barePlan.t.openConfirm("plan_edit", null);
   barePlan.els["dlg-note"].value = "a".repeat(2500);
   assert.equal(barePlan.t.dialogGap(), null);
+});
+
+/* ───── action receipts age out with the run (lm-0f0.1) ───── */
+test("receipts: a start receipt dies when the run moves on; a finished run shows none", () => {
+  const t = load({});
+  const now = 1_000_000;
+  const start = { kind: "ok", text: "Approval recorded.", at: now, phase: "awaiting_plan_approval" };
+  assert.equal(t.receiptLive(start, "awaiting_plan_approval", now + 1), true);
+  for (const phase of ["worker", "gate", "committing", "complete", "failed", "stopped", "interrupted"]) {
+    assert.equal(t.receiptLive(start, phase, now + 1), false, `receipt must not outlive its phase (${phase})`);
+  }
+  // a completed run never shows a start/approval receipt, whenever it was recorded
+  assert.equal(t.receiptLive({ kind: "ok", text: "Approval recorded.", at: now, phase: "complete" }, "complete", now), false);
+  assert.equal(t.receiptLive({ kind: "ok", text: "Stop requested.", at: now, phase: "stopped" }, "stopped", now), false);
+  // receipts age out on their own; errors stay until dismissed
+  assert.equal(t.receiptLive({ kind: "ok", text: "Stop requested.", at: now, phase: "worker" }, "worker", now + 2), true);
+  assert.equal(t.receiptLive({ kind: "ok", text: "Stop requested.", at: now, phase: "worker" }, "worker", now + 5), false);
+  assert.equal(t.receiptLive({ kind: "bad", text: "nope", at: now, phase: "worker" }, "worker", now + 99_999), true);
+  assert.equal(t.receiptLive({ kind: "bad", text: "nope", at: now, phase: "worker", dismissed: true }, "worker", now), false);
+  assert.equal(t.receiptLive(null, "worker", now), false);
+});
+
+test("activity lines: human verbs, plain fallbacks, collapsed repeats", () => {
+  const t = load({});
+  assert.equal(t.activityLine("read", "src/main.rs"), "Read src/main.rs");
+  assert.equal(t.activityLine("read", ""), "Read a file");
+  assert.equal(t.activityLine("bash", "ls -la"), "Ran ls -la");
+  assert.equal(t.activityLine("todowrite", "x"), "Updated checklist");
+  assert.equal(t.activityLine("webfetch", "https://a.example"), "Fetched https://a.example");
+  assert.equal(t.activityLine("sometool", "target"), "sometool target");
+  const c = t.collapseLines([
+    { tool: "read", target: "a", at_unix: 1 },
+    { tool: "read", target: "a", at_unix: 2 },
+    { tool: "bash", target: "x", at_unix: 3 },
+  ]);
+  assert.equal(c.length, 2);
+  assert.equal(c[0].n, 2);
+  assert.equal(c[1].n, 1);
 });

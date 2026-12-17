@@ -1,6 +1,6 @@
 // lmloop operator console (M3 shared vertical slice). No framework, no remote
 // assets. Every datum from the API is written with textContent / createTextNode
-// only; no HTML-string sink is used anywhere in this file. Fixture evidence only.
+// only; no HTML-string sink is used anywhere in this file.
 "use strict";
 
 const POLL_MS = 5000;
@@ -21,11 +21,12 @@ const state = {
   log: null, // { name, seq, loadedAt }
   logSeq: 0,
   inflight: new Map(), // `${run}:${action}` -> true
-  flashes: new Map(), // run -> { kind, text, at }
-  dlg: null, // { id, action, invoker, plan?, revision? }
+  flashes: new Map(), // run -> receipt { kind, text, at, phase, tag?, dismissed? }
+  dlg: null, // { id, action, invoker, view?, plan?, revision? }
   plan: new Map(), // `${run}:${revision}` -> { st, decision, error }; a key is never reused for a second decision POST
   auth: undefined, // undefined until /api/config answers; then "oidc" (edge) or null (standalone)
   limits: {}, // populated from /api/config `limits`
+  bar: { id: null, view: null, open: false }, // mobile current-run bar
   // New run. Filled from /api/launch-options; sending is the duplicate-submit guard and
   // locked blocks a retry whose first attempt may have created a run.
   launch: { enabled: false, max: 0, opts: [], unavail: [], dropped: 0, status: "idle", error: null, readOnly: false, sel: null, step: "form", sending: false, locked: false, done: false, invoker: null, seq: 0 },
@@ -196,20 +197,23 @@ function leaseText(l) {
   return "free";
 }
 const KIND = { serial_fixture: "Serial fixture run", serial_pilot: "Run", diagnostic_gate: "Diagnostic gate run", invalid: "Unreadable run" };
-// A graceful stop can wait a whole session; the badge says when it lands.
+// A graceful stop can wait a whole session; the chip says when it lands.
 const CONTROL_PENDING = { PAUSE: "Pausing after this session", STOP: "Stopping after this session", "STOP-NOW": "Stopping now" };
 
-/* ───── sync indicator ───── */
+/* ───── sync indicator (a dot; words live in the title and for assistive tech) ───── */
 function renderSync(mode) {
   const box = $("sync");
   if (!box._built) {
-    box.replaceChildren(el("span", "sync-dot"), el("span", "sync-msg"), el("span", "sync-time"));
+    box.replaceChildren(el("span", "sync-dot"), el("span", "vh"));
     box._built = true;
   }
   box.dataset.state = mode;
-  const [, msg, time] = box.children;
-  msg.textContent = mode === "live" ? "Live" : mode === "offline" ? "Offline · retrying" : "Connecting…";
-  time.textContent = state.lastGood ? `${mode === "offline" ? "stale since " : "updated "}${clock(state.lastGood)}` : "";
+  const msg =
+    mode === "live" ? `Live · updated ${clock(state.lastGood)}`
+    : mode === "offline" ? `Offline · retrying${state.lastGood ? `, stale since ${clock(state.lastGood)}` : ""}`
+    : "Connecting…";
+  box.children[1].textContent = msg;
+  box.title = msg;
   box.querySelector(".sync-dot").setAttribute("aria-hidden", "true");
 }
 
@@ -237,6 +241,7 @@ function route(userInitiated) {
     state.view = null;
     state.log = null;
     state.logSeq++;
+    toggleRunbar(false);
     $("detail").hidden = true;
     $("detail")._sig = null;
     if (id) setState("detail-state", "loading", `Loading run ${id}…`);
@@ -250,7 +255,7 @@ function route(userInitiated) {
   }
   if (!id && userInitiated) {
     const cur = document.querySelector('.run[aria-current="true"]');
-    (cur || $("runs").querySelector(".run") || $("refresh")).focus();
+    (cur || $("runs").querySelector(".run") || $("new-run")).focus();
   }
 }
 
@@ -347,7 +352,6 @@ function schedule() {
 function applyList(runs) {
   state.runs = runs;
   setState("runs-state", runs.length ? null : "empty", "No runs in this state root yet. Use New run to start one from an approved policy, or use the CLI.");
-  $("runs-count").textContent = runs.length ? `${runs.length} newest first${runs.length >= 100 ? " (capped at 100 in total; older runs, active or not, are not listed)" : ""}` : "";
   if (!state.autoPicked && !state.selected && runs.length && matchMedia("(min-width: 960px)").matches) {
     state.autoPicked = true;
     location.replace(`#/run/${enc(runs[0].run_id)}`);
@@ -355,6 +359,7 @@ function applyList(runs) {
     return;
   }
   renderRuns();
+  renderRunbar();
 }
 
 const ACTIVE_PHASES = new Set(["idle", "worker", "gate", "committing", "paused", "gate_running", "awaiting_plan_approval"]);
@@ -372,14 +377,23 @@ function runRow(r) {
   a.dataset.fk = r.run_id;
   if (r.run_id === state.selected) a.setAttribute("aria-current", "true");
   const head = el("span", "run-id", r.repo_label || r.run_id);
+  // The phase is a coloured dot; its name travels as visually-hidden text.
   const badges = el("span", "run-badges");
-  badges.append(phaseBadge(r));
+  const dot = el("span", `badge dot ${phaseClass(r.phase)}`.trim());
+  dot.setAttribute("title", phaseLabel(r.phase));
+  dot.append(el("span", "vh", phaseLabel(r.phase)));
+  badges.append(dot);
   if (r.owner_lost) badges.append(badge("worker gone", "lost"));
   const meta = el("span", "run-meta");
   if (r.kind && r.kind.startsWith("serial_")) meta.append(el("span", null, `${r.tasks_done}/${r.tasks_total} tasks`));
   else if (r.kind) meta.append(el("span", null, KIND[r.kind] || words(r.kind)));
   if (r.updated_at_unix) meta.append(el("span", null, ago(r.updated_at_unix)));
-  a.append(head, badges, meta);
+  const total = r.tasks_total || 0;
+  const prog = el("progress", "run-prog");
+  prog.max = Math.max(1, total);
+  prog.value = r.tasks_done || 0;
+  prog.setAttribute("aria-label", `${r.tasks_done || 0} of ${total} tasks done`);
+  a.append(head, badges, meta, prog);
   li.append(a);
   return li;
 }
@@ -387,7 +401,58 @@ function runRow(r) {
 function renderRuns() {
   const box = $("runs");
   const runs = state.runs || [];
-  rebuild(box, JSON.stringify([runs, state.selected]), () => runs.map(runRow));
+  const g = groupRuns(runs); // live runs first; server order kept inside each group
+  const ordered = [...g.active, ...g.history];
+  rebuild(box, JSON.stringify([runs, state.selected]), () => ordered.map(runRow));
+}
+
+/* ───── mobile current-run bar ───── */
+// ponytail: the sheet's RunView is fetched once per open; refresh it on reopen.
+const isLive = (r) => ACTIVE_PHASES.has(r.phase) || (r.pending_controls || []).length > 0;
+function barPick() {
+  const runs = state.runs || [];
+  return runs.find((r) => r.run_id === state.selected && isLive(r)) || runs.find(isLive) || null;
+}
+function toggleRunbar(open) {
+  state.bar.open = open;
+  renderRunbar();
+}
+function renderRunbar() {
+  const bar = $("runbar");
+  const r = barPick();
+  document.body.dataset.hasRunbar = r ? "1" : "";
+  if (!r) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  if (state.bar.id !== r.run_id) state.bar = { id: r.run_id, view: null, open: false };
+  if (state.view && state.view.run_id === r.run_id) state.bar.view = state.view;
+  $("runbar-dot").className = "badge dot " + phaseClass(r.phase);
+  $("runbar-dot").title = phaseLabel(r.phase);
+  $("runbar-text").textContent = `${r.repo_label || r.run_id} · ${phaseLabel(r.phase)}`;
+  const total = r.tasks_total || 0;
+  $("runbar-count").textContent = total ? `Session ${Math.min((r.tasks_done || 0) + 1, total)} · ${r.tasks_done || 0}/${total}` : "";
+  $("runbar-strip").setAttribute("aria-expanded", String(state.bar.open));
+  $("runbar-panel").hidden = !state.bar.open;
+  bar.classList.toggle("open", state.bar.open);
+  $("bar-open").href = `#/run/${enc(r.run_id)}`;
+  const v = state.bar.view && state.bar.view.run_id === r.run_id ? state.bar.view : null;
+  rebuild($("bar-acts"), JSON.stringify([r.run_id, v && v.actions, v && v.pending_controls, [...state.inflight.keys()]]), () =>
+    v ? buildActionButtons(v) : [el("p", "dim", "Open the run to see its controls.")],
+  );
+}
+async function openRunbar() {
+  const id = state.bar.id;
+  if (!id) return;
+  if (!state.bar.view || state.bar.view.run_id !== id) {
+    try {
+      state.bar.view = await api(`/api/runs/${enc(id)}`);
+    } catch (_) {
+      state.bar.view = null;
+    }
+  }
+  renderRunbar();
 }
 
 /* ───── run detail ───── */
@@ -400,12 +465,11 @@ function applyDetail(v) {
   // 1. Header
   $("detail-title").textContent = v.repo_label || v.run_id;
   const ph = $("d-phase");
-  const sig = JSON.stringify([v.phase, v.owner_lost, v.pending_controls, v.decision && v.decision.decision]);
+  const sig = JSON.stringify([v.phase, v.owner_lost, v.decision && v.decision.decision]);
   rebuild(ph, sig, () => {
     const out = [phaseBadge(v)];
     if (v.owner_lost) out.push(badge("worker gone", "lost"));
     if (v.decision) out.push(badge(words(v.decision.decision), v.decision.decision === "approved" ? "ok" : "warn"));
-    for (const c of v.pending_controls || []) out.push(badge(CONTROL_PENDING[c] || `${c} pending`, "warn"));
     return out;
   });
   $("d-status").textContent = activityHeadline(v);
@@ -427,7 +491,7 @@ function applyDetail(v) {
   renderProgress(v);
   // 4. Live activity
   renderActivity(v);
-  // 5. Quiet run controls
+  // 5. Run controls (sticky bar under the header)
   renderActions(v);
   // 6. Details (sessions, handoff, logs, events, facts)
   renderTasks(v, $("tasks"));
@@ -444,6 +508,7 @@ function applyDetail(v) {
   if ((v.events || []).length) tally.push(`${v.events.length} events`);
   $("details-tally").textContent = tally.join(" · ");
   renderFlash();
+  renderRunbar();
 
   if (state.focusTitle) {
     state.focusTitle = false;
@@ -525,6 +590,42 @@ function tickLive() {
   hb.textContent = parts.join(" · ");
 }
 
+/* ───── live activity (human lines) ───── */
+const TOOL_VERB = {
+  read: ["Read", (t) => t || "a file"],
+  bash: ["Ran", (t) => t || "a command"],
+  ls: ["Listed", (t) => t || "a folder"],
+  grep: ["Searched", (t) => t || ""],
+  glob: ["Searched", (t) => t || ""],
+  find: ["Searched", (t) => t || ""],
+  edit: ["Edited", (t) => t || "a file"],
+  write: ["Wrote", (t) => t || "a file"],
+  webfetch: ["Fetched", (t) => t || "a page"],
+  todowrite: ["Updated checklist", () => ""],
+  todo: ["Updated checklist", () => ""],
+};
+/** [verb sentence, target] for one tool call; the target may be "". */
+function activityParts(tool, target) {
+  const k = String(tool || "").toLowerCase();
+  const t = typeof target === "string" && target.trim() ? target.trim() : "";
+  const v = TOOL_VERB[k];
+  if (!v) return [words(tool || "unknown"), t];
+  return [v[0], v[1](t)];
+}
+function activityLine(tool, target) {
+  return activityParts(tool, target).filter(Boolean).join(" ");
+}
+/** Consecutive identical calls collapse into one entry with a repeat count. */
+function collapseLines(items) {
+  const out = [];
+  for (const it of items) {
+    const last = out[out.length - 1];
+    if (last && last.tool === it.tool && last.target === it.target) last.n++;
+    else out.push({ ...it, n: 1 });
+  }
+  return out;
+}
+
 function renderActivity(v) {
   const card = $("activity-card");
   const running = RUNNING_PHASES.has(v.phase) && !v.owner_lost;
@@ -533,20 +634,23 @@ function renderActivity(v) {
   $("act-h").textContent = running ? "Live activity" : "Last activity";
   tickLive();
 
-  const items = (v.activity || []).slice().reverse();
+  const items = collapseLines((v.activity || []).slice().reverse()).slice(0, 8);
   const feed = $("act-feed");
   const empty = $("act-empty");
   feed.hidden = items.length === 0;
   if (items.length) {
     empty.hidden = true;
-    rebuild(feed, JSON.stringify(items), () =>
+    rebuild(feed, JSON.stringify(items.map((it) => [it.tool, it.target, it.at_unix, it.n])), () =>
       items.map((it) => {
         const li = el("li");
-        li.append(
-          el("span", "af-time", it.at_unix ? clock(it.at_unix) : ""),
-          el("span", "af-tool", `→ ${it.tool}`),
-          el("span", "af-target", it.target || ""),
-        );
+        const [verb, target] = activityParts(it.tool, it.target);
+        const line = el("span", "af-line");
+        line.append(el("span", "af-verb", verb));
+        if (target) line.append(el("span", String(it.tool).toLowerCase() === "bash" ? "af-target af-cmd" : "af-target", target));
+        const meta = el("span", "af-meta");
+        if (it.at_unix) meta.append(el("span", "af-time", ago(it.at_unix)));
+        if (it.n > 1) meta.append(el("span", "af-n", `×${it.n}`));
+        li.append(line, meta);
         return li;
       }),
     );
@@ -568,6 +672,7 @@ const ACTIONS = ["pause", "stop", "stop_now", "resume", "approve", "request_chan
 const DECISIONS = new Set(["approve", "request_changes"]);
 const LABEL = { pause: "Pause", stop: "Stop", stop_now: "Stop now", resume: "Resume", approve: "Approve", request_changes: "Request changes" };
 const BUSY_LABEL = { resume: "Resuming…", approve: "Recording…", request_changes: "Recording…", pause: "Sending…", stop: "Sending…", stop_now: "Sending…" };
+const PENDING_TOKEN = { pause: "PAUSE", stop: "STOP", stop_now: "STOP-NOW" };
 
 function busyFor(id, action) {
   if (state.inflight.has(`${id}:${action}`)) return true;
@@ -578,6 +683,50 @@ function busyFor(id, action) {
 
 function actionInfo(v, a) {
   return (v.actions && v.actions[a]) || { available: false, reason: "not reported by the server" };
+}
+
+/** Control bar buttons and calm pending chips for one run. */
+function buildActionButtons(v) {
+  const out = [];
+  const pr = planOf(v);
+  const pending = v.pending_controls || [];
+  for (const a of ACTIONS) {
+    const tok = PENDING_TOKEN[a];
+    if (tok && pending.includes(tok)) {
+      out.push(el("span", "chip-pending", CONTROL_PENDING[tok] || `${words(tok)} pending`));
+      continue;
+    }
+    const info = actionInfo(v, a);
+    const busy = busyFor(v.run_id, a);
+    const planHide = pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true));
+    if (planHide || (!info.available && !busy)) continue;
+    // One moon primary per view: only Approve is primary (btn); Stop now is the
+    // danger outline (btn risk); Pause/Stop/Resume are plain ghost buttons.
+    const cls = a === "stop_now" ? "btn risk" : a === "approve" ? "btn" : "btn ghost";
+    const b = el("button", cls, busy ? BUSY_LABEL[a] : LABEL[a]);
+    b.type = "button";
+    b.dataset.action = a;
+    b.dataset.fk = `act:${a}`;
+    b.setAttribute("aria-disabled", info.available && !busy ? "false" : "true");
+    b.title = info.reason || "";
+    if (busy) b.setAttribute("aria-busy", "true");
+    out.push(b);
+  }
+  return out;
+}
+
+function renderActions(v) {
+  const mine = [...state.inflight.keys()].filter((k) => k.startsWith(`${v.run_id}:`)).map((k) => k.split(":")[1]);
+  const kids = buildActionButtons(v);
+  rebuild($("acts"), JSON.stringify([kids.map((k) => k.textContent), mine]), () => kids);
+  const b = $("act-busy");
+  b.hidden = !mine.length;
+  if (mine.length) {
+    b.textContent = mine.includes("resume")
+      ? "Starting resumed run in the background…"
+      : `Sending ${mine.map((m) => LABEL[m]).join(", ")}…`;
+  }
+  $("acts-wrap").hidden = kids.length === 0 && !mine.length;
 }
 
 function parseChecklist(md) {
@@ -632,60 +781,11 @@ function renderNeeds(v) {
   $("d-failure").textContent = fail ? `${v.problem ? "Problem" : "Failure"}: ${fail}` : "";
   $("d-lost").hidden = !v.owner_lost;
   $("d-paused").hidden = !paused || !!fail || !!v.owner_lost;
-  const pr = planOf(v), btns = [];
-  if (alertNeeded) {
-    for (const a of ["resume", "approve", "request_changes", "stop", "stop_now"]) {
-      if (pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true))) continue;
-      const info = actionInfo(v, a), busy = busyFor(v.run_id, a);
-      if (!info.available && !busy) continue;
-      const b = el("button", `btn${a === "stop_now" ? " risk" : a === "resume" || a === "approve" ? "" : " ghost"}`, busy ? BUSY_LABEL[a] : LABEL[a]);
-      b.type = "button"; b.dataset.action = a; b.dataset.fk = `needs:${a}`;
-      b.setAttribute("aria-disabled", info.available && !busy ? "false" : "true");
-      b.title = info.reason || "";
-      if (busy) b.setAttribute("aria-busy", "true");
-      btns.push(b);
-    }
-  }
-  $("needs-acts").hidden = btns.length === 0;
-  rebuild($("needs-acts"), JSON.stringify(btns.map((b) => [b.dataset.action, b.getAttribute("aria-disabled"), b.textContent])), () => btns);
   const card = $("needs-card");
   card.hidden = !planShown && !alertNeeded;
   card.dataset.kind = fail || v.owner_lost ? "bad" : "";
   $("needs-h").textContent = planShown && !alertNeeded ? (replanOf(v) ? "Plan · revising from your feedback" : "Needs you · Plan review") : "Needs you";
   $("needs-meta").textContent = planShown ? $("plan-meta").textContent : alertNeeded ? phaseLabel(v.phase) : "";
-}
-
-function renderActions(v) {
-  const alertActive = !$("needs-alert").hidden;
-  let shown = 0;
-  for (const a of ACTIONS) {
-    const btn = document.querySelector(`#acts [data-action="${a}"]`);
-    const info = actionInfo(v, a);
-    const busy = busyFor(v.run_id, a);
-    const pr = planOf(v);
-    const planHide = pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true));
-    const inNeeds = alertActive && ["resume", "approve", "request_changes", "stop", "stop_now"].includes(a);
-    const visible = !planHide && !inNeeds && (info.available || busy);
-    btn.hidden = !visible;
-    if (!visible) continue;
-    shown++;
-    const usable = info.available && !busy;
-    btn.setAttribute("aria-disabled", usable ? "false" : "true");
-    btn.title = info.reason || "";
-    if (busy) btn.setAttribute("aria-busy", "true");
-    else btn.removeAttribute("aria-busy");
-    btn.textContent = busy ? BUSY_LABEL[a] : LABEL[a];
-  }
-  const mine = [...state.inflight.keys()].filter((k) => k.startsWith(`${v.run_id}:`)).map((k) => k.split(":")[1]);
-  const b = $("act-busy");
-  b.hidden = !mine.length;
-  if (mine.length) {
-    b.textContent = mine.includes("resume")
-      ? "Starting resumed run in the background…"
-      : `Sending ${mine.map((m) => LABEL[m]).join(", ")}…`;
-  }
-  const hasFlash = state.flashes.has(v.run_id);
-  $("acts-wrap").hidden = shown === 0 && !mine.length && !hasFlash;
 }
 
 function renderTasks(v, box = $("tasks")) {
@@ -736,12 +836,20 @@ function renderFacts(v) {
     ...(v.branch ? [["Worktree branch", v.branch]] : []),
     ["Lease", leaseText(v.lease) + (v.lease && v.lease.command ? ` · ${v.lease.command}` : "") + (v.lease && v.lease.started_at_unix ? ` · since ${stamp(v.lease.started_at_unix)}` : "")],
     ["Complete", v.complete ? (v.plan_review ? "Yes: checklist complete" : "Yes: every task committed") : "No"],
-    ["Pending", (v.pending_controls || []).join(", ") || "none"],
+    ["Pending", (v.pending_controls || []).map((c) => CONTROL_PENDING[c] || words(c)).join(", ") || "none"],
     ["Decision", dec ? `${words(dec.decision)} · ${stamp(dec.at_unix)}\n${dec.note ? `Note: ${dec.note}\n` : ""}Effect: ${words(dec.effect)}` : "None recorded.", !dec],
     ...watchdogRows(v.watchdog),
   ];
   rebuild($("facts"), JSON.stringify(rows), () => rows.map(([k, val, dim]) => { const r = el("div"); r.append(el("dt", null, k), el("dd", dim ? "dim" : null, val)); return r; }));
 }
+
+const EVENT_LABEL = {
+  run_started: "Run started", run_completed: "Run completed", run_failed: "Run failed",
+  task_started: "Task started", task_committed: "Task committed", task_failed: "Task failed",
+  plan_recorded: "Plan recorded", plan_decided: "Plan decided", decision_recorded: "Decision recorded",
+  control_requested: "Control requested", watchdog_warning: "Watchdog warning", watchdog_trip: "Watchdog tripped",
+};
+const eventLabel = (k) => EVENT_LABEL[k] || words(String(k || "")).replace(/\b[a-z]/g, (c) => c.toUpperCase());
 
 function renderEvents(v) {
   const evs = (v.events || []).slice().reverse();
@@ -752,7 +860,7 @@ function renderEvents(v) {
       const li = el("li");
       const when = el("span", "ev-time", clock(e.at_unix));
       when.title = stamp(e.at_unix);
-      const kind = el("span", /fail|error|refus|stop/.test(e.kind) ? "ev-kind warn" : "ev-kind", e.kind);
+      const kind = el("span", /fail|error|refus|stop/.test(e.kind) ? "ev-kind warn" : "ev-kind", eventLabel(e.kind));
       if (e.task) kind.append(el("span", "ev-task", ` · ${e.task}`));
       li.append(el("span", "ev-seq", `#${e.seq}`), when, kind);
       if (e.data && e.data !== "null") li.append(el("span", "ev-data", e.data));
@@ -910,7 +1018,7 @@ async function runPlan(d, note) {
   d.sent = true;
   try {
     const r = await planDecide(d.id, d.revision, d.plan, note);
-    flash(d.id, r.resumed ? "ok" : "bad", r.resumed ? (d.plan === "approve" ? "Plan approved; the run is starting." : "Feedback sent; the plan is being rewritten for your approval.") : `Decision recorded, but the run did not start (${r.error}). Use Resume run; the decision is not sent again.`);
+    flash(d.id, r.resumed ? "ok" : "bad", r.resumed ? (d.plan === "approve" ? "Plan approved; the run is starting." : "Feedback sent; the plan is being rewritten for your approval.") : `Decision recorded, but the run did not start (${r.error}). Use Resume run; the decision is not sent again.`, r.resumed ? "start" : undefined);
     return null;
   } catch (e) {
     d.sent = !!e.locked;
@@ -1012,14 +1120,14 @@ const CONFIRM = {
   },
 };
 
-function openConfirm(action, invoker) {
-  const v = state.view;
+function openConfirm(action, invoker, view) {
+  const v = view || state.view;
   if (!v || $("dlg").open) return;
   const c = CONFIRM[action];
   const pr = planOf(v);
   if (c.plan && !(pr && planLive(v.run_id, pr.revision) && !state.plan.has(planKey(v.run_id, pr.revision)))) return;
   const info = c.plan ? { reason: `plan revision ${pr.revision} is waiting for your decision` } : actionInfo(v, action);
-  state.dlg = { id: v.run_id, action, invoker, ...(c.plan ? { plan: c.plan, revision: pr.revision } : {}) };
+  state.dlg = { id: v.run_id, action, invoker, view: v, ...(c.plan ? { plan: c.plan, revision: pr.revision } : {}) };
   $("dlg-title").textContent = c.title;
   $("dlg-run").textContent = `Run ${v.run_id}${c.plan ? ` · plan revision ${pr.revision}` : ""}`;
   const why = info.reason.charAt(0).toUpperCase() + info.reason.slice(1);
@@ -1055,19 +1163,59 @@ function syncDialog() {
   $("dlg-ok").setAttribute("aria-disabled", String(dialogGap() !== null || $("dlg").dataset.sending === "1"));
 }
 
-function flash(id, kind, text) {
-  state.flashes.set(id, { kind, text, at: Math.floor(Date.now() / 1000) });
+/* ───── action receipts (transient toasts) ───── */
+const FLASH_SECS = 4;
+const TERMINAL = new Set(["complete", "failed", "stopped", "interrupted", "invalid"]);
+/**
+ * May this receipt still be shown for a run now in `phase`, at time `now` (unix seconds)?
+ * Receipts age out on their own and never outlive the run phase they were recorded in;
+ * a start/approval receipt is never shown on a terminal run (lm-0f0.1). Errors stay
+ * until the operator dismisses them.
+ */
+function receiptLive(f, phase, now) {
+  if (!f) return false;
+  if (f.kind === "bad") return f.dismissed !== true;
+  if (f.phase && phase && phase !== f.phase) return false; // the run moved on
+  if (TERMINAL.has(phase)) return false; // a finished run never shows a receipt
+  return now - (f.at || 0) < FLASH_SECS;
+}
+
+function flash(id, kind, text, tag) {
+  const v = state.view && state.view.run_id === id ? state.view : null;
+  const barV = state.bar.view && state.bar.view.run_id === id ? state.bar.view : null;
+  state.flashes.set(id, { kind, text, at: Math.floor(Date.now() / 1000), phase: (v || barV || {}).phase || null, tag });
   renderFlash();
+  if (kind !== "bad") setTimeout(renderFlash, FLASH_SECS * 1000 + 300);
 }
 
 function renderFlash() {
-  const f = state.flashes.get(state.selected);
-  $("act-ok").hidden = !(f && f.kind === "ok");
-  $("act-err").hidden = !(f && f.kind === "bad");
-  if (f) {
-    $(f.kind === "ok" ? "act-ok" : "act-err").textContent = `${clock(f.at)} · ${f.text}`;
-    $("acts-wrap").hidden = false;
+  const now = Math.floor(Date.now() / 1000);
+  const live = [];
+  for (const [id, f] of state.flashes) {
+    const phase = state.view && state.view.run_id === id ? state.view.phase : f.phase;
+    if (!receiptLive(f, phase, now)) {
+      state.flashes.delete(id);
+      continue;
+    }
+    live.push([id, f]);
   }
+  // The #toasts container is aria-live="polite"; errors add role="alert" and use
+  // a delegated dismiss listener (see wiring) so rebuilds never lose clicks.
+  rebuild($("toasts"), JSON.stringify(live.map(([id, f]) => [id, f.kind, f.text, f.dismissed])), () =>
+    live.map(([id, f]) => {
+      const t = el("div", `toast ${f.kind}`);
+      if (f.kind === "bad") t.setAttribute("role", "alert");
+      t.append(el("p", "toast-text", f.text));
+      if (f.kind === "bad") {
+        const b = el("button", "toast-x", "Dismiss");
+        b.type = "button";
+        b.dataset.fk = `toast:${id}`;
+        b.dataset.dismiss = id;
+        t.append(b);
+      }
+      return t;
+    }),
+  );
 }
 
 function request(id, action, note) {
@@ -1077,9 +1225,23 @@ function request(id, action, note) {
   return post(`${base}/control`, { control: action }, action);
 }
 
+// One plain sentence per action; the server's long caveats live in the confirm
+// dialog, never in the receipt, and no raw control token is ever shown.
+const RECEIPT = {
+  pause: "Pause requested. The run pauses after this session.",
+  stop: "Stop requested. The run ends after this session.",
+  stop_now: "Stopping now.",
+  resume: "Resuming the run.",
+  approve: "Approval recorded.",
+  request_changes: "Changes requested and recorded.",
+};
 function describe(action, r) {
-  const message = r.message.replace(/^PAUSE: /, "");
-  return `${LABEL[action]}: ${r.outcome ? `${words(r.outcome)}. ` : ""}${message}`;
+  const o = r && typeof r.outcome === "string" ? r.outcome : "";
+  const base = RECEIPT[action] || `${LABEL[action]} requested.`;
+  // ponytail: only an exceptional outcome (already/not/refused/failed) is added; the
+  // full server message stays out of the receipt. Upgrade to a structured outcome map
+  // if the API ever grows one.
+  return /already|not |refus|fail/i.test(o) ? `${words(o)}. ${base}` : base;
 }
 
 async function runAction(id, action, note) {
@@ -1088,7 +1250,7 @@ async function runAction(id, action, note) {
   if (state.view && state.view.run_id === id) renderActions(state.view);
   try {
     const r = await request(id, action, note);
-    flash(id, "ok", describe(action, r));
+    flash(id, "ok", describe(action, r), action === "resume" ? "start" : "action");
     return null;
   } catch (e) {
     const m = `${LABEL[action]} failed (${e.kind}): ${e.message}`;
@@ -1116,7 +1278,8 @@ async function confirmDialog() {
     return;
   }
   // Last check against the newest poll: never send what the server now refuses.
-  const live = !d.plan && state.view && state.view.run_id === d.id && actionInfo(state.view, d.action);
+  const v = state.view && state.view.run_id === d.id ? state.view : d.view;
+  const live = !d.plan && v && v.run_id === d.id && actionInfo(v, d.action);
   if (d.plan ? !planLive(d.id, d.revision) : !live || !live.available) {
     $("dlg-err").textContent = d.plan ? STALE_PLAN : `No longer available: ${live ? live.reason : "run changed"}.`;
     $("dlg-err").hidden = false;
@@ -1152,7 +1315,6 @@ const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const LAUNCH_EMPTY = "No projects are configured. Add an approved project in the server setup before starting a run.";
 const LAUNCH_OFF = "Starting runs is not configured on this server.";
 const LAUNCH_NONE = "No projects are available to start. See the reasons below.";
-const LAUNCH_LEDE = "Choose a project and describe the work. Review its scope and limits before starting.";
 const INCOMPLETE = "The server sent incomplete review data for this policy, so it cannot be started from here.";
 const UNNAMED = "The server sent an entry this page cannot identify safely.";
 
@@ -1289,10 +1451,7 @@ function renderLaunch() {
   if (!$("ldlg").open) return;
   const loaded = L.status === "ready" && !L.readOnly && L.enabled && L.max > 0;
   const ready = loaded && L.opts.length > 0;
-  const review = ready && L.step === "review" && !!selectedOption();
-  $("ldlg-lede").textContent = review
-    ? "Check what the server will run. Nothing starts until you confirm."
-    : ready ? LAUNCH_LEDE : "Starting a run is not possible right now.";
+  $("ldlg-lede").textContent = ready ? "" : "Starting a run is not possible right now.";
   if (L.status === "loading") setState("ldlg-state", "loading", "Loading approved policies…");
   else if (L.status === "error") {
     const b = el("button", "btn ghost small", "Retry");
@@ -1307,11 +1466,10 @@ function renderLaunch() {
   else if (!L.opts.length) setState("ldlg-state", "empty", LAUNCH_NONE);
   else setState("ldlg-state", null);
 
-  $("ldlg-form").hidden = !loaded || review;
-  $("ldlg-review").hidden = !review;
+  $("ldlg-form").hidden = !loaded;
   $("ldlg-opts").hidden = !ready;
   $("ldlg-objwrap").hidden = !ready;
-  $("ldlg-offwrap").hidden = !loaded || review || !L.unavail.length;
+  $("ldlg-offwrap").hidden = !loaded || !L.unavail.length;
   if (loaded) {
     rebuild($("ldlg-optlist"), JSON.stringify(L.opts), () =>
       L.opts.map((o) => {
@@ -1322,9 +1480,9 @@ function renderLaunch() {
         r.value = o.id;
         r.dataset.fk = o.id;
         r.checked = o.id === L.sel;
-        const taskCount = o.sessions ? `Up to ${o.sessions} sessions` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks`;
+        const taskCount = o.sessions ? `up to ${o.sessions} sessions` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks`;
         const wtTag = o.worktree ? " · isolated worktree" : "";
-        lab.append(r, document.createTextNode(o.label), el("span", "opt-meta", `commit scope ${scopeText(o.scopes, ", ")} · ${taskCount}${wtTag} · ${workerLimits(o)}`));
+        lab.append(r, document.createTextNode(o.label), el("span", "opt-meta", `${taskCount}${wtTag}`));
         return lab;
       }),
     );
@@ -1339,11 +1497,15 @@ function renderLaunch() {
   const obj = $("ldlg-obj").value;
   const gap = L.max > 0 ? objectiveGap(obj) : "";
   const shown = !!obj.trim() && !!gap;
-  $("ldlg-count").textContent = `${utf8(obj.trim())} / ${L.max} bytes${shown ? ` · ${gap}` : ""}`;
+  const n = utf8(obj.trim());
+  $("ldlg-count").hidden = !(shown || n >= Math.floor(L.max * 0.8));
+  $("ldlg-count").textContent = `${n} / ${L.max} bytes${shown ? ` · ${gap}` : ""}`;
   $("ldlg-count").classList.toggle("over", shown);
   $("ldlg-obj").setAttribute("aria-invalid", String(shown));
-  if (review) {
-    const o = selectedOption();
+  // The full review facts (scope, budgets, revision) live behind "More options".
+  const o = selectedOption();
+  $("ldlg-more").hidden = !o;
+  if (o) {
     rebuild($("ldlg-facts"), JSON.stringify([o, obj.trim()]), () =>
       launchRows(o, obj.trim()).map(([k, v]) => {
         const row = el("div");
@@ -1354,10 +1516,9 @@ function renderLaunch() {
   }
   const p = $("ldlg-primary");
   p.hidden = !ready;
-  p.textContent = review ? (L.sending ? "Starting…" : L.locked ? "Start locked" : "Start run") : "Review";
-  const blocked = review ? L.sending || L.locked : !selectedOption() || !!gap;
+  p.textContent = L.sending ? "Starting…" : L.locked ? "Start locked" : "Start run";
+  const blocked = L.sending || L.locked || !selectedOption() || !!gap;
   p.setAttribute("aria-disabled", String(blocked));
-  $("ldlg-back").hidden = !review || L.sending || L.locked;
   $("ldlg-cancel").textContent = L.locked ? "Close and check Runs" : "Cancel";
 }
 
@@ -1462,18 +1623,12 @@ $("ldlg-obj").addEventListener("input", renderLaunch);
 $("ldlg-primary").addEventListener("click", (ev) => {
   const L = state.launch;
   if (ev.currentTarget.getAttribute("aria-disabled") === "true") return;
-  if (L.step === "form") {
-    L.step = "review";
-    $("ldlg-err").hidden = true;
-    renderLaunch();
-    $("ldlg-primary").focus();
-  } else submitLaunch();
-});
-$("ldlg-back").addEventListener("click", () => {
-  state.launch.step = "form";
+  if (L.sending || L.locked) return;
+  // One visible step: Start runs it. `submitLaunch` keeps its review gate for
+  // anyone calling it directly, and all the uncertainty handling is unchanged.
+  L.step = "review";
   $("ldlg-err").hidden = true;
-  renderLaunch();
-  $("ldlg-obj").focus();
+  submitLaunch();
 });
 $("ldlg-cancel").addEventListener("click", () => {
   if (!state.launch.sending) closeLaunch();
@@ -1485,15 +1640,15 @@ $("ldlg").addEventListener("close", () => {
   const L = state.launch;
   L.seq++; // drop any option load still in flight
   if (L.done) return;
-  // The invoker can be hidden by the time the dialog closes (list pane at <960px); fall back to Refresh.
+  // The invoker can be hidden by the time the dialog closes (list pane at <960px); fall back to New run.
   L.invoker?.focus({ preventScroll: true });
-  if (document.activeElement !== L.invoker) $("refresh").focus({ preventScroll: true });
+  if (document.activeElement !== L.invoker) $("new-run").focus({ preventScroll: true });
 });
-for (const id of ["acts", "needs-acts"]) {
+for (const id of ["acts", "bar-acts"]) {
   $(id).addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-action]");
     if (!btn || btn.getAttribute("aria-disabled") === "true") return;
-    openConfirm(btn.dataset.action, btn);
+    openConfirm(btn.dataset.action, btn, id === "bar-acts" ? state.bar.view : state.view);
   });
 }
 $("plan-approve").addEventListener("click", (ev) => openConfirm("plan_approve", ev.currentTarget));
@@ -1520,6 +1675,22 @@ $("dlg").addEventListener("close", () => {
 });
 $("dlg-note").addEventListener("input", syncDialog);
 
+$("runbar-strip").addEventListener("click", () => {
+  const open = !state.bar.open;
+  state.bar.open = open;
+  if (open) openRunbar();
+  else renderRunbar();
+});
+$("toasts").addEventListener("click", (ev) => {
+  const b = ev.target && ev.target.closest && ev.target.closest("[data-dismiss]");
+  const f = b && state.flashes.get(b.dataset.dismiss);
+  if (f) {
+    f.dismissed = true;
+    renderFlash();
+  }
+});
+$("bar-open").addEventListener("click", () => toggleRunbar(false));
+
 $("drawer-logs").addEventListener("toggle", () => {
   if (!$("drawer-logs").open) return;
   const names = (state.view && state.view.logs) || [];
@@ -1531,11 +1702,11 @@ $("log-reload").addEventListener("click", (ev) => {
   if (ev.currentTarget.getAttribute("aria-disabled") === "true" || !state.log) return;
   loadLog(state.log.name, false);
 });
-$("refresh").addEventListener("click", () => refresh());
 addEventListener("hashchange", () => route(true));
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     tickLive();
+    renderFlash();
     refresh();
   } else {
     clearTimeout(state.timer);
