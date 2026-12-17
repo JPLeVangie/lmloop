@@ -8,6 +8,7 @@
 
 use crate::state::{self, Error, Result, check_file, io_err};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -220,7 +221,8 @@ pub fn parse(stdout: &str) -> std::result::Result<Summary, String> {
 pub struct ToolEvent {
     /// Charset-limited, at most 64 bytes; the raw name is worker text.
     pub name: String,
-    /// Short sanitized target/command hint from `state.input` or `state.title` (at most 120 chars).
+    /// Short sanitized target/command hint (at most 120 chars): from `state.input` or
+    /// `state.title` for OpenCode, from the matching `tool_execution_start` `args` for Pi.
     pub target: Option<String>,
     /// Event timestamp in Unix seconds if carried by the JSON line.
     pub at_unix: Option<u64>,
@@ -228,25 +230,25 @@ pub struct ToolEvent {
     pub fingerprint: Option<u64>,
 }
 
-fn tool_target(state: Option<&Value>) -> Option<String> {
-    let s = state?;
-    let input = s.get("input").and_then(Value::as_object);
-    let raw = input
-        .and_then(|m| {
-            [
-                "path",
-                "filePath",
-                "file_path",
-                "command",
-                "cmd",
-                "pattern",
-                "query",
-                "url",
-            ]
-            .into_iter()
-            .find_map(|k| m.get(k).and_then(Value::as_str))
-        })
-        .or_else(|| s.get("title").and_then(Value::as_str))?;
+/// First interesting string in a tool's args object. Pi `args` and OpenCode `state.input`
+/// are the same shape here.
+fn arg_target(args: &serde_json::Map<String, Value>) -> Option<&str> {
+    [
+        "path",
+        "filePath",
+        "file_path",
+        "command",
+        "cmd",
+        "pattern",
+        "query",
+        "url",
+    ]
+    .into_iter()
+    .find_map(|k| args.get(k).and_then(Value::as_str))
+}
+
+/// Worker text made display-safe: workspace prefixes stripped, whitespace collapsed, 120 chars.
+fn sanitize_target(raw: &str) -> String {
     let trimmed = raw
         .trim()
         .strip_prefix("/work/site/")
@@ -276,7 +278,17 @@ fn tool_target(state: Option<&Value>) -> Option<String> {
         out.push(ch);
         chars += 1;
     }
-    let out = out.trim().to_string();
+    out.trim().to_string()
+}
+
+fn tool_target(state: Option<&Value>) -> Option<String> {
+    let s = state?;
+    let raw = s
+        .get("input")
+        .and_then(Value::as_object)
+        .and_then(arg_target)
+        .or_else(|| s.get("title").and_then(Value::as_str))?;
+    let out = sanitize_target(raw);
     if out.is_empty() { None } else { Some(out) }
 }
 
@@ -299,7 +311,34 @@ fn parse_at_unix(v: &Value) -> Option<u64> {
         .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts })
 }
 
-pub fn tool_event(line: &[u8]) -> Option<ToolEvent> {
+const MAX_TOOL_STARTS: usize = 64;
+
+/// Remembered targets of Pi `tool_execution_start` lines, keyed by `toolCallId`: the matching
+/// `tool_execution_end` carries no args, so a completed call's target is only known from its
+/// start. Bounded at `MAX_TOOL_STARTS`, oldest dropped first, so a start without an end cannot
+/// grow this. One instance is held by the stdout line reader (`Dog`) for the run.
+#[derive(Default)]
+pub struct ToolStarts {
+    open: VecDeque<(String, String)>,
+}
+
+impl ToolStarts {
+    /// `toolCallId` is worker text: only plain short IDs become keys (`valid_session`).
+    fn remember(&mut self, id: &str, target: String) {
+        self.open.retain(|(k, _)| k != id);
+        self.open.push_back((id.to_string(), target));
+        while self.open.len() > MAX_TOOL_STARTS {
+            self.open.pop_front();
+        }
+    }
+
+    fn take(&mut self, id: &str) -> Option<String> {
+        let at = self.open.iter().position(|(k, _)| k == id)?;
+        self.open.remove(at).map(|(_, target)| target)
+    }
+}
+
+pub fn tool_event(line: &[u8], starts: &mut ToolStarts) -> Option<ToolEvent> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let v: Value = serde_json::from_slice(line).ok()?;
     match v.get("type")?.as_str()? {
@@ -333,10 +372,33 @@ pub fn tool_event(line: &[u8]) -> Option<ToolEvent> {
                 fingerprint,
             })
         }
+        "tool_execution_start" => {
+            // Not a completed call (counting is unchanged): just remember its target,
+            // because the matching `tool_execution_end` carries no args.
+            let id = v
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .filter(|id| valid_session(id));
+            let target = v
+                .get("args")
+                .and_then(Value::as_object)
+                .and_then(arg_target)
+                .map(sanitize_target)
+                .filter(|t| !t.is_empty());
+            if let (Some(id), Some(target)) = (id, target) {
+                starts.remember(id, target);
+            }
+            None
+        }
         "tool_execution_end" => {
             let raw_name = v.get("toolName").and_then(Value::as_str);
             let name = clean_label(raw_name.unwrap_or("?"));
             let at_unix = parse_at_unix(&v);
+            let target = v
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .filter(|id| valid_session(id))
+                .and_then(|id| starts.take(id));
             let fingerprint = v.get("result").map(|result| {
                 let is_error = v.get("isError").and_then(Value::as_bool);
                 let mut h = DefaultHasher::new();
@@ -345,7 +407,7 @@ pub fn tool_event(line: &[u8]) -> Option<ToolEvent> {
             });
             Some(ToolEvent {
                 name,
-                target: None,
+                target,
                 at_unix,
                 fingerprint,
             })

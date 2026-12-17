@@ -1185,8 +1185,9 @@ fn recent_activity(
         };
         let skip = usize::from(size > bytes.len() as u64);
         let mut items = Vec::new();
+        let mut starts = crate::protocol::ToolStarts::default();
         for line in bytes.split(|b| *b == b'\n').skip(skip) {
-            if let Some(ev) = crate::protocol::tool_event(line) {
+            if let Some(ev) = crate::protocol::tool_event(line, &mut starts) {
                 items.push(serial::ActivityItem {
                     at_unix: ev.at_unix.unwrap_or(0),
                     tool: ev.name,

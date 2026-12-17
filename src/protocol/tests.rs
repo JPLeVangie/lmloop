@@ -224,32 +224,43 @@ fn tool_events_are_completed_only_and_bounded() {
             "{{\"type\":\"tool_use\",\"sessionID\":\"s1\",\"part\":{{\"tool\":\"re ad\\u001b\",\"state\":{{\"status\":\"{status}\",\"input\":{{\"a\":1}},\"output\":\"x\"}}}}}}"
         )
     };
-    let t = tool_event(line("completed").as_bytes()).unwrap();
+    let t = tool_event(line("completed").as_bytes(), &mut ToolStarts::default()).unwrap();
     assert_eq!(t.name, "re?ad?");
     assert!(t.fingerprint.is_some());
     assert_eq!(
         t.fingerprint,
-        tool_event(line("completed").as_bytes())
+        tool_event(line("completed").as_bytes(), &mut ToolStarts::default())
             .unwrap()
             .fingerprint
     );
     for not_done in ["running", "pending"] {
-        assert!(tool_event(line(not_done).as_bytes()).is_none());
+        assert!(tool_event(line(not_done).as_bytes(), &mut ToolStarts::default()).is_none());
     }
-    assert!(tool_event(b"{\"type\":\"text\",\"sessionID\":\"s1\"}").is_none());
-    assert!(tool_event(b"not json").is_none());
+    assert!(
+        tool_event(
+            b"{\"type\":\"text\",\"sessionID\":\"s1\"}",
+            &mut ToolStarts::default()
+        )
+        .is_none()
+    );
+    assert!(tool_event(b"not json", &mut ToolStarts::default()).is_none());
     // No state at all: still a completed call (that is what the CLI emits), but nothing to compare.
     let bare = br#"{"type":"tool_use","sessionID":"s1","part":{"tool":"bash"}}"#;
-    assert_eq!(tool_event(bare).unwrap().fingerprint, None);
+    assert_eq!(
+        tool_event(bare, &mut ToolStarts::default())
+            .unwrap()
+            .fingerprint,
+        None
+    );
 
     // Human-readable target extraction strips /work/site/ prefix and normalizes ms timestamps.
     let with_path = br#"{"type":"tool_use","timestamp":1795755704040,"sessionID":"s1","part":{"tool":"read","state":{"status":"completed","input":{"path":"/work/site/js/wallet.js"},"output":"ok"}}}"#;
-    let ev = tool_event(with_path).unwrap();
+    let ev = tool_event(with_path, &mut ToolStarts::default()).unwrap();
     assert_eq!(ev.target.as_deref(), Some("js/wallet.js"));
     assert_eq!(ev.at_unix, Some(1795755704));
 
     let with_cmd = br#"{"type":"tool_use","timestamp":1795755705,"sessionID":"s1","part":{"tool":"shell","state":{"status":"completed","input":{"command":"node --test\n\techo ok"},"output":"ok"}}}"#;
-    let ev2 = tool_event(with_cmd).unwrap();
+    let ev2 = tool_event(with_cmd, &mut ToolStarts::default()).unwrap();
     assert_eq!(ev2.target.as_deref(), Some("node --test echo ok"));
     assert_eq!(ev2.at_unix, Some(1795755705));
 }
@@ -359,19 +370,127 @@ fn pi_observed_session_ids_and_tool_events() {
     let t1_diff_err = br#"{"type":"tool_execution_end","toolCallId":"call_4","toolName":"re ad\u001b","result":{"a":1},"isError":true,"durationMs":6}"#;
     let t_no_result = br#"{"type":"tool_execution_end","toolCallId":"call_5","toolName":"bash"}"#;
 
-    let ev1 = tool_event(t1).unwrap();
+    let ev1 = tool_event(t1, &mut ToolStarts::default()).unwrap();
     assert_eq!(ev1.name, "re?ad?");
     assert_eq!(ev1.target, None);
     assert_eq!(ev1.at_unix, Some(1795755704));
     assert!(ev1.fingerprint.is_some());
-    assert_eq!(ev1.fingerprint, tool_event(t1_same).unwrap().fingerprint);
-    assert_ne!(
+    assert_eq!(
         ev1.fingerprint,
-        tool_event(t1_diff_result).unwrap().fingerprint
+        tool_event(t1_same, &mut ToolStarts::default())
+            .unwrap()
+            .fingerprint
     );
     assert_ne!(
         ev1.fingerprint,
-        tool_event(t1_diff_err).unwrap().fingerprint
+        tool_event(t1_diff_result, &mut ToolStarts::default())
+            .unwrap()
+            .fingerprint
     );
-    assert_eq!(tool_event(t_no_result).unwrap().fingerprint, None);
+    assert_ne!(
+        ev1.fingerprint,
+        tool_event(t1_diff_err, &mut ToolStarts::default())
+            .unwrap()
+            .fingerprint
+    );
+    assert_eq!(
+        tool_event(t_no_result, &mut ToolStarts::default())
+            .unwrap()
+            .fingerprint,
+        None
+    );
+}
+
+#[test]
+fn pi_start_remembered_targets_attach_to_the_matching_end() {
+    let mut starts = ToolStarts::default();
+    let start = |id: &str, tool: &str, args: Value| {
+        json!({"type":"tool_execution_start","toolCallId":id,"toolName":tool,"args":args})
+            .to_string()
+    };
+    let end = |id: &str, tool: &str| {
+        json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool,"result":{"content":"ok"},"isError":false}).to_string()
+    };
+    // A start is not a completed call; it only remembers its target for the end.
+    assert!(
+        tool_event(
+            start("6wta", "read", json!({"path":"app/app.js"})).as_bytes(),
+            &mut starts
+        )
+        .is_none()
+    );
+    let t = tool_event(end("6wta", "read").as_bytes(), &mut starts).unwrap();
+    assert_eq!(
+        (t.name.as_str(), t.target.as_deref()),
+        ("read", Some("app/app.js"))
+    );
+
+    // bash: the sanitized command, with a /work/ prefix stripped like OpenCode targets.
+    assert!(
+        tool_event(
+            start(
+                "aig1",
+                "bash",
+                json!({"command":"cd /work/site/app && ls -R . | head -50"})
+            )
+            .as_bytes(),
+            &mut starts
+        )
+        .is_none()
+    );
+    let t = tool_event(end("aig1", "bash").as_bytes(), &mut starts).unwrap();
+    assert_eq!(
+        t.target.as_deref(),
+        Some("cd /work/site/app && ls -R . | head -50")
+    );
+    assert!(
+        tool_event(
+            start("aig2", "bash", json!({"command":"/work/site/app/build.sh"})).as_bytes(),
+            &mut starts
+        )
+        .is_none()
+    );
+    let t = tool_event(end("aig2", "bash").as_bytes(), &mut starts).unwrap();
+    assert_eq!(t.target.as_deref(), Some("app/build.sh"));
+
+    // An end without a start is still one completed call, just without a target.
+    let t = tool_event(end("nope", "ls").as_bytes(), &mut starts).unwrap();
+    assert_eq!((t.name.as_str(), t.target), ("ls", None));
+
+    // Worker text never becomes a key, and starts without ends cannot pile up.
+    assert!(
+        tool_event(
+            start("bad id!", "read", json!({"path":"x"})).as_bytes(),
+            &mut starts
+        )
+        .is_none()
+    );
+    assert!(
+        tool_event(end("bad id!", "read").as_bytes(), &mut starts)
+            .unwrap()
+            .target
+            .is_none()
+    );
+    for i in 0..70 {
+        assert!(
+            tool_event(
+                start(&format!("id{i}"), "read", json!({"path":format!("f{i}")})).as_bytes(),
+                &mut starts
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(
+        tool_event(end("id0", "read").as_bytes(), &mut starts)
+            .unwrap()
+            .target,
+        None
+    ); // evicted
+    assert_eq!(
+        tool_event(end("id69", "read").as_bytes(), &mut starts)
+            .unwrap()
+            .target
+            .as_deref(),
+        Some("f69")
+    );
 }

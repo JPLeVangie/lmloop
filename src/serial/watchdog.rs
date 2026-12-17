@@ -2,7 +2,7 @@
 
 use super::policy::{Policy, Task, Watchdog};
 use super::{Files, digest, paths_overlap, write_json};
-use crate::protocol::{Progress, ToolEvent, tool_event};
+use crate::protocol::{Progress, ToolEvent, ToolStarts, tool_event};
 use crate::state::{self, Error, Result, io_err};
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
@@ -244,6 +244,8 @@ pub(super) struct Dog<'a> {
     dirty: bool,
     line: Vec<u8>,
     skipping: bool,
+    /// Pi `tool_execution_start` targets awaiting their `tool_execution_end` (bounded).
+    starts: ToolStarts,
     prev: Option<(String, u64, u64)>,
     /// Scoped-file fingerprint, taken lazily at most once per stdout chunk.
     fp: Option<Option<u64>>,
@@ -284,6 +286,7 @@ impl<'a> Dog<'a> {
             dirty: true,
             line: Vec::new(),
             skipping: false,
+            starts: ToolStarts::default(),
             prev: None,
             fp: None,
             ev: WatchdogEvidence {
@@ -336,7 +339,7 @@ impl<'a> Dog<'a> {
             }
             if part.last() == Some(&b'\n') {
                 if !self.skipping
-                    && let Some(t) = tool_event(&self.line)
+                    && let Some(t) = tool_event(&self.line, &mut self.starts)
                 {
                     self.tool(t);
                 }
