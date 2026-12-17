@@ -196,6 +196,8 @@ function leaseText(l) {
   return "free";
 }
 const KIND = { serial_fixture: "Serial fixture run", serial_pilot: "Run", diagnostic_gate: "Diagnostic gate run", invalid: "Unreadable run" };
+// A graceful stop can wait a whole session; the badge says when it lands.
+const CONTROL_PENDING = { PAUSE: "Pausing after this session", STOP: "Stopping after this session", "STOP-NOW": "Stopping now" };
 
 /* ───── sync indicator ───── */
 function renderSync(mode) {
@@ -403,7 +405,7 @@ function applyDetail(v) {
     const out = [phaseBadge(v)];
     if (v.owner_lost) out.push(badge("worker gone", "lost"));
     if (v.decision) out.push(badge(words(v.decision.decision), v.decision.decision === "approved" ? "ok" : "warn"));
-    for (const c of v.pending_controls || []) out.push(badge(`${c} pending`, "warn"));
+    for (const c of v.pending_controls || []) out.push(badge(CONTROL_PENDING[c] || `${c} pending`, "warn"));
     return out;
   });
   $("d-status").textContent = activityHeadline(v);

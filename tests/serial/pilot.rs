@@ -35,6 +35,13 @@ fn fixture_refuses_the_opencode_launcher_but_a_pilot_commits_with_the_gate() {
     assert_eq!(st["run"]["phase"], "complete");
     let text = s.lmloop(&["status", "p1"], None).stdout;
     assert!(String::from_utf8_lossy(&text).contains("gate-checked commit"));
+    assert!(!String::from_utf8_lossy(&text).contains("requested"));
+    s.control("p1", "STOP");
+    let text = s.lmloop(&["status", "p1"], None).stdout;
+    assert!(
+        String::from_utf8_lossy(&text).contains("stop requested: ends after the current session")
+    );
+    std::fs::remove_file(s.run_dir("p1").join("STOP")).unwrap();
 
     // Completed pilot: resume is a clean no-op and re-running the same id is refused.
     let head = s.head();

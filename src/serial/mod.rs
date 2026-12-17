@@ -2230,6 +2230,18 @@ pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
             f.task, f.reason, f.detail
         )),
     );
+    // A graceful stop can wait a whole session; say so instead of looking ignored.
+    let text = [
+        ("PAUSE", "pause requested: parks after the current session"),
+        ("STOP", "stop requested: ends after the current session"),
+        (
+            "STOP-NOW",
+            "stop now requested: cancelling the current session",
+        ),
+    ]
+    .iter()
+    .filter(|(f, _)| fs::symlink_metadata(dir.join(f)).is_ok())
+    .fold(text, |t, (_, line)| format!("{t}\n{line}"));
     let watchdog = read_watchdog(dir).ok().flatten();
     let text = match st.loop_state.as_ref().and_then(|l| l.review.as_ref()) {
         Some(r) if r.feedback.is_some() && !r.approved => format!(
