@@ -1506,8 +1506,6 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                     &pi_tools.join(","),
                     "--model",
                     &format!("9router/{}", cfg.model),
-                    "--",
-                    &args.prompt,
                 ]);
         }
         Harness::Opencode { opencode, .. } => {
@@ -1568,7 +1566,12 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
         }
     }
 
-    bwrap.stdin(Stdio::null());
+    // Pi takes the prompt on stdin, never argv: a worker's own `pkill -f <path>`
+    // matches every in-sandbox process whose command line holds the task text,
+    // which SIGTERMed pi itself (exit 143). ponytail: OpenCode still gets argv;
+    // move it to stdin once `opencode run` reading piped stdin is verified.
+    let pi = matches!(cfg.harness, Harness::Pi { .. });
+    bwrap.stdin(if pi { Stdio::piped() } else { Stdio::null() });
     crate::gate::bind_to_parent(&mut bwrap);
     let worker_res = bwrap.spawn();
     unsafe {
@@ -1578,6 +1581,13 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
     }
     guard.worker =
         Some(worker_res.map_err(|e| (75, format!("failed to spawn bwrap worker: {e}")))?);
+    if let Some(mut stdin) = guard.worker.as_mut().and_then(|w| w.stdin.take()) {
+        // A thread: a prompt past the pipe buffer must not block the supervise loop.
+        let prompt = args.prompt.clone();
+        thread::spawn(move || {
+            let _ = stdin.write_all(prompt.as_bytes());
+        });
+    }
 
     loop {
         let sig = SIGNAL_NUM.load(Ordering::SeqCst);

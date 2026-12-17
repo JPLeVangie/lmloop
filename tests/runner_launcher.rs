@@ -439,8 +439,14 @@ const assert = require('assert');
 
 (async () => {
   const args = process.argv.slice(2);
-  const prompt = args[args.length - 1];
+  const prompt = fs.readFileSync(0, 'utf8');
   const cfg = JSON.parse(prompt);
+  // A worker's `pkill -f <task text>` must not match pi or the relay.
+  for (const p of fs.readdirSync('/proc').filter(d => /^\d+$/.test(d))) {
+    let cmd = '';
+    try { cmd = fs.readFileSync(`/proc/${p}/cmdline`, 'utf8'); } catch (_) { continue; }
+    assert(!cmd.includes(cfg.marker), 'prompt leaked into argv of pid ' + p);
+  }
 
   assert.strictEqual(process.env.PI_OFFLINE, '1', 'PI_OFFLINE');
   for (const flag of ['-na', '--no-extensions', '--no-skills', '--no-mcp', '--no-session', '--tools']) {
@@ -520,6 +526,7 @@ fn pi_sandbox_isolation_and_bridge_roundtrip() {
     let prompt = json!({
         "host_home": host_home,
         "plan_file": plan_file,
+        "marker": "pkill-me-c0ffee",
     })
     .to_string();
 
