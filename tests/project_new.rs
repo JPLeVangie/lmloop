@@ -93,6 +93,30 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
         reg.contains("\"demo\"") && reg.contains("\"legacy\""),
         "{reg}"
     );
+    // The gate accepts URL-looking source (parser placeholders, server addresses), and the loop
+    // prompt carries no mandatory full-suite/syntax commands — the gate runs those itself.
+    write_private(
+        &root.join("demo/site/app/urls.js"),
+        "const API = \"http://127.0.0.1:18080/v1\";\nconst P = \"https://example.invalid/p/{id}\";\n",
+    );
+    let out = Command::new(root.join("demo/pin/gate.sh"))
+        .current_dir(root.join("demo/site"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("demo/cfg/manifest.json")).unwrap()).unwrap();
+    let prompt = manifest["loop"]["prompt"].as_str().unwrap();
+    for banned in ["node --check", "node --test ", "review.json", "500 lines"] {
+        assert!(
+            !prompt.contains(banned),
+            "prompt mandates {banned}: {prompt}"
+        );
+    }
 
     for args in [
         ["project", "new", "demo", "Again", "--root", r],

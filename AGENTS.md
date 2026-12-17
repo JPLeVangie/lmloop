@@ -11,8 +11,8 @@ don't serve that loop don't belong here. The live implementation is the Rust
 binary at the repo root; the Python described below was removed and is
 historical (`git show fac1d4c` has it).
 
-**Read `docs/design.md` before changing behaviour.** Most of what looks arbitrary
-in this codebase is load-bearing and was paid for with a failed run.
+**Before changing behaviour, read `ARCHITECTURE.md` for the loop contract
+and `docs/design.md` for the implementation constraints.**
 
 ## The invariants — do not break these
 

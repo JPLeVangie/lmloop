@@ -214,6 +214,8 @@ pub struct RunView {
     /// Committed-task handoff summary (`handoff.md`), if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
+    /// Latest model notes, separate from the engine's Git receipt.
+    pub findings: Option<String>,
     /// Start timestamp (Unix seconds) of the current or latest task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_started_unix: Option<u64>,
@@ -436,7 +438,20 @@ impl Operator {
                 .map(|p| clean(&p, true)),
             _ => None,
         };
+        let findings = match &ins.loaded {
+            Loaded::Serial(st) => st
+                .loop_state
+                .as_ref()
+                .and_then(|ls| {
+                    serial::findings_at(&dir, ls.findings_version)
+                        .ok()
+                        .flatten()
+                })
+                .map(|text| clean(&text, true)),
+            Loaded::Diagnostic(_) => None,
+        };
         Ok(RunView {
+            findings,
             plan_review,
             checklist,
             summary: summarize(&id, &dir, &ins),

@@ -24,7 +24,7 @@ const OPENCODE_POLICY: &str = include_str!("../runner/opencode_policy.json");
 const RUNNER_CONF: &str = ".config/lmloop/runner.conf";
 const PI_ROOT: &str = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
 // ponytail: one built-in profile (offline vanilla-JS PWA); add a --kind flag when a project needs another stack.
-const PROMPT: &str = "You are working in /work/site. Build and edit ONLY inside app/: an offline, dependency-free vanilla HTML/CSS/ES-module PWA (no build step, no npm, no external URLs or CDNs). Required by the end: app/index.html, app/manifest.json, app/sw.js (cache every asset; bump the cache name when assets change), and node:test tests in app/test/*.test.mjs for the pure logic. Keep modules small (JS <= 500 lines, CSS <= 600). When a file must end with exact bytes, write it with a shell command. Before finishing a session, use the shell tool to run: cd app && find . -name '*.js' -o -name '*.mjs' | xargs -r -n 1 node --check, then (once app/test/*.test.mjs exist) node --test test/*.test.mjs, and fix failures. When writing review.json, check it before finishing: 3-5 decisions, each <= 160 bytes; approach and exclusions each <= 240 bytes.";
+const PROMPT: &str = "Edit only app/ in /work/site. Build a dependency-free vanilla PWA with index.html, manifest.json and sw.js. No npm, build step or CDN. Cache local client assets for offline use, never API responses. Bump the cache version when assets change. Add focused node:test cases in app/test/*.test.mjs. Run the relevant check; the gate runs the full suite.";
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Harness {

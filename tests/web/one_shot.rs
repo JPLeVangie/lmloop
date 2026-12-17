@@ -438,7 +438,7 @@ fn web_plan_decision_records_refuses_bad_and_resumes_to_complete() {
            printf -- '- [ ] step\\n' > \"$plan\"\n\
            printf '{{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x\",\"exclusions\":\"y\"}}' > \"$(dirname \"$plan\")/review.json\"\n\
          else\n\
-           mkdir -p src; echo ok > src/a.txt; printf -- '- [x] step\\n' > \"$plan\"\n\
+           mkdir -p src; echo ok > src/a.txt; printf -- '- [x] step\\n' > \"$plan\"; echo expected ok, observed ok > \"$1\"\n\
          fi\n\
          printf '{{\"type\":\"step_start\",\"sessionID\":\"ses_%s\"}}\\n' $c\n\
          printf '{{\"type\":\"step_finish\",\"sessionID\":\"ses_%s\",\"part\":{{\"reason\":\"stop\"}}}}\\n' $c\n",

@@ -557,7 +557,7 @@ function renderActivity(v) {
 
 function renderHandoff(v) {
   const box = $("sec-handoff");
-  const text = v.handoff || "";
+  const text = [v.handoff, v.findings && `Model findings (self-reported)\n${v.findings}`].filter(Boolean).join("\n\n");
   box.hidden = !text;
   if (text) $("d-handoff").textContent = text;
 }
@@ -1264,7 +1264,7 @@ function launchRows(o, objective) {
   const l = o.limits;
   const taskWord = o.sessions ? `Up to ${o.sessions} fresh sessions, including planning; one upfront plan review` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks (fresh worker session each, with committed-task handoff)`;
   const checkoutMode = o.worktree
-    ? "The run executes in a fresh isolated Git worktree branch; the base checkout is not modified, and the worktree is kept on failure or stop."
+    ? "The run uses an isolated Git worktree. It keeps the branch and worktree for review or resume. Completion does not merge into the base checkout."
     : "The worker makes changes in the approved checkout in place; edits from a failed or stopped run are kept, not rolled back.";
   return [
     ["Policy", o.label],

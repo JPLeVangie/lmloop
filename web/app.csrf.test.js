@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -554,6 +554,17 @@ function planFixture(fetchImpl, view = planView()) {
   return { t, els };
 }
 const posts = (t) => t.mutations().map((m) => m.url);
+
+test("handoff: distinguish model notes from Git evidence and render them as text", () => {
+  const { t, els } = planFixture();
+  els["sec-handoff"] = fakeEl("details");
+  els["d-handoff"] = fakeEl("pre");
+  t.renderHandoff({ handoff: "commit 123", findings: "<b>observed</b>" });
+  assert.equal(els["d-handoff"].textContent, "commit 123\n\nModel findings (self-reported)\n<b>observed</b>");
+  t.renderHandoff({});
+  assert.equal(els["sec-handoff"].hidden, true);
+  assert.deepEqual(posts(t), []);
+});
 
 test("plan: pending review shows 3-5 decisions as text, details collapsed, no POST", () => {
   const { t, els } = planFixture();

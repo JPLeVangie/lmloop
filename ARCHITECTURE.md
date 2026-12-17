@@ -1,0 +1,75 @@
+# How lmloop finishes a long job
+
+[ETHOS.md](ETHOS.md) explains why the loop exists. This is the contract for
+changing it. A local model needs the goal in view and one small job in hand.
+Pi or OpenCode already knows how to read, edit and run code. Leave that to it.
+
+```text
+short goal → proposed checklist → operator approval
+                                     ↓
+                       fresh session, first open item ←─────┐
+                                     ↓                      │
+                        predict a result and test it        │
+                        (last item: the whole journey)      │
+                                     ↓                      │
+                        gate and commit if changed          │
+                                     ↓                      │
+                           short handoff ─── more items ────┘
+                                     ↓
+                           candidate on its branch
+```
+
+## Who does what
+
+- **The operator** sets the goal and approves the scope. Feedback goes back
+  to planning before implementation starts.
+- **The model** chooses the steps, implements one and checks what happened.
+  It owns the judgement about whether the behaviour meets the goal.
+- **lmloop** owns the budget, sandbox, run lease, accepted checklist and Git
+  checkpoint. It chooses the first open item and starts a fresh session.
+  Worker notes cannot change permissions or policy.
+- **The project gate** checks repeatable facts about the exact tree that
+  would be committed. It runs outside the model's context. A green suite
+  cannot tell us whether we built the right thing.
+
+## What crosses a session boundary
+
+Keep the objective, approved decisions and checklist. Add the current item,
+recent commits and a few lines of findings: where to look, expected versus
+observed, and what remains uncertain. Keep logs and history on disk. A new
+session should not need the previous conversation.
+
+Plan one observable result per line. “Build the API” is too large. “Starting
+a timer on one device shows it running on another” has a clear check. Split
+an oversized item by inserting steps before it. Keep the original outcome
+and the rest of the plan intact. Only the first open line can be ticked.
+Leave room for repair and a final check when planning the session budget.
+
+## What counts as done
+
+Predict the result from the goal before testing. Try a case that would expose
+a bad assumption. For example, start the server with its defaults and request
+`/`. A test that supplies the right document root can hide a broken default.
+
+A changed tree gets a gate and, only on success, a commit. On gate failure,
+keep the edits and retry the same item once if budget remains. On interruption,
+resume from a validated checkpoint. Never spend a failed attempt's tick.
+
+The last item checks the main user journey against the approved goal. Prefer
+a fresh session. The last tick requires updated findings. Show the model's
+account separately from the Git receipt. Leave gaps open. If the check
+needs a fix, it goes through the same gate. A check that changes no code needs
+no empty commit or duplicate suite run.
+
+A candidate needs a finished checklist and a clean tree at the last gated
+commit. A spent budget means stopped, not done. Publishing is a separate
+operator decision. Keep the run branch and worktree until then.
+
+## Where to change it
+
+`src/serial/` drives the loop and builds prompts. `src/plan.rs` reads bounded
+notes. `src/runner/` launches the sandboxed agent. `src/git.rs` and `src/gate.rs`
+protect the checkpoint. `src/operator.rs` gives the consoles one view of it.
+Use `tests/objective_loop.rs` to exercise the boundaries with real Git and a
+scripted worker. Use a real model run to judge whether the steps are small
+enough. If a new mechanism helps neither, leave it out.

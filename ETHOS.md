@@ -11,21 +11,23 @@ steps and holds the model to them.
 
 1. **A short goal goes in.** One or two sentences from a person, e.g. "a project
    time tracker with a big round start/stop button".
-2. **The first session plans and does nothing else.** It expands the goal into a
-   full spec and writes it down as a checklist. Each item is a bite one session
-   can finish and check: one screen, one module, one behaviour with its test.
-   No code changes in this session.
+2. **The first session plans and does nothing else.** Each checklist item names
+   one behaviour and the result a user should see. Split independent changes
+   before coding. Leave room for retries and a final check of the main user
+   journey with the real defaults. No code changes in this session.
 3. **A person approves the plan.** Or sends it back with a note. This is the
    only place a human has to steer, so the plan is kept short enough to read on
    a phone.
 4. **Each later session gets exactly one item.** The engine picks the first
    unchecked item and tells the model to finish it, verify it, tick it, and
    stop. The rest of the checklist is context, not an invitation.
-5. **The gate decides, not the model.** Work is committed only when the
-   project's gate script passes. A session that changed nothing, or failed the
-   gate, commits nothing.
-6. **The run ends when every item is ticked** or the session budget runs out.
-   Unfinished work stays in the worktree; nothing is thrown away.
+5. **The model checks the behaviour. The gate protects the commit.** Predict
+   the result from the goal and try a case that could prove it wrong. Record
+   what happened. The project gate checks the exact candidate tree. A failed
+   gate leaves the edits in place and the same item open for repair.
+6. **Completion leaves a candidate on its branch.** Check the whole journey
+   before the last tick. If the budget runs out with work open, the run stops.
+   Either way, keep the worktree.
 
 ## Rules this implies
 
@@ -43,6 +45,7 @@ steps and holds the model to them.
 
 ## For agents working on lmloop itself
 
-Follow the same ethos: pick one item, finish it, verify it, commit it. Don't
+Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing the loop.
+Pick one item, finish it, verify it, commit it. Don't
 widen scope mid-task or move the goalposts. Fixes you spot along the way go in
 the backlog (`bd create`), not into the current change.

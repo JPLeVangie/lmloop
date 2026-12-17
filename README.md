@@ -13,6 +13,10 @@ still available per project.
 Gate results are exact, but nothing here is tamper-resistant against other
 processes running as the same user.
 
+Read [ETHOS.md](ETHOS.md) for the purpose of the project and
+[ARCHITECTURE.md](ARCHITECTURE.md) for how a goal becomes a reviewed plan
+and a candidate on its own branch.
+
 ## Commands
 
 | Command | What it does |

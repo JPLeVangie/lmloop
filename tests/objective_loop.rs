@@ -297,6 +297,50 @@ fn reused_session_id_after_planning_is_rejected() {
 }
 
 #[test]
+fn final_check_keeps_the_goal_and_recent_context_without_replaying_all_commits() {
+    let e = Env::new("recent-context");
+    e.act(1, "printf -- '- [ ] journey\\n' > $plan\n");
+    for n in 2..=4 {
+        e.act(n, &format!("echo {n} > src/a.txt\n"));
+    }
+    e.act(5, "printf -- '- [x] journey\\n' > $plan\n");
+    e.run(5);
+    let prompt = e.prompt(5);
+    assert_eq!(prompt.matches("ship the feature").count(), 1);
+    assert!(prompt.contains("first unchecked one): journey"));
+    assert!(prompt.contains("s4 (commit") && prompt.contains("s3 (commit"));
+    assert!(!prompt.contains("s2 (commit"));
+    assert_eq!(e.kinds("gate_finished").len(), 3);
+    assert_eq!(e.run_json()["phase"], "complete");
+}
+
+#[test]
+fn failed_checks_do_not_send_the_next_worker_to_the_next_item() {
+    for failure in ["echo FAIL > src/a.txt", "echo partial > src/a.txt; exit 1"] {
+        let e = Env::new("retry-focus");
+        e.act(1, "printf -- '- [ ] first\\n- [ ] later\\n' > $plan\n");
+        e.act(
+            2,
+            &format!("printf -- '- [x] first\\n- [ ] later\\n' > $plan\n{failure}\n"),
+        );
+        e.act(3, "echo fixed > src/a.txt\n");
+        e.act(4, "printf -- '- [x] first\\n- [x] later\\n' > $plan\n");
+        e.run(4);
+        if failure.contains("exit") {
+            assert_eq!(e.run_json()["phase"], "failed");
+            e.lmloop(&["fixture-resume", "r1"]);
+        }
+        let retry = e.prompt(3);
+        assert!(retry.contains("first unchecked one): first\n"), "{retry}");
+        assert!(retry.contains("Retained files: [\"src/a.txt\"]"));
+        assert!(!retry.contains("current clean HEAD"));
+        assert!(e.prompt(4).contains("first unchecked one): later\n"));
+        assert_eq!(e.run_json()["phase"], "complete");
+        assert_eq!(e.kinds("task_committed").len(), 1);
+    }
+}
+
+#[test]
 fn gate_failure_retries_once_with_the_log_then_fails_and_stored_counter_tamper_refuses() {
     let e = Env::new("gate");
     e.act(1, &format!("{PLAN}echo FAIL > src/a.txt\n"));
@@ -657,10 +701,67 @@ fn edit_feedback_drives_a_fresh_planning_session_that_spends_budget_and_reviews_
 }
 
 #[test]
+fn reviewed_plan_cannot_skip_a_session_or_reuse_old_findings() {
+    for (name, plan) in [
+        ("skip", "- [x] step\\n- [x] journey"),
+        ("drop", "- [x] step"),
+        ("later", "- [ ] step\\n- [x] journey"),
+        ("rewrite", "- [x] different\\n- [ ] journey"),
+    ] {
+        let e = Env::new(name);
+        e.act(1, &format!("{RPLAN}echo '- [ ] journey' >> $plan\n"));
+        e.act(
+            2,
+            &format!(
+                "echo ok > src/a.txt\necho checked > $findings\nprintf -- '{plan}\\n' > $plan\n"
+            ),
+        );
+        assert_eq!(e.review_run(3).status.code(), Some(12));
+        e.op().plan_decision("r1", true, 1, "").unwrap();
+        e.op().resume("r1").unwrap();
+        assert!(!e.op().view("r1").unwrap().complete, "{name}");
+        assert_eq!(e.run_json()["plan"]["version"], 1, "{name}");
+        assert!(e.prompt(3).contains("first unchecked one): step"));
+    }
+    let e = Env::new("stale-evidence");
+    e.act(1, &format!("{RPLAN}echo stale > $findings\n"));
+    e.act(
+        2,
+        "echo ok > src/a.txt\nprintf -- '- [x] step\\n' > $plan\n",
+    );
+    e.act(3, "echo expected ok, observed ok > $findings\n");
+    assert_eq!(e.review_run(3).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert_eq!(e.prompts(), 3);
+    assert_eq!(e.kinds("gate_finished").len(), 1);
+    assert!(e.op().view("r1").unwrap().complete);
+}
+
+#[test]
+fn reviewed_plan_starts_open_and_can_split_in_place() {
+    let bad = Env::new("prechecked");
+    bad.act(1, &RPLAN.replace("[ ]", "[x]"));
+    assert_eq!(bad.review_run(3).status.code(), Some(10));
+    let e = Env::new("split");
+    e.act(1, RPLAN);
+    e.act(
+        2,
+        "echo ok > src/a.txt\nprintf -- '- [x] part\\n- [ ] step\\n' > $plan\n",
+    );
+    e.act(3, "printf -- '- [x] part\\n- [x] step\\n' > $plan\necho expected ok, observed ok > $findings\n");
+    assert_eq!(e.review_run(3).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert!(e.op().view("r1").unwrap().complete);
+    assert!(e.prompt(3).contains("- [x] part"));
+}
+
+#[test]
 fn approval_resumes_autonomous_work_and_all_checked_completes() {
     let e = Env::new("approve");
     e.act(1, RPLAN);
-    e.act(2, "echo 2 > src/a.txt\nprintf -- '- [x] step\\n' > $plan\n");
+    e.act(2, "echo 2 > src/a.txt\nprintf -- '- [x] step\\n' > $plan\necho expected 2, observed 2 > $findings\n");
     assert_eq!(e.review_run(2).status.code(), Some(12));
     e.op().plan_decision("r1", true, 1, "").unwrap();
     e.op().resume("r1").unwrap();
@@ -670,7 +771,13 @@ fn approval_resumes_autonomous_work_and_all_checked_completes() {
     assert_eq!(st["loop_state"]["sessions_started"], 2);
     assert!(e.prompt(2).contains("Operator-approved plan summary"));
     assert!(!e.prompt(2).contains("PLANNING ONLY"));
-    assert!(e.prompt(1).contains("use at most 1 items"));
+    assert!(e.prompt(1).contains("use at most 1 item"));
+    assert!(e.prompt(1).contains("observable behavior"));
+    assert!(
+        e.prompt(2)
+            .contains("Last item: check the main user journey")
+    );
+    assert!(e.prompt(2).contains("expected vs observed"));
     assert!(
         e.prompt(2)
             .contains("item (the first unchecked one): step\n")
@@ -678,6 +785,7 @@ fn approval_resumes_autonomous_work_and_all_checked_completes() {
     assert!(!e.prompt(1).contains("first unchecked one"));
     let view = serde_json::to_value(e.op().view("r1").unwrap()).unwrap();
     assert_eq!(view["checklist"], "- [x] step\n");
+    assert_eq!(view["findings"], "expected 2, observed 2");
     let pr = pending(&e);
     assert_eq!(
         (pr["approved"].clone(), pr["pending"].clone()),
@@ -742,7 +850,7 @@ fn budget_final_nodiff_and_cas_recovery_complete_and_dirty_edit_resume_refuses()
         2,
         "echo done > src/a.txt\nprintf -- '- [x] code\\n- [ ] check\\n' > $plan\n",
     );
-    e.act(3, "printf -- '- [x] code\\n- [x] check\\n' > $plan\n");
+    e.act(3, "printf -- '- [x] code\\n- [x] check\\n' > $plan\necho expected done, observed done > $findings\n");
     assert_eq!(e.review_run(3).status.code(), Some(12));
     e.op().plan_decision("r1", true, 1, "").unwrap();
     e.op().resume("r1").unwrap();
@@ -760,7 +868,7 @@ fn budget_final_nodiff_and_cas_recovery_complete_and_dirty_edit_resume_refuses()
     c.act(1, RPLAN);
     c.act(
         2,
-        "echo ok > src/a.txt\nprintf -- '- [x] step\\n' > $plan\n",
+        "echo ok > src/a.txt\nprintf -- '- [x] step\\n' > $plan\necho expected ok, observed ok > $findings\n",
     );
     assert_eq!(c.review_run(2).status.code(), Some(12));
     c.op().plan_decision("r1", true, 1, "").unwrap();
@@ -795,5 +903,47 @@ fn budget_final_nodiff_and_cas_recovery_complete_and_dirty_edit_resume_refuses()
     assert_eq!(
         fs::read_to_string(d.0.join("repo/src/a.txt")).unwrap(),
         "local-edit\n"
+    );
+}
+
+#[test]
+fn completed_reviewed_runs_retain_their_branch_and_worktree_with_unchanged_base() {
+    let e = Env::new("retain");
+    mkdir_private(&e.0.join("worktrees"));
+    e.act(1, RPLAN);
+    e.act(
+        2,
+        "echo 2 > src/a.txt\nprintf -- '- [x] step\\n' > $plan\n\
+         printf 'files: src/a.txt\\nexpected: candidate retained for review, observed: gated commit holds the edits\\nnext risk: none\\n' > $findings\n",
+    );
+    let m = e.manifest(2);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    v["worktree"] = json!({"root": e.0.join("worktrees"), "branch_prefix": "retain"});
+    fs::write(&m, v.to_string()).unwrap();
+    let base = e.head_tree("HEAD");
+    let o = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(12), "{o:?}");
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    // The completed candidate stays reviewable: branch and worktree retained, base untouched.
+    let wt = &st["worktree"];
+    assert_eq!(wt["branch"], "retain/r1", "{st}");
+    let dir = PathBuf::from(wt["path"].as_str().unwrap());
+    assert!(dir.is_dir(), "worktree retained: {}", dir.display());
+    e.git(&["show-ref", "--verify", "refs/heads/retain/r1"]);
+    assert_eq!(e.head_tree("HEAD"), base, "base checkout moved");
+    assert!(
+        e.kinds("worktree_closed").is_empty(),
+        "{:?}",
+        e.kinds("worktree_closed")
+    );
+    assert_eq!(e.kinds("run_completed").len(), 1);
+    // The final tick's updated findings were accepted.
+    assert!(
+        st["loop_state"]["findings_version"].as_u64().unwrap() >= 1,
+        "{st}"
     );
 }

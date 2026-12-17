@@ -18,10 +18,15 @@ Work is never lost. Fixed task manifests (`pilot-run`, `run --manifest`,
    budget).
 2. The operator reviews that exact policy, then the run starts in an isolated
    worktree.
-3. The worker writes or updates the plan, then does the next bounded step.
-4. The gate runs on the exact tree. Only a passing tree is committed.
-5. A fresh session gets the objective, the accepted plan, the handoff and the
-   checkpoint commit. Back to 3.
+3. The worker tackles one behaviour. It predicts the result from the objective,
+   checks it through the real entry point and records what happened in the
+   findings. The last checklist item should exercise the main user journey.
+4. The gate checks the exact candidate tree. A failed attempt leaves the
+   accepted checklist in place. If budget allows, a fresh session gets one
+   retry with the retained edits and gate output. Only a passing tree is
+   committed. A clean checklist-only checkpoint needs no new commit.
+5. A fresh session gets the objective, accepted checklist, findings and recent
+   commits. Back to 3.
 6. The run ends at candidate complete, budget exhausted, stop or failure.
 7. Completion reports the result, checks and unresolved work. No final approval
    is required.
@@ -60,22 +65,26 @@ approval is offered for objective loops. Legacy executor decisions are unchanged
   reviewed policy.
 - **Plan.** One small, versioned plan file that the worker may write, kept out
   of commit scopes and apart from trusted run state. The engine validates it
-  after every session. A malformed or oversize plan is rejected and the previous
-  version stays. The engine never parses the worker's final message to authorize
-  anything.
+  at a clean checkpoint or after the gate passes. Reviewed plans start unchecked.
+  A session may tick only the first open line. To split it, insert smaller steps
+  immediately before it, retaining the original outcome. Reject malformed updates,
+  deleted or rewritten items and extra ticks. Preserve the prior checklist and
+  any gate-passed edits. The engine never parses the worker's final message.
 - **Handoff.** Bounded worker-written findings, plus a receipt the engine builds
   from the commits it made. If the findings are missing or too large, the last
   good handoff is kept. The receipt only lists commits the engine recorded.
 - **Completion.** A task count, including running out of manifest tasks, never
   means the objective is complete. A planning session commits nothing; before
   approval it cannot complete the run. Candidate complete means the worker
-  marked every plan item done and the gate passed on a clean tree. That does not
-  prove the objective is met. Completion is checked before budget exhaustion,
+  marked every plan item done and the clean tree matches the last gated commit.
+  The final tick in a reviewed run needs updated findings from that session.
+  This is the model's account of the check, not proof the objective was met.
+  Completion keeps the branch and worktree. It is checked before budget exhaustion,
   including recovery of a landed final-session commit. Otherwise a spent budget
   is `stopped`. Approval never merges or pushes.
 - **Failure and stop.** Failed and stopped runs keep every byte of uncommitted
-  work. A failing gate commits nothing; the run becomes `failed` and the edits
-  stay in the worktree. Resume reuses the same run ID from a safe, exclusively
+  work. A failing gate commits nothing. A loop retries once if budget remains,
+  then stops as `failed` if the retry fails. Resume reuses the same run ID from a safe, exclusively
   owned checkpoint, and the fresh session starts from the retained edits. Work
   is never reset or deleted to make resume easier. Stopped and failed runs
   share one resume path (`lm-1x4.8.5`). An owner lost mid-session is
@@ -102,8 +111,8 @@ Each needs a fixture test with no live model.
    two later sessions each commit a tree whose hash matches the tree the gate
    passed. Each session is a new process whose prompt holds the objective, the
    accepted plan and the handoff.
-3. A failing gate commits nothing, leaves the run `failed` with the edits in
-   place, and resume continues from those edits.
+3. A failing gate commits nothing. A retry or resume continues the same item
+   with the edits in place, even if the worker ticked it before the failure.
 4. STOP-NOW after tracked and untracked edits, then resume: every edited byte is
    still present and earlier commits are unchanged.
 5. A plan that is oversize, malformed or claims extra scope is rejected, the

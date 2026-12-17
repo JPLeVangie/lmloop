@@ -152,16 +152,23 @@ pub fn next_item(plan: &str) -> Option<&str> {
 
 /// Prompt block for a loop work session: the one item it must finish, then stop.
 pub(super) fn focus_block(accepted: Option<&str>) -> String {
-    let Some(item) = accepted.and_then(next_item) else {
+    let plan = accepted.unwrap_or_default();
+    let Some(item) = next_item(plan) else {
         return String::new();
     };
-    let mut end = item.len().min(FOCUS_LABEL_BYTES);
-    while !item.is_char_boundary(end) {
-        end -= 1;
-    }
+    let check = if plan
+        .lines()
+        .filter(|l| l.starts_with("- [ ] "))
+        .nth(1)
+        .is_none()
+    {
+        "Last item: check the main user journey against the goal using real defaults. Update findings.md with what you tried and saw before the final tick. Leave gaps open."
+    } else {
+        "Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case."
+    };
     format!(
-        "\n\nThis session's item (the first unchecked one): {}\nDo ONLY this item. Finish it, verify it, mark it `- [x]` in the checklist, then stop; do not start the next item. If it is too big for one session, split it into smaller unchecked items in its place, do the first, and stop.",
-        &item[..end]
+        "\n\nThis session's item (the first unchecked one): {}\nDo only this item. Use the checklist above, even if plan.md differs. Keep every line. To split, insert smaller steps before this one. Read targeted lines, limit tool output, avoid process dumps. {check} Tick only the first verified step in plan.md and stop.",
+        &item[..item.floor_char_boundary(FOCUS_LABEL_BYTES)]
     )
 }
 
@@ -185,9 +192,44 @@ pub fn plan_at(dir: &Path, version: u32) -> Result<Option<String>> {
     Ok(Some(text.to_string()))
 }
 
-/// Read the worker's plan after a settled session. A bad file never fails the task and never
-/// replaces the last good version; only an orphaned engine version file fails closed.
-pub(super) fn ingest_plan(c: &mut Ctx, task: &str) -> Result<Option<Finish>> {
+/// A split inserts steps before the current item, leaving its approved outcome in view.
+/// Compare parsed lines so whitespace alone never buys a session of progress.
+fn check_progress(
+    old: &str,
+    new: &str,
+    fresh_findings: bool,
+) -> std::result::Result<(), &'static str> {
+    fn items(text: &str) -> Vec<(bool, &str)> {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| (l.starts_with("- [x] "), l[6..].trim()))
+            .collect()
+    }
+    let old = items(old);
+    let mut new = items(new);
+    let Some(i) = old.iter().position(|(done, _)| !done) else {
+        return Err("no_open_item");
+    };
+    if new.len() < old.len() || new[..i] != old[..i] {
+        return Err("checklist_changed");
+    }
+    let extra = new.len() - old.len();
+    let tick = new[i].0;
+    new[i].0 = false;
+    if new[i + extra..] != old[i..] || new[i..i + extra].iter().any(|(done, _)| *done) {
+        return Err("checklist_changed");
+    }
+    if extra == 0 && !tick {
+        return Err("no_progress");
+    }
+    if tick && new[i + 1..].iter().all(|(done, _)| *done) && !fresh_findings {
+        return Err("final_findings_missing");
+    }
+    Ok(())
+}
+
+/// Reject a bad update without losing the last good checklist or a gate-passed edit.
+pub(super) fn ingest_plan(c: &mut Ctx, task: &str, fresh_findings: bool) -> Result<Option<Finish>> {
     let Some(ps) = c.st.plan.clone() else {
         return Ok(None);
     };
@@ -196,6 +238,29 @@ pub(super) fn ingest_plan(c: &mut Ctx, task: &str) -> Result<Option<Finish>> {
         Ok(Some(b)) => plan::parse(&b).map(str::to_owned),
         Err(r) => Err(r),
     };
+    let current = accepted_plan(c)?;
+    let reviewed =
+        c.st.policy
+            .loop_
+            .as_ref()
+            .is_some_and(|l| l.require_plan_approval);
+    let approved =
+        c.st.loop_state
+            .as_ref()
+            .and_then(|ls| ls.review.as_ref())
+            .is_some_and(|r| r.approved);
+    let verdict = verdict.and_then(|text| {
+        if reviewed && !approved && text.lines().any(|l| l.starts_with("- [x] ")) {
+            return Err("planning_items_must_be_open");
+        }
+        if approved
+            && let Some(old) = current.as_deref()
+            && old != text
+        {
+            check_progress(old, &text, fresh_findings)?;
+        }
+        Ok(text)
+    });
     let text = match verdict {
         Ok(t) => t,
         Err(reason) => {
@@ -204,10 +269,17 @@ pub(super) fn ingest_plan(c: &mut Ctx, task: &str) -> Result<Option<Finish>> {
                 Some(task),
                 json!({ "reason": reason, "version": ps.version }),
             )?;
+            if reviewed && !approved {
+                return c.fail(
+                    task,
+                    "plan_invalid",
+                    &format!("planning checklist: {reason}"),
+                );
+            }
             return Ok(None);
         }
     };
-    if accepted_plan(c)?.as_deref() == Some(text.as_str()) {
+    if current.as_deref() == Some(text.as_str()) {
         return Ok(None);
     }
     let Some(version) = ps.version.checked_add(1) else {
@@ -252,7 +324,7 @@ pub(super) fn findings_block(st: &RunState, accepted: Option<&str>) -> String {
         return String::new();
     };
     let mut out = format!(
-        "\n\nRetain findings for later sessions at {}: UTF-8 text, at most {} bytes.",
+        "\n\nRetain findings at {} (UTF-8, max {} bytes). Replace the old notes with a few lines: relevant files/interfaces, expected vs observed, next risk. Skip history and raw logs.",
         ps.dir.join(FINDINGS_FILE).display(),
         plan::MAX_FINDINGS_BYTES
     );
@@ -264,11 +336,18 @@ pub(super) fn findings_block(st: &RunState, accepted: Option<&str>) -> String {
 
 /// The accepted findings, re-read from the engine's own versioned file; missing/unsafe fails closed.
 pub(super) fn accepted_findings(c: &Ctx) -> Result<Option<String>> {
-    let Some(ls) = c.st.loop_state.as_ref().filter(|l| l.findings_version > 0) else {
+    findings_at(
+        c.dir,
+        c.st.loop_state.as_ref().map_or(0, |l| l.findings_version),
+    )
+}
+
+pub(crate) fn findings_at(dir: &Path, version: u32) -> Result<Option<String>> {
+    if version == 0 {
         return Ok(None);
-    };
-    let name = findings_name(ls.findings_version);
-    let bytes = plan::read_in_cap(c.dir, &name, true, plan::MAX_FINDINGS_BYTES)
+    }
+    let name = findings_name(version);
+    let bytes = plan::read_in_cap(dir, &name, true, plan::MAX_FINDINGS_BYTES)
         .ok()
         .flatten()
         .ok_or_else(|| Error::new("findings", format!("accepted {name} is missing or unsafe")))?;
@@ -362,8 +441,8 @@ pub(super) fn review_block(st: &RunState, planning: bool, review: Option<&PlanRe
             .map_or(0, |l| l.max_sessions)
             .saturating_sub(st.loop_state.as_ref().map_or(0, |l| l.sessions_started));
         out.push_str(&format!(
-            "\nExpand the objective into a complete spec, then break it into checklist items. Each later session works on exactly one item, so size each one for a single session to finish and verify (one module, screen or behaviour, with its test), order them so each builds on the last, and use at most {} items.",
-            left.max(1)
+            "\nInspect only the entry points needed to plan. Write short unchecked lines, one observable behavior and expected result each. Split independent routes and workflows. Order by dependency. Finish with a check of the main user journey through real defaults against the goal, in a fresh session if possible. Reserve retry room; use at most {} item{}. If scope won't fit, propose exclusions for review rather than bundling work.",
+            left.saturating_sub(left / 8).max(1), if left <= 1 { "" } else { "s" }
         ));
         if let Some(fb) = review.and_then(|r| r.feedback.as_deref()) {
             out.push_str(&format!(

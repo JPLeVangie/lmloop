@@ -94,12 +94,11 @@ dialog.
 `VAULT_PROFILE`, `UPSTREAM`, `MODEL`, plus `OPENCODE` for OpenCode projects and
 optionally `PI_ROOT` (default `~/.local/lib/node_modules/@earendil-works/pi-coding-agent`).
 
-Each run gets one worktree, `~/lmloop/ID/worktrees/RUN`. When a loop finishes
-its checklist the branch fast-forwards onto `site/main` and the worktree and
-branch are removed (`worktree_closed` event). A diverged or dirty tree is kept
-for a manual merge. Stopped runs keep theirs so they can resume. Delete an
-abandoned one with `git -C ~/lmloop/ID/site worktree remove --force ../worktrees/RUN`,
-then `git -C ~/lmloop/ID/site branch -D lmloop/RUN`.
+Each run keeps its worktree at `~/lmloop/ID/worktrees/RUN`. Completion leaves
+the candidate on `lmloop/RUN` without moving `site/main`. Review the changes
+with `git -C ~/lmloop/ID/site diff main...lmloop/RUN` and the model's findings
+in the run handoff before deciding whether to merge. Stopped and failed runs
+keep the same checkout for resume.
 
 ## Resume a failed run
 
