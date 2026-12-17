@@ -84,7 +84,10 @@ const MAX_EXPORT_ENTRIES: usize = 5000;
 const MAX_EXPORT_BYTES: u64 = 256 << 20;
 /// Per-stream capture for a worker (a gate keeps 128 KiB): a skill-heavy session emits far more
 /// than that, and a truncated stream is still refused, never read as partial evidence.
-const WORKER_STREAM_BYTES: usize = 8 << 20;
+/// ponytail: Pi writes one ~250 B `message_update` line per token (~90% of its stream), so a
+/// 14-minute Pi session filled 8 MiB. 64 MiB is ~4x the longest seen; filter those lines at
+/// capture if sessions outgrow it.
+const WORKER_STREAM_BYTES: usize = 64 << 20;
 
 /// Preserve replaceable evidence before retrying. Logs keep their unique filenames and the
 /// journal remains append-only; neither needs copying. Incomplete archive files are never reused.
