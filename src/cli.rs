@@ -169,6 +169,9 @@ struct FixtureResumeArgs {
     /// Explicit worker idle watchdog override for a failed run (1-3600 seconds).
     #[arg(long)]
     idle_secs: Option<u64>,
+    /// Switch a failed OpenCode loop to this project's Pi profile. Keep the original snapshot.
+    #[arg(long)]
+    pi: bool,
 }
 
 #[derive(Args)]
@@ -306,7 +309,7 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
             match state::validate_run_id(&a.run_id) {
                 Ok(id) => finish(
                     &id,
-                    serial::resume_with_idle(&store, &id, a.idle_secs, || {})?,
+                    serial::resume_with_options(&store, &id, a.idle_secs, a.pi, || {})?,
                 ),
                 Err(m) => Ok(usage_error(&m)),
             }

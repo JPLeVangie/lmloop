@@ -15,6 +15,32 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const EVENT_VERSION: u32 = 1;
+/// The agent-local backend has one 96 Ki-token slot, shared by prompt and reply.
+pub const CONTEXT_WINDOW: u64 = 98_304;
+
+/// Count a single completed turn, including cached input. Do not add turns together:
+/// each already contains the conversation. Never interrupt a tool or a final stop.
+pub(crate) fn context_boundary(line: &[u8]) -> Option<u64> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let (usage, fields) = match v["type"].as_str()? {
+        "turn_end" if matches!(v["message"]["stopReason"].as_str()?, "toolUse" | "length") => (
+            &v["message"]["usage"],
+            ["/input", "/output", "/cacheRead", "/cacheWrite"],
+        ),
+        "step_finish" if matches!(v["part"]["reason"].as_str()?, "tool-calls" | "length") => (
+            &v["part"]["tokens"],
+            ["/input", "/output", "/cache/read", "/cache/write"],
+        ),
+        _ => return None,
+    };
+    let parts = fields
+        .iter()
+        .filter_map(|p| usage.pointer(p)?.as_u64())
+        .fold(0u64, u64::saturating_add);
+    let tokens = parts.max(usage["totalTokens"].as_u64().unwrap_or(0));
+    // Leave a third of the slot for overshoot from the last tool result and generation.
+    (tokens >= CONTEXT_WINDOW * 2 / 3).then_some(tokens)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Summary {

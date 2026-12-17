@@ -6,7 +6,7 @@
 
 use clap::Args;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -31,6 +31,9 @@ const RESERVED_SANDBOX_PREFIXES: &[&str] = &[
     "/sbhome", "/sbcfg",
 ];
 const PI_TOOLS_ALLOWLIST: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
+/// Max output tokens for the shared 96 Ki-token slot (pi `maxTokens`), paired with
+/// `protocol::CONTEXT_WINDOW`.
+pub const MAX_TOKENS: u64 = 16_384;
 const BRIDGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const VAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DIR_ENTRIES: usize = 10_000;
@@ -697,6 +700,42 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
     ))
 }
 
+/// Validate the exact bytes that will become the new run-local snapshot. The old
+/// OpenCode executable need no longer exist. No route or credential changes.
+pub(crate) fn pi_replacement(original: &Path, project: &Path) -> LResult<Vec<u8>> {
+    let project = check_private_dir(project, "project directory")?;
+    if project.file_name().and_then(|p| p.to_str()) != Some("project") {
+        return fail76("--pi requires a scaffolded project directory");
+    }
+    let cfg = check_private_dir(&project.with_file_name("cfg"), "config directory")?;
+    let saved = read_private_file(original, "original snapshot", 16384)?;
+    let old = deserialize_strict_json(&saved).map_err(|e| (76, e))?;
+    let bytes = read_private_file(&cfg.join("runner.json"), "Pi config", 16384)?;
+    let (new, _) = parse_runner_config(&bytes)?;
+    let Harness::Pi { pi_models_sha, .. } = new.harness else {
+        return fail76("switch this project to Pi before using --pi");
+    };
+    let candidate = deserialize_strict_json(&bytes).map_err(|e| (76, e))?;
+    if old["harness"] != "opencode"
+        || ["node", "vault_env", "vault_profile", "model", "upstream"]
+            .iter()
+            .any(|k| old[*k] != candidate[*k])
+        || ["node", "vault_env"]
+            .iter()
+            .any(|k| old["sha256"][*k] != candidate["sha256"][*k])
+    {
+        return fail76(
+            "--pi requires an OpenCode snapshot with matching model, upstream, node and Vault settings",
+        );
+    }
+    let models = read_private_file(&project.join("pi-models.json"), "pi-models.json", 65536)?;
+    if !ct_eq(&hash_bytes(&models), &pi_models_sha) {
+        return fail76("sha256 mismatch for pi-models.json");
+    }
+    validate_pi_models(&models, &new.model).map_err(|e| (76, e))?;
+    Ok(bytes)
+}
+
 fn validate_pi_models(bytes: &[u8], expected_model: &str) -> Result<(), String> {
     let val = deserialize_strict_json(bytes).map_err(|e| format!("pi-models.json: {e}"))?;
     let root = val
@@ -747,6 +786,15 @@ fn validate_pi_models(bytes: &[u8], expected_model: &str) -> Result<(), String> 
     if input.is_empty() || !input.iter().all(|v| v.as_str().is_some()) {
         return Err("pi-models.json model.input must be a non-empty array of strings".into());
     }
+    for k in ["contextWindow", "maxTokens"] {
+        if let Some(v) = m.get(k)
+            && !matches!(v.as_u64(), Some(n) if n > 0)
+        {
+            return Err(format!(
+                "pi-models.json model.{k} must be a positive integer"
+            ));
+        }
+    }
     for forbidden in ["baseUrl", "apiKey", "headers", "api"] {
         if m.contains_key(forbidden) {
             return Err(format!(
@@ -755,6 +803,27 @@ fn validate_pi_models(bytes: &[u8], expected_model: &str) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Sandbox copy of validated Pi `models.json` bytes: match the new profile on the
+/// model entry. A missing or excessive limit is capped; a smaller one stays
+/// (missing `contextWindow` means pi's 128k default, so it fills the cap).
+/// ponytail: whole-doc re-serialize (serde_json sorts keys); byte-splice only if
+/// a sandbox-copy diff ever matters.
+pub fn sandbox_pi_models(validated: &[u8]) -> Result<Vec<u8>, String> {
+    let mut val = deserialize_strict_json(validated).map_err(|e| format!("pi-models.json: {e}"))?;
+    let m = val
+        .pointer_mut("/providers/9router/models/0")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "pi-models.json model entry missing".to_string())?;
+    for (k, cap) in [
+        ("contextWindow", crate::protocol::CONTEXT_WINDOW),
+        ("maxTokens", MAX_TOKENS),
+    ] {
+        let capped = m.get(k).and_then(Value::as_u64).unwrap_or(cap).min(cap);
+        m.insert(k.to_string(), json!(capped));
+    }
+    serde_json::to_vec(&val).map_err(|e| e.to_string())
 }
 
 fn validate_plan_dir(
@@ -906,7 +975,9 @@ fn clear_cloexec(fd: RawFd) -> LResult<()> {
 fn make_data_pipe(content: &[u8]) -> LResult<RawFd> {
     let (r, w) = make_pipe_cloexec()?;
     let mut wf = unsafe { File::from_raw_fd(w) };
-    if wf.write_all(content).is_err() {
+    // No reader exists until bwrap starts. Linux may shrink new pipes under load.
+    let capacity = unsafe { libc::fcntl(w, libc::F_GETPIPE_SZ) };
+    if capacity <= 0 || content.len() > capacity as usize || wf.write_all(content).is_err() {
         unsafe { libc::close(r) };
         return fail75("failed to write bwrap data pipe");
     }
@@ -1066,7 +1137,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
     let approved_wt_root =
         read_trimmed_private(&proj_dir.join("approved_wt_root"), "approved_wt_root")?;
 
-    let harness_cfg_path = match &cfg.harness {
+    let (harness_cfg_path, sandbox_cfg) = match &cfg.harness {
         Harness::Pi { pi_models_sha, .. } => {
             let p = proj_dir.join("pi-models.json");
             let bytes = read_private_file(&p, "pi-models.json", 65536)?;
@@ -1074,7 +1145,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 return fail76("sha256 mismatch for pi-models.json");
             }
             validate_pi_models(&bytes, &cfg.model).map_err(|e| (76, e))?;
-            p
+            (p, sandbox_pi_models(&bytes).map_err(|e| (76, e))?)
         }
         Harness::Opencode {
             opencode_config_sha,
@@ -1087,12 +1158,15 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             }
             let expected: Value = serde_json::from_str(include_str!("opencode_policy.json"))
                 .map_err(|_| (76, "invalid embedded opencode_policy.json".to_string()))?;
-            let worker_cfg = deserialize_strict_json(&bytes)
+            let mut worker_cfg = deserialize_strict_json(&bytes)
                 .map_err(|_| (76, "OpenCode config must be strict JSON".to_string()))?;
             if worker_cfg != expected || cfg.model != "agent-local" {
                 return fail76("OpenCode config must match the reviewed bridge-only policy");
             }
-            p
+            // Preserve pinned host bytes. Apply the local limit only to the sandbox copy.
+            worker_cfg["providers"]["9router"]["models"]["agent-local"]["limit"]["context"] =
+                json!(crate::protocol::CONTEXT_WINDOW);
+            (p, worker_cfg.to_string().into_bytes())
         }
     };
 
@@ -1258,6 +1332,16 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             return Err(e);
         }
     };
+    let sandbox_cfg_fd = match make_data_pipe(&sandbox_cfg) {
+        Ok(fd) => fd,
+        Err(e) => {
+            unsafe {
+                libc::close(pw_fd);
+                libc::close(gr_fd);
+            }
+            return Err(e);
+        }
+    };
 
     let mut bwrap = Command::new(BWRAP);
     bwrap
@@ -1377,8 +1461,8 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 .arg("--ro-bind")
                 .arg(pi_package_json)
                 .arg("/opt/pi/package.json")
-                .arg("--ro-bind")
-                .arg(&harness_cfg_path)
+                .args(["--perms", "0444", "--ro-bind-data"])
+                .arg(sandbox_cfg_fd.to_string())
                 .arg("/sbcfg/pi-agent/models.json")
                 .args([
                     "--",
@@ -1436,8 +1520,14 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 ])
                 .arg(opencode)
                 .arg("/opt/opencode")
-                .args(["--dir", "/sbhome/.config/opencode", "--ro-bind"])
-                .arg(&harness_cfg_path)
+                .args([
+                    "--dir",
+                    "/sbhome/.config/opencode",
+                    "--perms",
+                    "0444",
+                    "--ro-bind-data",
+                ])
+                .arg(sandbox_cfg_fd.to_string())
                 .arg("/sbhome/.config/opencode/opencode.jsonc")
                 .args([
                     "--",
@@ -1469,6 +1559,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
     unsafe {
         libc::close(pw_fd);
         libc::close(gr_fd);
+        libc::close(sandbox_cfg_fd);
     }
     guard.worker =
         Some(worker_res.map_err(|e| (75, format!("failed to spawn bwrap worker: {e}")))?);

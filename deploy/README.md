@@ -123,9 +123,19 @@ except a relay to the host bridge, the worktree at `/work/site`, and the per-run
 plan directory at its exact host path. Progress and project-control directories
 stay outside the sandbox.
 
-A new run copies `cfg/runner.json` into its run directory as `runner.json`, and
-every task and resume of that run reads the copy. Editing the project's config
-affects new runs only. Runs started before this change still read the live file.
+New runs save `cfg/runner.json` as `runner.json` in the run directory. Ordinary
+resumes use that copy. Older runs without a snapshot still read the live file.
+
+After switching a project to Pi, use `lmloop resume RUN_ID --pi` to **start**
+a failed OpenCode loop on Pi. The model, upstream, Node and Vault settings
+must match. lmloop saves a separate Pi snapshot for this and later sessions,
+keeps the original, and records the switch in `run_resume_requested`. Browser
+Resume alone keeps the current harness. Keep both project policy files.
+
+At 65,536 tokens in a tool turn, `context_handoff` starts a fresh session
+on the same item. The 98,304-token window leaves room for a large tool result.
+Handoffs count against the session limit. Two consecutive handoffs with no
+new edits on the second stop for review.
 
 Model route: worker → `lmloop runner relay` (in the sandbox) → Unix socket →
 `lmloop runner bridge` (host, one endpoint) → the upstream in `runner.json`. The

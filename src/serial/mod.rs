@@ -147,6 +147,9 @@ pub struct LoopState {
     pub session_id_overflow: bool,
     #[serde(default)]
     pub findings_version: u32,
+    /// A session boundary, not a completed item. Also bounds repeated empty handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     /// Latest upfront plan review (opt-in `require_plan_approval`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<PlanReview>,
@@ -854,6 +857,60 @@ fn gate_failure_block(log: &Path) -> String {
     )
 }
 
+/// Keep only scoped edits. `retry_repo` rechecks the live tree and export before reuse.
+fn context_handoff(
+    c: &mut Ctx,
+    repo: &Repo,
+    t: &Task,
+    planning: bool,
+    tokens: u64,
+    rec: &GateRecord,
+) -> Result<Option<Finish>> {
+    let id = t.id.as_str();
+    let scopes: Vec<_> = t.scopes.iter().map(String::as_str).collect();
+    let checked = match Repo::open_failed_retry(c.st.active_repo(), &repo.head, &scopes) {
+        Ok(r) if r.ref_name == repo.ref_name => r,
+        Ok(_) => return c.fail(id, "head_moved", "branch changed during context handoff"),
+        Err(e) => return c.fail(id, e.kind, &e.message),
+    };
+    let scratch = c.dir.join("scratch");
+    state::ensure_private_dir(&scratch, false)?;
+    let snapshot = match checked.capture(&scopes, &scratch) {
+        Ok(_) if planning => {
+            return c.fail(id, "planning_dirty", "planning changed the repository");
+        }
+        Ok(s) => {
+            fingerprint(&s.export)?;
+            sync_export(&s.export)?;
+            Some(s)
+        }
+        Err(e) if e.kind == "no_changes" => None,
+        Err(e) => return c.fail(id, e.kind, &e.message),
+    };
+    let prior = c.st.partial_retry.as_ref();
+    let unchanged = snapshot.as_ref().map(|s| &s.tree) == prior.map(|r| &r.snapshot.tree);
+    if !c.st.loop_exhausted()
+        && unchanged
+        && c.st.loop_state.as_ref().unwrap().context_tokens.is_some()
+    {
+        return c.fail(
+            id,
+            "no_progress",
+            "repeated context limit without new edits; split the item",
+        );
+    }
+    c.st.partial_retry = snapshot.map(|snapshot| PartialRetry {
+        task: id.into(),
+        snapshot,
+        gate_log: prior.and_then(|p| p.gate_log.clone()),
+    });
+    c.st.loop_state.as_mut().unwrap().context_tokens = Some(tokens);
+    c.st.phase = RunPhase::Idle;
+    c.save()?;
+    c.emit("context_handoff", Some(id), json!({"tokens": tokens, "window": protocol::CONTEXT_WINDOW, "log": rec.log, "tree": c.st.partial_retry.as_ref().map(|p| &p.snapshot.tree)}))?;
+    Ok(None)
+}
+
 fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     let policy = c.st.policy.clone();
     let looped = policy.loop_.is_some();
@@ -974,6 +1031,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             prompt.push_str(&gate_failure_block(&c.dir.join(log)));
         }
     }
+    if let Some(tokens) = c.st.loop_state.as_ref().and_then(|ls| ls.context_tokens) {
+        prompt.push_str(&format!("\nPrevious session reached {tokens} tokens. Continue the same item in smaller steps. Verify retained work before ticking.\n"));
+    }
     if planning && let Some(ps) = &c.st.plan {
         // A stale summary must never be re-read as this session's: the worker rewrites it.
         match fs::remove_file(ps.dir.join(REVIEW_FILE)) {
@@ -1001,8 +1061,28 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         }
     }
     argv.push(prompt);
-    let watched = dog.is_some();
-    let mut watch = |out: &[u8]| dog.as_mut().and_then(|d| d.observe(out));
+    let watched = dog.is_some() || looped;
+    // The monitor receives disjoint chunks of bounded stdout, including a final drain.
+    let mut line = Vec::new();
+    let mut boundary = None;
+    let mut watch = |out: &[u8]| {
+        if let Some(why) = dog.as_mut().and_then(|d| d.observe(out)) {
+            return Some(why);
+        }
+        if looped && boundary.is_none() {
+            for part in out.split_inclusive(|b| *b == b'\n') {
+                line.extend_from_slice(part);
+                if part.last() == Some(&b'\n') {
+                    boundary = protocol::context_boundary(&line);
+                    line.clear();
+                    if boundary.is_some() {
+                        return Some("context boundary".into());
+                    }
+                }
+            }
+        }
+        None
+    };
     let (rec, stdout) = supervised(
         c.dir,
         &argv,
@@ -1057,10 +1137,30 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     if let Some(why) = tripped {
         return c.fail(id, "worker_watchdog", &why);
     }
+    if let Some(tokens) = boundary
+        && !rec.output_incomplete
+        && !rec.log_truncated
+        && (rec.outcome == Outcome::Passed
+            || (rec.outcome == Outcome::TimedOut
+                && rec.detail.as_deref() == Some("watchdog: context boundary")))
+    {
+        let ids = protocol::observed_session_ids(&stdout, 1);
+        if !matches!(&ids, Ok(ids) if ids.len() == 1 && !used.contains(&ids[0])) {
+            return c.fail(
+                id,
+                "worker_rejected",
+                "context handoff requires one fresh session ID",
+            );
+        }
+        return context_handoff(c, &repo, &t, planning, tokens, &rec);
+    }
     let summary = match worker_verdict(&rec, &stdout, &used) {
         Ok(s) => s,
         Err(why) => return c.fail(id, "worker_rejected", &why),
     };
+    if let Some(ls) = c.st.loop_state.as_mut() {
+        ls.context_tokens = None;
+    }
     debug_assert!(
         c.st.loop_state
             .as_ref()
@@ -1519,18 +1619,49 @@ fn snapshot_runner_config(dir: &Path, policy: &mut Policy) -> Result<()> {
         .and_then(|f| f.take(16 * 1024 + 1).read_to_end(&mut bytes))
         .map_err(io_err(&src))?;
     let dst = dir.join(RUNNER_SNAPSHOT);
+    write_runner_snapshot(&dst, &bytes)?;
+    argv[i + 1] = dst.to_string_lossy().into_owned();
+    Ok(())
+}
+
+fn write_runner_snapshot(dst: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&dst)
-        .map_err(io_err(&dst))?;
-    file.write_all(&bytes)
+        .open(dst)
+        .map_err(io_err(dst))?;
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(io_err(&dst))?;
-    argv[i + 1] = dst.to_string_lossy().into_owned();
-    Ok(())
+        .map_err(io_err(dst))
+}
+
+// Only the scaffold's launcher layout identifies both a saved config and its project.
+fn pi_override(dir: &Path, argv: &[String]) -> std::result::Result<Vec<u8>, String> {
+    let [
+        _,
+        runner,
+        launch,
+        config,
+        original,
+        project_flag,
+        project,
+        ..,
+    ] = argv
+    else {
+        return Err("--pi requires a saved runner launch".into());
+    };
+    let snapshot = dir.join(RUNNER_SNAPSHOT);
+    if runner != "runner"
+        || launch != "launch"
+        || config != "--config"
+        || Path::new(original) != snapshot
+        || project_flag != "--project-dir"
+    {
+        return Err("--pi requires the original runner snapshot and project directory".into());
+    }
+    crate::runner::launcher::pi_replacement(&snapshot, Path::new(project)).map_err(|(_, msg)| msg)
 }
 
 fn begin(
@@ -1657,6 +1788,7 @@ fn begin(
                 start_head: None,
                 seen_session_ids: Vec::new(),
                 session_id_overflow: false,
+                context_tokens: None,
                 findings_version: 0,
                 review: None,
                 review_gen: 0,
@@ -1681,11 +1813,20 @@ pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -
     resume_with_idle(store, run_id, None, on_ready)
 }
 
-/// Only the worker idle limit may be changed; the previous policy is retained in failure evidence.
 pub fn resume_with_idle(
     store: &Store,
     run_id: &str,
     idle_secs: Option<u64>,
+    on_ready: impl FnOnce(),
+) -> Result<Finish> {
+    resume_with_options(store, run_id, idle_secs, false, on_ready)
+}
+
+pub fn resume_with_options(
+    store: &Store,
+    run_id: &str,
+    idle_secs: Option<u64>,
+    pi: bool,
     on_ready: impl FnOnce(),
 ) -> Result<Finish> {
     if idle_secs.is_some_and(|n| n == 0 || n > MAX_TIMEOUT_SECS) {
@@ -1721,6 +1862,19 @@ pub fn resume_with_idle(
             )));
         }
     }
+    let replacement = if pi {
+        if st.phase != RunPhase::Failed || st.loop_state.is_none() || st.resume_pending.is_some() {
+            return Ok(Finish::Usage(
+                "--pi requires a failed loop with no pending resume".into(),
+            ));
+        }
+        match pi_override(&dir, &st.policy.worker.argv) {
+            Ok(bytes) => Some(bytes),
+            Err(msg) => return Ok(Finish::Usage(msg)),
+        }
+    } else {
+        None
+    };
     if idle_secs.is_some() && (st.phase != RunPhase::Failed || st.policy.worker.watchdog.is_none())
     {
         return Ok(Finish::Usage(
@@ -1987,8 +2141,17 @@ pub fn resume_with_idle(
                 } else {
                     "stopped"
                 };
-                let retry = json!({ "from": from, "next_task": c.st.next_task,
+                let mut retry = json!({ "from": from, "next_task": c.st.next_task,
                     "evidence": archive, "previous_idle_secs": previous_idle, "idle_secs": idle_secs.or(previous_idle) });
+                if let Some(bytes) = replacement {
+                    // Publish the new argv with the retry intent. Crash recovery never rereads live config.
+                    let name = format!("runner-pi-{}.json", state::now_nanos());
+                    let path = dir.join(&name);
+                    write_runner_snapshot(&path, &bytes)?;
+                    c.st.policy.worker.argv[4] = path.to_string_lossy().into_owned();
+                    retry["runner_snapshot"] = json!(name);
+                    retry["harness"] = json!("pi");
+                }
                 c.st.partial_retry = partial_retry;
                 c.st.resume_pending = Some(retry.clone());
                 c.save()?; // durable intent and snapshot before controls or events change

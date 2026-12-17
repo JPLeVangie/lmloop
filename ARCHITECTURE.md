@@ -39,6 +39,11 @@ recent commits and a few lines of findings: where to look, expected versus
 observed, and what remains uncertain. Keep logs and history on disk. A new
 session should not need the previous conversation.
 
+When a tool turn reaches two thirds of the local context window, hand the
+same item to a fresh session. Keep the edits and notes, but accept no tick
+or commit from the interrupted session. Spending the last session still
+stops the run. Never trade a larger timeout for a fresh context.
+
 Plan one observable result per line. “Build the API” is too large. “Starting
 a timer on one device shows it running on another” has a clear check. Split
 an oversized item by inserting steps before it. Keep the original outcome

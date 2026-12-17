@@ -123,6 +123,179 @@ impl Drop for Env {
 const PLAN: &str = "printf -- '- [ ] step\\n' > $plan\n";
 
 #[test]
+fn failed_loop_can_explicitly_switch_to_a_distinct_pinned_pi_snapshot() {
+    use common::write_private;
+    let e = Env::new("pi-resume");
+    let root = &e.0;
+    for dir in ["cfg", "project", "bundle"] {
+        mkdir_private(&root.join(dir));
+    }
+    let tool = e.worker();
+    let m = e.manifest(3);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    let runner = root.join("cfg/runner.json");
+    let launcher = root.join("launch");
+    write_private(
+        &launcher,
+        &format!(
+            "#!/bin/sh\ncp \"$4\" {}/used\nshift 6\nexec {} \"$@\"\n",
+            root.display(),
+            tool.display()
+        ),
+    );
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    v["worker"]["argv"] = json!([
+        launcher,
+        "runner",
+        "launch",
+        "--config",
+        runner,
+        "--project-dir",
+        root.join("project"),
+        "{plan_file}",
+        "{findings_file}"
+    ]);
+    fs::write(&m, v.to_string()).unwrap();
+    use lmloop::runner::launcher::{hash_dir_tree, hash_file};
+    let pin = hash_file(&tool).unwrap();
+    let mut cfg = json!({"node":tool,"vault_env":tool,"model":"agent-local","vault_profile":"apps","upstream":"https://9router.example/v1/chat/completions","sha256":{"node":pin,"vault_env":pin},"harness":"opencode"});
+    let original = cfg.to_string();
+    write_private(&runner, &original);
+    e.act(1, "echo partial > src/a.txt\nexit 1\n");
+    e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(e.run_json()["phase"], "failed");
+    let models = root.join("project/pi-models.json");
+    write_private(&models,&json!({"providers":{"9router":{"baseUrl":"http://127.0.0.1:18080/v1","api":"openai-completions","apiKey":"synthetic","models":[{"id":"agent-local","input":["text"]}]}}}).to_string());
+    let bundle = root.join("bundle");
+    write_private(&bundle.join("cli.js"), "//fixture");
+    cfg["harness"] = json!("pi");
+    cfg["pi_bundle"] = json!(bundle);
+    cfg["pi_package_json"] = json!(tool);
+    cfg["sha256"]["pi_bundle"] = json!(hash_dir_tree(&bundle).unwrap());
+    cfg["sha256"]["pi_package_json"] = json!(pin);
+    cfg["sha256"]["pi_models"] = json!(hash_file(&models).unwrap());
+    write_private(&runner, &cfg.to_string().replace("agent-local", "other"));
+    let before = e.run_json();
+    assert!(!e.lmloop(&["resume", "r1", "--pi"]).status.success());
+    assert_eq!(before, e.run_json());
+    write_private(&runner, &cfg.to_string());
+    e.act(2,"test \"$(cat src/a.txt)\" = partial || exit 1\necho verified > src/a.txt\necho '- [x] step' > $plan\n");
+    let out = e.lmloop(&["resume", "r1", "--pi"]);
+    assert!(out.status.success(), "{:?}", out);
+    let event = &e.kinds("run_resume_requested")[0]["data"];
+    assert_eq!(event["harness"], "pi");
+    let new = e.dir().join(event["runner_snapshot"].as_str().unwrap());
+    assert_eq!(e.run_json()["policy"]["worker"]["argv"][4], json!(new));
+    assert_eq!(
+        fs::read_to_string(root.join("used")).unwrap(),
+        cfg.to_string()
+    );
+    assert_eq!(fs::read_to_string(new).unwrap(), cfg.to_string());
+    assert_eq!(
+        fs::read_to_string(e.dir().join("runner.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn context_handoff_rejects_unsafe_edits_or_repeated_empty_sessions() {
+    for (name, edit, why) in [
+        ("outside-context", "echo bad > README", "git_dirty"),
+        (
+            "staged-context",
+            "echo bad > src/a.txt; git add src/a.txt",
+            "git_staged",
+        ),
+        ("empty-context", ":", "no_progress"),
+        ("same-context", ":", "worker_rejected"),
+    ] {
+        let e = Env::new(name);
+        e.act(1, &format!("{edit}\n{OC_FULL}"));
+        e.act(
+            2,
+            &OC_FULL.replace(
+                "oc_first",
+                if name == "same-context" {
+                    "oc_first"
+                } else {
+                    "oc_next"
+                },
+            ),
+        );
+        e.run(4);
+        assert_eq!(e.run_json()["failure"]["reason"], why, "{name}");
+        assert!(e.kinds("gate_finished").is_empty());
+        assert!(e.prompts() <= 2);
+    }
+}
+
+const PI_FULL: &str = r#"echo '{"type":"session","id":"pi_first"}'
+echo '{"type":"turn_end","message":{"stopReason":"toolUse","usage":{"input":256,"cacheRead":65000,"output":280}}}'
+sleep 2
+echo bad > "$T/kept_running"
+exit 0
+"#;
+const OC_FULL: &str = r#"echo '{"type":"step_finish","sessionID":"oc_first","part":{"reason":"length","tokens":{"input":1299,"output":780,"cache":{"read":96225}}}}'
+exit 0
+"#;
+
+#[test]
+fn context_handoff_keeps_unverified_work_and_the_same_reviewed_item() {
+    for (name, end, used) in [
+        ("pi-context", PI_FULL, 65536),
+        ("oc-context", OC_FULL, 98304),
+    ] {
+        let e = Env::new(name);
+        e.act(1, RPLAN);
+        e.act(2, &format!("echo partial > src/a.txt\necho 'unfinished wiring' > $findings\necho '- [x] step' > $plan\n{end}"));
+        e.act(3, "test \"$(cat src/a.txt)\" = partial || exit 1\necho checked > src/a.txt\necho 'expected and saw checked' > $findings\necho '- [x] step' > $plan\n");
+        assert_eq!(e.review_run(3).status.code(), Some(12));
+        e.op().plan_decision("r1", true, 1, "").unwrap();
+        e.op().resume("r1").unwrap();
+        let st = e.run_json();
+        assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+        assert!(!e.0.join("kept_running").exists());
+        assert_eq!(e.kinds("context_handoff")[0]["data"]["tokens"], used);
+        assert!(e.kinds("task_failed").is_empty());
+        assert_eq!(e.kinds("gate_finished").len(), 1);
+        assert_eq!(st["done"][0]["task"], "s3");
+        let prompt = e.prompt(3);
+        for s in [
+            "Retained files:",
+            "src/a.txt",
+            "unfinished wiring",
+            "first unchecked one): step",
+        ] {
+            assert!(prompt.contains(s), "{prompt}");
+        }
+    }
+}
+
+#[test]
+fn context_boundary_never_grants_budget_or_approves_a_plan() {
+    let e = Env::new("context-plan");
+    e.act(1, &format!("{RPLAN}{OC_FULL}"));
+    e.act(2, RPLAN);
+    assert_eq!(e.review_run(3).status.code(), Some(12));
+    assert!(e.prompt(2).contains("PLANNING ONLY"));
+    assert_eq!(e.kinds("plan_accepted").len(), 1);
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.act(
+        3,
+        &format!("echo retained > src/b.txt\necho '- [x] step' > $plan\n{OC_FULL}")
+            .replace("oc_first", "oc_last"),
+    );
+    e.op().resume("r1").unwrap();
+    assert_eq!(e.run_json()["failure"]["reason"], "budget");
+    assert_eq!(e.prompts(), 3);
+    assert!(e.kinds("gate_finished").is_empty());
+    assert_eq!(
+        fs::read_to_string(e.0.join("repo/src/b.txt")).unwrap(),
+        "retained\n"
+    );
+}
+
+#[test]
 fn planning_then_two_commits_then_budget_stop_is_not_complete() {
     let e = Env::new("budget");
     e.act(1, &format!("{PLAN}printf 'learned one' > $findings\n"));

@@ -324,7 +324,7 @@ pub(super) fn findings_block(st: &RunState, accepted: Option<&str>) -> String {
         return String::new();
     };
     let mut out = format!(
-        "\n\nRetain findings at {} (UTF-8, max {} bytes). Replace the old notes with a few lines: relevant files/interfaces, expected vs observed, next risk. Skip history and raw logs.",
+        "\n\nRetain findings at {} (UTF-8, max {} bytes). Keep a few lines current as you work: files, expected vs observed, next risk. A fresh session may take over after any tool. Read only relevant lines and limit test output.",
         ps.dir.join(FINDINGS_FILE).display(),
         plan::MAX_FINDINGS_BYTES
     );

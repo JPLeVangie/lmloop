@@ -1,7 +1,7 @@
 //! Real-bwrap sandbox integration tests for `lmloop runner launch`.
 
 use lmloop::protocol::{observed_session_ids, parse};
-use lmloop::runner::launcher::{hash_dir_tree, hash_file};
+use lmloop::runner::launcher::{hash_dir_tree, hash_file, sandbox_pi_models};
 use serde_json::{Value, json};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
@@ -280,7 +280,9 @@ fn sse_tool_call_response(call_id: &str, name: &str, args_json: &str) -> Vec<u8>
         "object": "chat.completion.chunk",
         "created": 1700000000u64,
         "model": "agent-local",
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens":65256, "completion_tokens":280, "total_tokens":65536,
+                  "prompt_tokens_details":{"cached_tokens":65000}}
     });
     format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n").into_bytes()
 }
@@ -463,6 +465,9 @@ const assert = require('assert');
     modelsRo = true;
   }
   assert(modelsRo, 'models.json must be read-only');
+  const entry = JSON.parse(modelsText).providers['9router'].models[0];
+  assert.strictEqual(entry.contextWindow, 98304, 'sandbox contextWindow capped');
+  assert.strictEqual(entry.maxTokens, 16384, 'sandbox maxTokens capped');
 
   assert.strictEqual(process.env.HOME, '/sbhome', 'sandbox HOME must be /sbhome');
   assert(!fs.existsSync(cfg.host_home + '/.local'), 'host HOME/.local must not be visible');
@@ -581,6 +586,8 @@ const assert = require("assert");
   const cfgPath = "/sbhome/.config/opencode/opencode.jsonc";
   const txt = fs.readFileSync(cfgPath, "utf8");
   assert(txt.includes("agent-local"));
+  assert.strictEqual(JSON.parse(txt).providers["9router"].models["agent-local"].limit.context, 98304);
+  assert(!txt.includes("131072"), "131072 context must not reach the sandbox");
   let ro = false;
   try { fs.appendFileSync(cfgPath, "x"); } catch (_) { ro = true; }
   assert(ro, "opencode.jsonc must be read-only");
@@ -779,6 +786,15 @@ fn real_pi_cli_end_to_end_inside_bwrap() {
     }
 
     let summary = parse(&stdout).expect("protocol::parse must accept real Pi JSONL output");
+    // Check the handoff fixture against the installed Pi, including cache accounting.
+    let turn = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "turn_end")
+        .unwrap();
+    assert_eq!(turn["message"]["stopReason"], "toolUse");
+    let usage = &turn["message"]["usage"];
+    assert_eq!(usage["totalTokens"], 65536, "{usage}");
     assert_eq!(summary.tools, 2, "expected 2 tool calls, got {summary:?}");
     assert!(!summary.session_id.is_empty());
 
@@ -787,4 +803,34 @@ fn real_pi_cli_end_to_end_inside_bwrap() {
 
     let prog = fs::read_to_string(&fx.progress_file).unwrap();
     assert_eq!(prog.lines().count(), 3, "progress.jsonl={prog:?}");
+}
+
+#[test]
+fn sandbox_copies_cap_the_model_slot() {
+    // Pi: a missing window means pi's 128k default, so it fills the 98304 cap;
+    // a smaller window or output limit must not grow.
+    for (window, output, want_w, want_o) in [
+        (None, None, 98_304, 16_384),
+        (Some(200_000), Some(32_768), 98_304, 16_384),
+        (Some(65_536), Some(8_192), 65_536, 8_192),
+    ] {
+        let mut entry = json!({"id": "agent-local", "input": ["text"]});
+        if let Some(w) = window {
+            entry["contextWindow"] = json!(w);
+        }
+        if let Some(o) = output {
+            entry["maxTokens"] = json!(o);
+        }
+        let doc = json!({"providers": {"9router": {
+            "baseUrl": "http://127.0.0.1:18080/v1", "api": "openai-completions",
+            "apiKey": "synthetic", "models": [entry],
+        }}});
+        let sandbox = sandbox_pi_models(doc.to_string().as_bytes()).unwrap();
+        let v: Value = serde_json::from_slice(&sandbox).unwrap();
+        assert_eq!(
+            v["providers"]["9router"]["models"][0]["contextWindow"],
+            want_w
+        );
+        assert_eq!(v["providers"]["9router"]["models"][0]["maxTokens"], want_o);
+    }
 }

@@ -61,7 +61,20 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
         let d = root.join(id);
         let runner: serde_json::Value =
             serde_json::from_slice(&fs::read(d.join("cfg/runner.json")).unwrap()).unwrap();
-        assert_eq!(runner["harness"], extra.unwrap_or("pi"));
+        assert_eq!(
+            runner["harness"],
+            extra.unwrap_or("pi"),
+            "project new must default to pi"
+        );
+        if extra.is_none() {
+            // A new Pi profile advertises the shared 96k slot on the model entry.
+            let models: serde_json::Value =
+                serde_json::from_slice(&fs::read(d.join("project/pi-models.json")).unwrap())
+                    .unwrap();
+            let m = &models["providers"]["9router"]["models"][0];
+            assert_eq!(m["contextWindow"], 98_304);
+            assert_eq!(m["maxTokens"], 16_384);
+        }
         // Every pin, the harness config and the approved paths validate; only the checkout guard
         // (cwd is not a run worktree) stops the launch.
         let prog = home.join(format!("prog-{id}"));

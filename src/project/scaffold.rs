@@ -7,7 +7,7 @@
 //! digest is computed here. The worker argv names this binary exactly as invoked, so run it via
 //! the `current` symlink and a release switch needs no manifest edit.
 
-use crate::runner::launcher::{hash_dir_tree, hash_file};
+use crate::runner::launcher::{MAX_TOKENS, hash_dir_tree, hash_file};
 use crate::state::{Error, Result};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
@@ -181,7 +181,9 @@ pub fn run(a: NewArgs) -> Result<u8> {
             let (bundle, pkg) = (pi.join("dist/bundle"), pi.join("package.json"));
             let models = pretty(&json!({ "providers": { "9router": {
                 "baseUrl": "http://127.0.0.1:18080/v1", "api": "openai-completions",
-                "apiKey": "synthetic", "models": [{ "id": model, "input": ["text"] }],
+                "apiKey": "synthetic", "models": [{ "id": model, "input": ["text"],
+                    "contextWindow": crate::protocol::CONTEXT_WINDOW,
+                    "maxTokens": MAX_TOKENS }],
             }}}));
             runner["harness"] = json!("pi");
             runner["pi_bundle"] = json!(bundle);

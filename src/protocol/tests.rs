@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn context_uses_per_turn_usage_not_text_or_cumulative_traffic() {
+    for (reason, total, expected) in [
+        ("toolUse", 65535, None),
+        ("toolUse", 65536, Some(65536)),
+        ("length", 98304, Some(98304)),
+        ("stop", 98304, None),
+        ("error", 98304, None),
+    ] {
+        let row = json!({"type":"turn_end","message":{"stopReason":reason,"usage":{"totalTokens":total}}});
+        assert_eq!(context_boundary(row.to_string().as_bytes()), expected);
+    }
+    let row = json!({"type":"step_finish","part":{"reason":"tool-calls","tokens":{"input":100,"cache":{"read":65435},"reasoning":600}}});
+    assert_eq!(context_boundary(row.to_string().as_bytes()), None);
+    let text = json!({"type":"tool_execution_end","result":{"content":"context length exceeded"}});
+    assert_eq!(context_boundary(text.to_string().as_bytes()), None);
+}
+
 fn rec(seq: u64) -> String {
     format!(
         "{{\"v\":1,\"seq\":{seq},\"at_unix\":1,\"run_id\":\"r\",\"kind\":\"k\",\"task\":null,\"data\":{{}}}}\n"
