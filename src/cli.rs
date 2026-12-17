@@ -169,7 +169,7 @@ struct FixtureResumeArgs {
     /// Explicit worker idle watchdog override for a failed run (1-3600 seconds).
     #[arg(long)]
     idle_secs: Option<u64>,
-    /// Switch a failed OpenCode loop to this project's Pi profile. Keep the original snapshot.
+    /// Switch a failed or stopped OpenCode loop to this project's Pi profile. Keep the original snapshot.
     #[arg(long)]
     pi: bool,
 }

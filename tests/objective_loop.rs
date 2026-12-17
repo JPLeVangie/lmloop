@@ -124,8 +124,20 @@ const PLAN: &str = "printf -- '- [ ] step\\n' > $plan\n";
 
 #[test]
 fn failed_loop_can_explicitly_switch_to_a_distinct_pinned_pi_snapshot() {
+    check_pi_resume("failed", "exit 1\n");
+}
+
+#[test]
+fn stopped_loop_can_switch_to_pi_after_a_context_handoff() {
+    check_pi_resume(
+        "stopped",
+        &format!("touch $T/state/v1/runs/r1/STOP\n{OC_FULL}"),
+    );
+}
+
+fn check_pi_resume(phase: &str, end: &str) {
     use common::write_private;
-    let e = Env::new("pi-resume");
+    let e = Env::new(&format!("pi-resume-{phase}"));
     let root = &e.0;
     for dir in ["cfg", "project", "bundle"] {
         mkdir_private(&root.join(dir));
@@ -161,9 +173,9 @@ fn failed_loop_can_explicitly_switch_to_a_distinct_pinned_pi_snapshot() {
     let mut cfg = json!({"node":tool,"vault_env":tool,"model":"agent-local","vault_profile":"apps","upstream":"https://9router.example/v1/chat/completions","sha256":{"node":pin,"vault_env":pin},"harness":"opencode"});
     let original = cfg.to_string();
     write_private(&runner, &original);
-    e.act(1, "echo partial > src/a.txt\nexit 1\n");
+    e.act(1, &format!("echo partial > src/a.txt\n{end}"));
     e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
-    assert_eq!(e.run_json()["phase"], "failed");
+    assert_eq!(e.run_json()["phase"], phase);
     let models = root.join("project/pi-models.json");
     write_private(&models,&json!({"providers":{"9router":{"baseUrl":"http://127.0.0.1:18080/v1","api":"openai-completions","apiKey":"synthetic","models":[{"id":"agent-local","input":["text"]}]}}}).to_string());
     let bundle = root.join("bundle");
@@ -187,6 +199,7 @@ fn failed_loop_can_explicitly_switch_to_a_distinct_pinned_pi_snapshot() {
     let out = e.lmloop(&["resume", "r1", "--pi"]);
     assert!(out.status.success(), "{:?}", out);
     let event = &e.kinds("run_resume_requested")[0]["data"];
+    assert_eq!(event["from"], phase);
     assert_eq!(event["harness"], "pi");
     let new = e.dir().join(event["runner_snapshot"].as_str().unwrap());
     assert_eq!(e.run_json()["policy"]["worker"]["argv"][4], json!(new));

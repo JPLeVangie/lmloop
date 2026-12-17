@@ -1863,9 +1863,12 @@ pub fn resume_with_options(
         }
     }
     let replacement = if pi {
-        if st.phase != RunPhase::Failed || st.loop_state.is_none() || st.resume_pending.is_some() {
+        if !matches!(st.phase, RunPhase::Failed | RunPhase::Stopped)
+            || st.loop_state.is_none()
+            || st.resume_pending.is_some()
+        {
             return Ok(Finish::Usage(
-                "--pi requires a failed loop with no pending resume".into(),
+                "--pi requires a failed or stopped loop with no pending resume".into(),
             ));
         }
         match pi_override(&dir, &st.policy.worker.argv) {

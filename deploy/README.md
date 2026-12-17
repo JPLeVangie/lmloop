@@ -128,8 +128,8 @@ New runs copy the manifest's `--config` profile into the run directory as
 still read the live file. When migrating a project, leave `cfg/runner.json`
 intact and point `cfg/manifest.json` at `cfg/runner-pi.json` for new runs.
 
-After switching a project to Pi, use `lmloop resume RUN_ID --pi` to **start**
-a failed OpenCode loop on Pi. The model, upstream, Node and Vault settings
+After switching a project to Pi, use `lmloop resume RUN_ID --pi` to continue
+a failed or stopped OpenCode loop on Pi. The model, upstream, Node and Vault settings
 must match. lmloop saves a separate Pi snapshot for this and later sessions,
 keeps the original, and records the switch in `run_resume_requested`. Browser
 Resume alone keeps the current harness. Keep both project policy files.
