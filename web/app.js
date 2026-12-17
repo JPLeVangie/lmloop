@@ -454,6 +454,8 @@ function applyDetail(v) {
 function activityHeadline(v) {
   const t = v.active_task || (v.watchdog && v.watchdog.task) || "";
   if (v.owner_lost) return t ? `Worker exited during ${t}` : "Worker exited unexpectedly";
+  const rp = replanOf(v);
+  if (rp && (v.phase === "worker" || v.phase === "awaiting_plan_approval")) return `Revising the plan from your feedback (revision ${rp.revision} → ${rp.revision + 1})`;
   if (v.phase === "worker") return t ? `Working on ${t}` : "Worker running";
   if (v.phase === "gate" || v.phase === "gate_running") return t ? `Running verification gate on ${t}` : "Running verification gate";
   if (v.phase === "committing") return t ? `Committing ${t}` : "Committing changes";
@@ -647,7 +649,7 @@ function renderNeeds(v) {
   const card = $("needs-card");
   card.hidden = !planShown && !alertNeeded;
   card.dataset.kind = fail || v.owner_lost ? "bad" : "";
-  $("needs-h").textContent = planShown && !alertNeeded ? "Needs you · Plan review" : "Needs you";
+  $("needs-h").textContent = planShown && !alertNeeded ? (replanOf(v) ? "Plan · revising from your feedback" : "Needs you · Plan review") : "Needs you";
   $("needs-meta").textContent = planShown ? $("plan-meta").textContent : alertNeeded ? phaseLabel(v.phase) : "";
 }
 
@@ -848,6 +850,11 @@ async function loadLog(name, quiet) {
    sent on load or poll, and an unreadable decision reply locks the revision for good. */
 const STALE_PLAN = "This plan changed or was already decided. Close this dialog and review the current plan.";
 const planOf = (v) => (v && v.plan_review && typeof v.plan_review === "object" ? v.plan_review : null);
+// The plan review whose feedback a planning session is (or will be) turning into the next revision.
+const replanOf = (v) => {
+  const p = planOf(v);
+  return p && !p.approved && typeof p.feedback === "string" && p.feedback ? p : null;
+};
 const planKey = (id, rev) => `${id}:${rev}`;
 function planLive(id, rev) {
   const v = state.view;
@@ -901,7 +908,7 @@ async function runPlan(d, note) {
   d.sent = true;
   try {
     const r = await planDecide(d.id, d.revision, d.plan, note);
-    flash(d.id, r.resumed ? "ok" : "bad", r.resumed ? `${d.plan === "approve" ? "Plan approved" : "Feedback sent"}; the run is starting.` : `Decision recorded, but the run did not start (${r.error}). Use Resume run; the decision is not sent again.`);
+    flash(d.id, r.resumed ? "ok" : "bad", r.resumed ? (d.plan === "approve" ? "Plan approved; the run is starting." : "Feedback sent; the plan is being rewritten for your approval.") : `Decision recorded, but the run did not start (${r.error}). Use Resume run; the decision is not sent again.`);
     return null;
   } catch (e) {
     d.sent = !!e.locked;
@@ -914,7 +921,9 @@ async function runPlan(d, note) {
 function renderPlan(v) {
   const p = planOf(v);
   const S = p ? state.plan.get(planKey(v.run_id, p.revision)) : null;
-  const show = !!(p && ((p.pending === true && v.phase === "awaiting_plan_approval") || S));
+  const pendingNow = p && p.pending === true && v.phase === "awaiting_plan_approval";
+  const rp = replanOf(v) && v.phase !== "complete" ? p : null;
+  const show = !!(p && (pendingNow || S || rp));
   const card = $("plan-card");
   card.hidden = !show;
   if (!show) return false;
@@ -925,15 +934,21 @@ function renderPlan(v) {
   const strs = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === "string" && x) : []);
   const all = strs(p.decisions);
   const decisions = all.slice(0, 5);
-  put("plan-meta", `revision ${p.revision} · plan v${p.plan_version}`);
+  const prior = pendingNow && typeof p.prior_feedback === "string" && p.prior_feedback ? p.prior_feedback : "";
+  put("plan-meta", `revision ${p.revision} · plan v${p.plan_version}${rp ? ` · being rewritten as revision ${p.revision + 1}` : prior ? ` · replaces revision ${p.revision - 1}, rewritten from your feedback` : ""}`);
+  const fb = rp ? p.feedback : prior;
+  $("plan-fb-wrap").hidden = !fb;
+  put("plan-fb-h", rp ? "Your feedback (being applied)" : `Your feedback on revision ${p.revision - 1}`);
+  put("plan-fb", fb);
   rebuild($("plan-decisions"), JSON.stringify([decisions, all.length]), () => [...decisions.map((d) => el("li", null, d)), ...(all.length > 5 ? [el("li", "dim", `+${all.length - 5} more in the full checklist`)] : [])]);
   put("plan-approach", typeof p.approach === "string" ? p.approach : "");
   put("plan-exclusions", typeof p.exclusions === "string" && p.exclusions ? p.exclusions : "None stated.");
   put("plan-full", typeof p.plan === "string" ? p.plan : ""); // <details> stays static so its open state survives polls
   let msg = "";
   if (S) {
-    msg = { deciding: "Recording your decision…", locked: S.error, receipt: "Decision recorded. Starting the run…", resuming: "Decision recorded. Starting the run…", done: "Decision recorded and the run is starting.", resume_failed: `Your decision was recorded, but starting the run failed (${S.error}). Use Resume run to start it. The decision will not be sent again.` }[S.st];
-  } else if (!p.pending) msg = "A decision on this plan is already recorded.";
+    msg = { deciding: "Recording your decision…", locked: S.error, receipt: "Decision recorded. Starting the run…", resuming: "Decision recorded. Starting the run…", done: S.decision === "edit" ? "Feedback recorded. A planning session is rewriting the plan; it comes back here for your approval before anything is built." : "Decision recorded and the run is starting.", resume_failed: `Your decision was recorded, but starting the run failed (${S.error}). Use Resume run to start it. The decision will not be sent again.` }[S.st];
+  } else if (rp) msg = "A planning session is rewriting this plan from your feedback. The new revision comes back here for your approval; nothing is built until then.";
+  else if (!p.pending) msg = "A decision on this plan is already recorded.";
   const status = $("plan-status");
   status.hidden = !msg;
   put("plan-status", msg);

@@ -416,6 +416,7 @@ pub(super) fn park_for_review(c: &mut Ctx, id: &str, head: &str) -> Result<Optio
         return c.fail(id, "review_store", "review revision overflow");
     };
     ls.review_gen = revision;
+    let prior_feedback = ls.review.as_ref().and_then(|r| r.feedback.clone());
     ls.review = Some(PlanReview {
         revision,
         plan_version: ps.version,
@@ -424,6 +425,7 @@ pub(super) fn park_for_review(c: &mut Ctx, id: &str, head: &str) -> Result<Optio
         exclusions: r.exclusions,
         approved: false,
         feedback: None,
+        prior_feedback,
     });
     c.st.partial_retry = None;
     c.st.failure = None;

@@ -241,6 +241,9 @@ pub struct PlanReviewView {
     pub plan: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    /// Feedback on the previous revision that this one was rewritten from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_feedback: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -421,6 +424,7 @@ impl Operator {
                         .flatten()
                         .map_or_else(String::new, |p| clean(&p, true)),
                     feedback: r.feedback.as_deref().map(|f| clean(f, true)),
+                    prior_feedback: r.prior_feedback.as_deref().map(|f| clean(f, true)),
                 }),
             Loaded::Diagnostic(_) => None,
         };
@@ -768,15 +772,16 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             ),
             Stopped => Available::no("stopped with no remaining tasks"),
             Idle => Available::yes("the owner exited between tasks; the engine continues"),
-            AwaitingPlanApproval
-                if st.has_remaining()
-                    && st
-                        .loop_state
-                        .as_ref()
-                        .and_then(|l| l.review.as_ref())
-                        .is_some_and(|r| r.approved || r.feedback.is_some()) =>
-            {
-                Available::yes("the plan decision is recorded; continues autonomously")
+            AwaitingPlanApproval if st.has_remaining() => {
+                match st.loop_state.as_ref().and_then(|l| l.review.as_ref()) {
+                    Some(r) if r.approved => {
+                        Available::yes("the plan is approved; build sessions continue autonomously")
+                    }
+                    Some(r) if r.feedback.is_some() => Available::yes(
+                        "a planning-only session rewrites the plan from your feedback; the new revision comes back for your approval before anything is built",
+                    ),
+                    _ => Available::no("the plan awaits an operator decision"),
+                }
             }
             AwaitingPlanApproval => Available::no("the plan awaits an operator decision"),
             Committing => Available::yes(

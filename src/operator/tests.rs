@@ -356,21 +356,29 @@ fn multi_task_pilot_allows_boundary_stop_while_single_task_does_not() {
                 exclusions: "y".into(),
                 approved: false,
                 feedback: None,
+                prior_feedback: None,
             }),
             review_gen: 1,
         });
         st.phase = RunPhase::AwaitingPlanApproval;
     }
     assert!(!actions(&reviewed, false, &[], false).resume.available);
-    if let Loaded::Serial(st) = &mut reviewed {
-        st.loop_state
-            .as_mut()
-            .unwrap()
-            .review
-            .as_mut()
-            .unwrap()
-            .approved = true;
+    fn review(r: &mut Loaded) -> &mut serial::PlanReview {
+        match r {
+            Loaded::Serial(st) => st.loop_state.as_mut().unwrap().review.as_mut().unwrap(),
+            Loaded::Diagnostic(_) => unreachable!(),
+        }
     }
+    review(&mut reviewed).feedback = Some("smaller".into());
+    let replan = actions(&reviewed, false, &[], false).resume;
+    assert!(replan.available);
+    assert!(
+        replan.reason.contains("comes back for your approval"),
+        "{}",
+        replan.reason
+    );
+    review(&mut reviewed).feedback = None;
+    review(&mut reviewed).approved = true;
     assert!(actions(&reviewed, false, &[], false).resume.available);
     if let Loaded::Serial(st) = &mut reviewed {
         st.loop_state.as_mut().unwrap().sessions_started = 3;

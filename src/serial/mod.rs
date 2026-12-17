@@ -2043,6 +2043,14 @@ pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
         )),
     );
     let watchdog = read_watchdog(dir).ok().flatten();
+    let text = match st.loop_state.as_ref().and_then(|l| l.review.as_ref()) {
+        Some(r) if r.feedback.is_some() && !r.approved => format!(
+            "{text}\nplan: revising from your feedback (revision {} -> {})",
+            r.revision,
+            r.revision.saturating_add(1)
+        ),
+        _ => text,
+    };
     let text = match &watchdog {
         Some(w) => format!("{text}\n{}", watchdog_line(w)),
         None => text,

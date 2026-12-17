@@ -545,7 +545,7 @@ const planView = (over = {}, pr = {}) => ({ run_id: "r1", phase: "awaiting_plan_
 function planFixture(fetchImpl, view = planView()) {
   const E = (extra = {}) => ({ ...fakeEl("x"), hidden: false, classList: { toggle() {}, add() {}, remove() {} }, ...extra });
   const els = {};
-  for (const id of ["needs-card", "needs-alert", "needs-acts", "needs-h", "needs-meta", "d-failure", "d-lost", "d-paused", "plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "dlg-err", "dlg-note", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-cancel"]) els[id] = E();
+  for (const id of ["needs-card", "needs-alert", "needs-acts", "needs-h", "needs-meta", "d-failure", "d-lost", "d-paused", "plan-card", "plan-meta", "plan-decisions", "plan-approach", "plan-exclusions", "plan-fb-wrap", "plan-fb-h", "plan-fb", "plan-full", "plan-status", "plan-approve", "plan-edit", "plan-resume", "plan-btns", "dlg-err", "dlg-note", "dlg-count", "dlg-ok", "dlg-title", "dlg-run", "dlg-reason", "dlg-note-wrap", "dlg-note-label", "dlg-cancel"]) els[id] = E();
   els.dlg = E({ open: false, showModal() { this.open = true; }, close() { this.open = false; } });
   els["dlg-note"].value = "";
   const t = load({}, { els, createElement: fakeEl, fetch: fetchImpl || ((url, o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1", limits: LIMITS }) : url.endsWith("/plan-decision") ? respond({ ok: true }) : url.endsWith("/resume") ? respond({}, 202) : respond({ runs: [] }))) });
@@ -666,6 +666,29 @@ test("plan: resume failure after receipt shows honest state, manual resume never
   await t.confirmDialog();
   assert.equal(posts(t).filter((u) => u.endsWith("/plan-decision")).length, 1);
   assert.equal(posts(t).filter((u) => u.endsWith("/resume")).length, 2);
+});
+
+test("plan: feedback stays visible while the plan is rewritten and on the revision it produced", () => {
+  const { t, els } = planFixture(null, planView({ phase: "worker", active_task: "s2" }, { pending: false, feedback: "use a smaller approach" }));
+  assert.equal(t.activityHeadline(t.state.view), "Revising the plan from your feedback (revision 3 → 4)");
+  t.renderNeeds(t.state.view);
+  assert.equal(els["plan-card"].hidden, false);
+  assert.equal(els["plan-fb-wrap"].hidden, false);
+  assert.equal(els["plan-fb"].textContent, "use a smaller approach");
+  assert.match(els["plan-meta"].textContent, /being rewritten as revision 4/);
+  assert.match(els["plan-status"].textContent, /comes back here for your approval/);
+  assert.equal(els["plan-approve"].hidden, true, "nothing to decide while rewriting");
+  assert.doesNotMatch(els["needs-h"].textContent, /Needs you/);
+  t.state.view = planView({}, { revision: 4, prior_feedback: "use a smaller approach" });
+  t.renderNeeds(t.state.view);
+  assert.match(els["plan-meta"].textContent, /revision 4 · plan v2 · replaces revision 3/);
+  assert.equal(els["plan-fb"].textContent, "use a smaller approach");
+  assert.equal(els["plan-fb-h"].textContent, "Your feedback on revision 3");
+  assert.equal(els["plan-approve"].hidden, false);
+  t.state.view = planView({ phase: "worker" }, { revision: 4, pending: false, approved: true, prior_feedback: "use a smaller approach" });
+  t.renderNeeds(t.state.view);
+  assert.equal(els["plan-card"].hidden, true, "gone once the revised plan is decided");
+  assert.doesNotMatch(t.activityHeadline(t.state.view), /Revising/);
 });
 
 test("plan: loop complete hides Needs-you card and shows no final Approve/Request changes", () => {

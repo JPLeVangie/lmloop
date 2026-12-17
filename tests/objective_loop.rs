@@ -630,6 +630,12 @@ fn edit_feedback_drives_a_fresh_planning_session_that_spends_budget_and_reviews_
     e.op()
         .plan_decision("r1", false, 1, "use a smaller approach")
         .unwrap();
+    let (_, text) = lmloop::serial::status(&e.dir(), "r1").unwrap().unwrap();
+    assert!(
+        text.contains("revising from your feedback (revision 1 -> 2)"),
+        "{text}"
+    );
+    assert_eq!(pending(&e)["feedback"], "use a smaller approach");
     assert!(e.op().resume("r1").is_ok());
     assert_eq!(e.prompts(), 2);
     assert!(e.prompt(2).contains("use a smaller approach"));
@@ -642,6 +648,8 @@ fn edit_feedback_drives_a_fresh_planning_session_that_spends_budget_and_reviews_
         (pr["pending"].clone(), pr["revision"].clone()),
         (json!(true), json!(2))
     );
+    assert_eq!(pr["prior_feedback"], "use a smaller approach");
+    assert!(pr.get("feedback").is_none());
     assert!(
         e.op().plan_decision("r1", true, 1, "").is_err(),
         "retired revision"

@@ -157,6 +157,9 @@ pub struct PlanReview {
     pub approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    /// The feedback on revision `revision - 1` that this revision was rewritten from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_feedback: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
