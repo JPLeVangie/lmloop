@@ -710,7 +710,22 @@ pub(crate) fn pi_replacement(original: &Path, project: &Path) -> LResult<Vec<u8>
     let cfg = check_private_dir(&project.with_file_name("cfg"), "config directory")?;
     let saved = read_private_file(original, "original snapshot", 16384)?;
     let old = deserialize_strict_json(&saved).map_err(|e| (76, e))?;
-    let bytes = read_private_file(&cfg.join("runner.json"), "Pi config", 16384)?;
+    // Older, unsnapshotted runs still point at cfg/runner.json. A migration
+    // can leave that file in place and select runner-pi.json for new work.
+    let manifest = read_private_file(&cfg.join("manifest.json"), "project manifest", 1 << 20)?;
+    let manifest = deserialize_strict_json(&manifest).map_err(|e| (76, e))?;
+    let argv = &manifest["worker"]["argv"];
+    let profile = Path::new(argv[4].as_str().unwrap_or_default());
+    if argv[1] != "runner"
+        || argv[2] != "launch"
+        || argv[3] != "--config"
+        || argv[5] != "--project-dir"
+        || argv[6] != json!(project)
+        || (profile != cfg.join("runner.json") && profile != cfg.join("runner-pi.json"))
+    {
+        return fail76("--pi requires a matching project launcher and local profile");
+    }
+    let bytes = read_private_file(profile, "Pi config", 16384)?;
     let (new, _) = parse_runner_config(&bytes)?;
     let Harness::Pi { pi_models_sha, .. } = new.harness else {
         return fail76("switch this project to Pi before using --pi");

@@ -174,11 +174,15 @@ fn failed_loop_can_explicitly_switch_to_a_distinct_pinned_pi_snapshot() {
     cfg["sha256"]["pi_bundle"] = json!(hash_dir_tree(&bundle).unwrap());
     cfg["sha256"]["pi_package_json"] = json!(pin);
     cfg["sha256"]["pi_models"] = json!(hash_file(&models).unwrap());
-    write_private(&runner, &cfg.to_string().replace("agent-local", "other"));
+    let pi = root.join("cfg/runner-pi.json");
+    let manifest = root.join("cfg/manifest.json");
+    v["worker"]["argv"][4] = json!(pi);
+    write_private(&manifest, &v.to_string());
+    write_private(&pi, &cfg.to_string().replace("agent-local", "other"));
     let before = e.run_json();
     assert!(!e.lmloop(&["resume", "r1", "--pi"]).status.success());
     assert_eq!(before, e.run_json());
-    write_private(&runner, &cfg.to_string());
+    write_private(&pi, &cfg.to_string());
     e.act(2,"test \"$(cat src/a.txt)\" = partial || exit 1\necho verified > src/a.txt\necho '- [x] step' > $plan\n");
     let out = e.lmloop(&["resume", "r1", "--pi"]);
     assert!(out.status.success(), "{:?}", out);
@@ -191,6 +195,7 @@ fn failed_loop_can_explicitly_switch_to_a_distinct_pinned_pi_snapshot() {
         cfg.to_string()
     );
     assert_eq!(fs::read_to_string(new).unwrap(), cfg.to_string());
+    assert_eq!(fs::read_to_string(runner).unwrap(), original);
     assert_eq!(
         fs::read_to_string(e.dir().join("runner.json")).unwrap(),
         original

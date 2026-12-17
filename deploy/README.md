@@ -123,8 +123,10 @@ except a relay to the host bridge, the worktree at `/work/site`, and the per-run
 plan directory at its exact host path. Progress and project-control directories
 stay outside the sandbox.
 
-New runs save `cfg/runner.json` as `runner.json` in the run directory. Ordinary
-resumes use that copy. Older runs without a snapshot still read the live file.
+New runs copy the manifest's `--config` profile into the run directory as
+`runner.json`. Ordinary resumes use that copy. Older runs without a snapshot
+still read the live file. When migrating a project, leave `cfg/runner.json`
+intact and point `cfg/manifest.json` at `cfg/runner-pi.json` for new runs.
 
 After switching a project to Pi, use `lmloop resume RUN_ID --pi` to **start**
 a failed OpenCode loop on Pi. The model, upstream, Node and Vault settings
