@@ -104,7 +104,9 @@ fn reads_actions_decisions_and_headers_on_a_fixture() {
             t.elapsed() < Duration::from_secs(20),
             "resume did not complete"
         );
-        if get(a, "/api/runs/r1").json()["complete"] == true {
+        // Completion is persisted before the worker releases the lease for review.
+        let run = get(a, "/api/runs/r1").json();
+        if run["complete"] == true && run["actions"]["approve"]["available"] == true {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
