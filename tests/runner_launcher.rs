@@ -113,9 +113,73 @@ struct CapturedRequest {
 
 type HandlerFn = Arc<dyn Fn(usize, &Value) -> Vec<u8> + Send + Sync>;
 
+/// Ignore port probes, but never count a malformed POST as a model turn.
+fn read_request(stream: &mut std::net::TcpStream) -> Result<Option<CapturedRequest>, String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 8192];
+    let mut raw = Vec::new();
+    let (pos, cl, auth) = loop {
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| format!("read error after {} bytes: {e}", raw.len()))?;
+        if n == 0 {
+            if raw.is_empty() {
+                // Connect-then-close scan noise: no request was made at all.
+                return Ok(None);
+            }
+            return Err(format!(
+                "connection closed before headers complete ({} bytes)",
+                raw.len()
+            ));
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..pos]);
+            let mut cl = 0usize;
+            let mut auth = None;
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if kl == "content-length" {
+                        cl = v.trim().parse().map_err(|_| "invalid content-length")?;
+                    } else if kl == "authorization" {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+            }
+            // Only the chat-completions endpoint is a request here; ambient
+            // `GET /` probes must not consume handler slots or fail the test.
+            let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+            let is_ours =
+                parts.next() == Some("POST") && parts.next() == Some("/v1/chat/completions");
+            if !is_ours {
+                return Ok(None);
+            }
+            if !(1..=16 * 1024 * 1024).contains(&cl) {
+                return Err(format!("invalid or absent content-length: {cl}"));
+            }
+            break (pos + 4, cl, auth);
+        }
+        if raw.len() > 65536 {
+            return Err("oversized headers".into());
+        }
+    };
+    let mut bytes = raw.split_off(pos);
+    let received = bytes.len().min(cl);
+    bytes.resize(cl, 0);
+    stream
+        .read_exact(&mut bytes[received..])
+        .map_err(|e| format!("short body: {e}"))?;
+    let body = serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON: {e}"))?;
+    Ok(Some(CapturedRequest { auth, body }))
+}
+
 struct MockUpstream {
     port: u16,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    errors: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -125,65 +189,66 @@ impl MockUpstream {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let reqs_clone = Arc::clone(&requests);
+        let errs_clone = Arc::clone(&errors);
         let stop_clone = Arc::clone(&stop);
-
         thread::spawn(move || {
             let mut idx = 0usize;
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0u8; 8192];
-                        let mut raw = Vec::new();
-                        let mut auth = None;
-                        let mut body_bytes = Vec::new();
-                        let mut got_headers = false;
-                        loop {
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            if n == 0 {
-                                break;
+                        // Fail closed on malformed traffic, but always answer so
+                        // the chain cannot hang the test run.
+                        let fail = |stream: &mut std::net::TcpStream, msg: String| {
+                            errs_clone
+                                .lock()
+                                .unwrap()
+                                .push(format!("request #{idx}: {msg}"));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        };
+                        let request = match read_request(&mut stream) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                // Not our endpoint (e.g. ambient port probe).
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
                             }
-                            raw.extend_from_slice(&buf[..n]);
-                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                got_headers = true;
-                                let head = String::from_utf8_lossy(&raw[..pos]);
-                                let mut cl = 0usize;
-                                for line in head.lines().skip(1) {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        let kl = k.trim().to_ascii_lowercase();
-                                        if kl == "content-length" {
-                                            cl = v.trim().parse().unwrap_or(0);
-                                        } else if kl == "authorization" {
-                                            auth = Some(v.trim().to_string());
-                                        }
-                                    }
-                                }
-                                while raw.len() < pos + 4 + cl {
-                                    let m = stream.read(&mut buf).unwrap_or(0);
-                                    if m == 0 {
-                                        break;
-                                    }
-                                    raw.extend_from_slice(&buf[..m]);
-                                }
-                                let end = (pos + 4 + cl).min(raw.len());
-                                body_bytes = raw[pos + 4..end].to_vec();
-                                break;
+                            Err(e) => {
+                                fail(&mut stream, e);
+                                idx += 1;
+                                continue;
                             }
-                        }
-                        if !got_headers {
-                            continue;
-                        }
-
-                        let body: Value =
-                            serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
-                        reqs_clone.lock().unwrap().push(CapturedRequest {
-                            auth,
-                            body: body.clone(),
-                        });
-                        let sse = handler(idx, &body);
+                        };
+                        let body = request.body.clone();
+                        reqs_clone.lock().unwrap().push(request);
+                        // Handler asserts must fail the test, not die silently in
+                        // this thread.
+                        let sse =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                handler(idx, &body)
+                            })) {
+                                Ok(sse) => sse,
+                                Err(p) => {
+                                    let msg = p
+                                        .downcast_ref::<String>()
+                                        .cloned()
+                                        .or_else(|| {
+                                            p.downcast_ref::<&str>().map(|s| (*s).to_string())
+                                        })
+                                        .unwrap_or_else(|| "unknown panic".to_string());
+                                    fail(&mut stream, format!("handler panicked: {msg}"));
+                                    idx += 1;
+                                    continue;
+                                }
+                            };
                         idx += 1;
 
                         let resp_head = format!(
@@ -197,7 +262,13 @@ impl MockUpstream {
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        errs_clone
+                            .lock()
+                            .unwrap()
+                            .push(format!("accept failed: {e}"));
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
         });
@@ -205,8 +276,14 @@ impl MockUpstream {
         Self {
             port,
             requests,
+            errors,
             stop,
         }
+    }
+
+    fn assert_clean(&self) {
+        let errs = self.errors.lock().unwrap();
+        assert!(errs.is_empty(), "mock upstream protocol errors: {errs:?}");
     }
 
     fn url(&self) -> String {
@@ -239,6 +316,9 @@ fn sse_text_response(text: &str) -> Vec<u8> {
 }
 
 fn sse_tool_call_response(call_id: &str, name: &str, args_json: &str) -> Vec<u8> {
+    // One delta-bearing chunk only: the bridge's progress beacon is rate-limited
+    // to one `model` line per second, so two delta chunks in one response can
+    // straddle that window under load and over-count progress lines.
     let c1 = json!({
         "id": "chatcmpl-test",
         "object": "chat.completion.chunk",
@@ -253,7 +333,7 @@ fn sse_tool_call_response(call_id: &str, name: &str, args_json: &str) -> Vec<u8>
                     "index": 0,
                     "id": call_id,
                     "type": "function",
-                    "function": {"name": name, "arguments": ""}
+                    "function": {"name": name, "arguments": args_json}
                 }]
             },
             "finish_reason": null
@@ -264,27 +344,11 @@ fn sse_tool_call_response(call_id: &str, name: &str, args_json: &str) -> Vec<u8>
         "object": "chat.completion.chunk",
         "created": 1700000000u64,
         "model": "agent-local",
-        "choices": [{
-            "index": 0,
-            "delta": {
-                "tool_calls": [{
-                    "index": 0,
-                    "function": {"arguments": args_json}
-                }]
-            },
-            "finish_reason": null
-        }]
-    });
-    let c3 = json!({
-        "id": "chatcmpl-test",
-        "object": "chat.completion.chunk",
-        "created": 1700000000u64,
-        "model": "agent-local",
         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
         "usage": {"prompt_tokens":65256, "completion_tokens":280, "total_tokens":65536,
                   "prompt_tokens_details":{"cached_tokens":65000}}
     });
-    format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n").into_bytes()
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n").into_bytes()
 }
 
 struct SandboxFixture {
@@ -543,6 +607,7 @@ fn pi_sandbox_isolation_and_bridge_roundtrip() {
         "stderr={stderr}\nstdout={stdout}"
     );
 
+    upstream.assert_clean();
     let reqs = upstream.requests.lock().unwrap();
     assert_eq!(
         reqs.len(),
@@ -646,6 +711,7 @@ const assert = require("assert");
         Some(0),
         "stderr={stderr}\nstdout={stdout}"
     );
+    upstream.assert_clean();
     assert_eq!(upstream.requests.lock().unwrap().len(), 1);
     assert_eq!(parse(&stdout).unwrap().session_id, "oc-fixture-1");
 
@@ -776,6 +842,7 @@ fn real_pi_cli_end_to_end_inside_bwrap() {
         "stderr={stderr}\nstdout={stdout}"
     );
 
+    upstream.assert_clean();
     let reqs = upstream.requests.lock().unwrap();
     assert_eq!(
         reqs.len(),
@@ -810,6 +877,28 @@ fn real_pi_cli_end_to_end_inside_bwrap() {
 
     let prog = fs::read_to_string(&fx.progress_file).unwrap();
     assert_eq!(prog.lines().count(), 3, "progress.jsonl={prog:?}");
+}
+
+#[test]
+fn mock_upstream_ignores_non_endpoint_probes() {
+    // Regression for the sandbox flake: ambient `GET /` port scans (Go
+    // http-client) hit the mock's ephemeral port and used to be recorded as
+    // null-body requests, desyncing every handler slot.
+    let upstream = MockUpstream::start(Arc::new(|_, _| sse_text_response("ok")));
+    let addr = format!("127.0.0.1:{}", upstream.port);
+    let mut probe = std::net::TcpStream::connect(&addr).unwrap();
+    probe
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Go-http-client/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    drop(std::net::TcpStream::connect(&addr).unwrap());
+    let mut resp = String::new();
+    probe.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+    thread::sleep(Duration::from_millis(300));
+    upstream.assert_clean();
+    assert!(upstream.requests.lock().unwrap().is_empty());
 }
 
 #[test]

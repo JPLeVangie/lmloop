@@ -43,6 +43,21 @@ struct SinkInner {
     last: Option<f64>,
 }
 
+impl SinkInner {
+    fn retire(&mut self) {
+        if let Some(file) = self.file.take() {
+            // A concurrent fork may hold a duplicate until exec. Close alone won't unlock it.
+            let _ = file.unlock();
+        }
+    }
+}
+
+impl Drop for SinkInner {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 pub struct ProgressSink {
     path: PathBuf,
     shared: Option<(u32, u32)>,
@@ -124,20 +139,20 @@ impl ProgressSink {
         if self.shared.is_some() {
             let ok = inner.file.as_ref().is_some_and(|f| self.still_ours(f));
             if !ok {
-                inner.file = None;
+                inner.retire();
                 return;
             }
         }
         if let Some(ref mut f) = inner.file
             && f.write_all(b"model\n").is_err()
         {
-            inner.file = None;
+            inner.retire();
         }
     }
 
     #[cfg(test)]
     fn retire(&self) {
-        self.inner.lock().unwrap().file = None;
+        self.inner.lock().unwrap().retire();
     }
 
     #[cfg(test)]
@@ -798,6 +813,16 @@ mod tests {
         let h = SharedHarness::new();
         let a = h.sink(None, None).unwrap();
         assert!(h.sink(None, None).is_err());
+        // Like a concurrent fork before exec, this keeps the open file description alive.
+        let _inherited = a
+            .inner
+            .lock()
+            .unwrap()
+            .file
+            .as_ref()
+            .unwrap()
+            .try_clone()
+            .unwrap();
         a.retire();
         let b = h.sink(None, None).unwrap();
         b.tick();
