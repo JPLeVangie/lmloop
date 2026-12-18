@@ -419,18 +419,31 @@ fn reject_filters(cwd: &Path) -> Result<()> {
     }
 }
 
-/// Raw (`--no-filters`) blob ids of `paths` under `cwd`, in order.
-fn raw_hashes(cwd: &Path, paths: &[&str]) -> Result<Vec<String>> {
+/// Raw (`--no-filters`) blob ids of `base`'s `paths`, in order. Git runs in `git_cwd` so
+/// the ids use that repository's object format; the files are sent as absolute paths,
+/// because `--stdin-paths` resolves relative paths against the root of whatever repository
+/// git discovers from its working directory — an unrelated enclosing repository would
+/// substitute its own missing or colliding paths.
+fn raw_hashes(git_cwd: &Path, base: &Path, paths: &[&str]) -> Result<Vec<String>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    // `--stdin-paths` is newline-framed and C-unquotes a leading `"`.
-    if paths.iter().any(|p| p.contains('\n') || p.starts_with('"')) {
-        return Err(err("git_path", "path cannot be hashed safely"));
+    let base = fs::canonicalize(base).map_err(|e| err("io", format!("{}: {e}", base.display())))?;
+    let mut input = String::new();
+    for p in paths {
+        let abs = base.join(p);
+        let abs = abs
+            .to_str()
+            .ok_or_else(|| err("git_path", "path is not valid UTF-8"))?;
+        // `--stdin-paths` is newline-framed and C-unquotes a leading `"`.
+        if abs.contains('\n') || abs.starts_with('"') {
+            return Err(err("git_path", "path cannot be hashed safely"));
+        }
+        input.push_str(abs);
+        input.push('\n');
     }
-    let input = paths.iter().map(|p| format!("{p}\n")).collect::<String>();
     let out = ok(
-        cwd,
+        git_cwd,
         None,
         &["hash-object", "--no-filters", "--stdin-paths"],
         Some(input.into_bytes()),
@@ -684,7 +697,7 @@ impl Repo {
         // `add` applies attribute conversions (text/eol/ident/working-tree-encoding); the
         // candidate's own bytes must be exactly the staged blobs.
         let live: Vec<&str> = live.iter().map(String::as_str).collect();
-        for (p, h) in live.iter().zip(raw_hashes(&self.root, &live)?) {
+        for (p, h) in live.iter().zip(raw_hashes(&self.root, &self.root, &live)?) {
             if staged.get(*p) != Some(&h) {
                 return Err(err(
                     "git_conversion",
@@ -779,7 +792,7 @@ impl Repo {
             return Ok(());
         }
         let paths: Vec<&str> = want.keys().map(String::as_str).collect();
-        if !raw_hashes(dir, &paths)?
+        if !raw_hashes(&self.root, dir, &paths)?
             .iter()
             .eq(want.values().map(|(_, oid)| oid))
         {

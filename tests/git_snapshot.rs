@@ -607,3 +607,31 @@ fn close_worktree_lands_the_branch_and_removes_it_but_keeps_unfinished_work() {
     assert!(lmloop::git::close_worktree(&s.repo(), &wt.path, &wt.branch).is_err());
     assert!(wt.path.exists());
 }
+
+/// The export can sit under an unrelated repository (a state root inside some checkout).
+/// That repository's root may lack export paths (missing) or hold different bytes at the
+/// same paths (colliding); neither may substitute for the export's own files, and changed
+/// export bytes must still be rejected.
+#[test]
+fn enclosing_repo_cannot_substitute_export_paths() {
+    let s = Scratch::new("enclosing");
+    init_git(&s.0); // unrelated repo around repo/ and scratch/
+    fs::create_dir_all(s.0.join("src")).unwrap();
+    fs::write(s.0.join("src/a.txt"), "outer collision\n").unwrap(); // colliding
+    // no other/b.txt at the outer root: that export path is missing there
+    let repo = s.open();
+    s.write("src/a.txt", "changed\n");
+    let snap = repo.capture(&["src"], &s.scratch()).unwrap();
+    repo.verify_snapshot_export(&snap).unwrap();
+
+    fs::write(snap.export.join("src/a.txt"), "tampered\n").unwrap();
+    assert_eq!(kind(repo.verify_snapshot_export(&snap)), "export_mismatch");
+    fs::write(snap.export.join("src/a.txt"), "changed\n").unwrap();
+    fs::write(snap.export.join("other/b.txt"), "tampered\n").unwrap();
+    assert_eq!(kind(repo.verify_snapshot_export(&snap)), "export_mismatch");
+    assert_eq!(
+        fs::read_to_string(s.0.join("src/a.txt")).unwrap(),
+        "outer collision\n",
+        "the enclosing repository is never read or written"
+    );
+}
