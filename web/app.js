@@ -385,11 +385,12 @@ function runRow(r) {
   badges.append(dot);
   if (r.owner_lost) badges.append(badge("worker gone", "lost"));
   const meta = el("span", "run-meta");
-  if (r.kind && r.kind.startsWith("serial_")) meta.append(el("span", null, `${r.tasks_done}/${r.tasks_total} tasks`));
+  if (r.kind && r.kind.startsWith("serial_")) meta.append(el("span", null, r.max_sessions != null ? `${r.tasks_done} commits` : `${r.tasks_done}/${r.tasks_total} tasks`));
   else if (r.kind) meta.append(el("span", null, KIND[r.kind] || words(r.kind)));
   if (r.updated_at_unix) meta.append(el("span", null, ago(r.updated_at_unix)));
   const total = r.tasks_total || 0;
   const prog = el("progress", "run-prog");
+  prog.hidden = total === 0; // a loop has no fixed total
   prog.max = Math.max(1, total);
   prog.value = r.tasks_done || 0;
   prog.setAttribute("aria-label", `${r.tasks_done || 0} of ${total} tasks done`);
@@ -432,7 +433,7 @@ function renderRunbar() {
   $("runbar-dot").title = phaseLabel(r.phase);
   $("runbar-text").textContent = `${r.repo_label || r.run_id} · ${phaseLabel(r.phase)}`;
   const total = r.tasks_total || 0;
-  $("runbar-count").textContent = total ? `Session ${Math.min((r.tasks_done || 0) + 1, total)} · ${r.tasks_done || 0}/${total}` : "";
+  $("runbar-count").textContent = r.sessions_started != null ? `Session ${r.sessions_started} · ${r.tasks_done || 0} commits` : total ? `Session ${Math.min((r.tasks_done || 0) + 1, total)} · ${r.tasks_done || 0}/${total}` : "";
   $("runbar-strip").setAttribute("aria-expanded", String(state.bar.open));
   $("runbar-panel").hidden = !state.bar.open;
   bar.classList.toggle("open", state.bar.open);
@@ -1426,7 +1427,7 @@ const workerLimits = (o) => `worker total ${secsLabel(o.limits.total)}, startup 
 
 function launchRows(o, objective) {
   const l = o.limits;
-  const taskWord = o.sessions ? `Up to ${o.sessions} fresh sessions, including planning; one upfront plan review` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks (fresh worker session each, with committed-task handoff)`;
+  const taskWord = o.sessions ? `Fresh sessions until the plan is done; stops after ${o.sessions} in a row without a commit; one upfront plan review` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks (fresh worker session each, with committed-task handoff)`;
   const checkoutMode = o.worktree
     ? "The run uses an isolated Git worktree. It keeps the branch and worktree for review or resume. Completion does not merge into the base checkout."
     : "The worker makes changes in the approved checkout in place; edits from a failed or stopped run are kept, not rolled back.";
@@ -1480,7 +1481,7 @@ function renderLaunch() {
         r.value = o.id;
         r.dataset.fk = o.id;
         r.checked = o.id === L.sel;
-        const taskCount = o.sessions ? `up to ${o.sessions} sessions` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks`;
+        const taskCount = o.sessions ? `until done (stops after ${o.sessions} misses in a row)` : o.tasks === 1 ? "1 task" : `${o.tasks} serial tasks`;
         const wtTag = o.worktree ? " · isolated worktree" : "";
         lab.append(r, document.createTextNode(o.label), el("span", "opt-meta", `${taskCount}${wtTag}`));
         return lab;

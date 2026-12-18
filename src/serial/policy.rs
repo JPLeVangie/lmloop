@@ -24,9 +24,12 @@ pub(super) const MAX_TIMEOUT_SECS: u64 = 3600;
 /// and the retry suffix are reserved before the task prompt, objective and handoff are counted.
 const MAX_PLAN_PROMPT_BYTES: usize = 34 * 1024;
 pub(super) const RETRY_NOTE: &str = "\n\nRetry: uncommitted partial edits are preserved. Inspect and continue that work; do not reset, clean, or discard it. Verify this item even if the working checklist already shows a tick.\n";
+/// Upper bound on `loop.max_sessions`: sessions in a row without a commit.
 pub const MAX_LOOP_SESSIONS: u32 = 32;
-pub(super) const MAX_OBSERVED_SESSION_IDS: usize =
-    MAX_LOOP_SESSIONS as usize * MAX_LOOP_SESSIONS as usize;
+/// Hard ceiling on a loop's total sessions, however many commit.
+/// ponytail: bounded by the session-ID list in run.json; raise both together if a run needs more.
+pub const MAX_LOOP_TOTAL_SESSIONS: u32 = 1024;
+pub(super) const MAX_OBSERVED_SESSION_IDS: usize = MAX_LOOP_TOTAL_SESSIONS as usize;
 /// Objective loop: every session prompt carries task prompt + objective + plan block + findings
 /// block + trusted receipt, all capped at 32 KiB. Everything but the loop prompt and objective is
 /// reserved here (plan, findings, paths, retry note, receipt), so with the 4 KiB objective cap the
@@ -102,8 +105,8 @@ pub struct Policy {
     /// Opt-in worker plan: an explicit external private root for per-run plan directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanConfig>,
-    /// Opt-in objective loop (lm-1x4.8.8): instead of fixed tasks, up to `max_sessions` fresh
-    /// sessions run under one prompt. Mutually exclusive with `tasks`; needs objective and plan.
+    /// Opt-in objective loop (lm-1x4.8.8): instead of fixed tasks, fresh sessions run under one
+    /// prompt until the plan is done or `max_sessions` in a row commit nothing. Mutually exclusive with `tasks`; needs objective and plan.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_: Option<LoopConfig>,
 }

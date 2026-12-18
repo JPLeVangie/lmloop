@@ -44,9 +44,10 @@ mod watchdog;
 pub(crate) use notes::findings_at;
 pub use notes::{MAX_PLAN_NOTE_BYTES, next_item, plan_at, record_plan_decision};
 pub use policy::{
-    Cmd, LoopConfig, MANIFEST_VERSION, MAX_LOOP_SESSIONS, MAX_OBJECTIVE_BYTES, MAX_PILOT_TASKS,
-    PlanConfig, PlanReview, Policy, Task, Watchdog, WorktreeConfig, load_manifest,
-    load_pilot_manifest, load_private_pilot_manifest, validate_objective, with_objective,
+    Cmd, LoopConfig, MANIFEST_VERSION, MAX_LOOP_SESSIONS, MAX_LOOP_TOTAL_SESSIONS,
+    MAX_OBJECTIVE_BYTES, MAX_PILOT_TASKS, PlanConfig, PlanReview, Policy, Task, Watchdog,
+    WorktreeConfig, load_manifest, load_pilot_manifest, load_private_pilot_manifest,
+    validate_objective, with_objective,
 };
 pub use watchdog::{
     ActivityItem, WatchdogEvidence, progress_ready, progress_template, read_watchdog, watchdog_line,
@@ -286,10 +287,25 @@ pub struct RunState {
 }
 
 impl RunState {
-    /// Session budget spent (objective loop only).
+    /// Objective loop: sessions since the last commit (planning and failed sessions alike).
+    /// Commits reset it, so a run that keeps landing work is never cut off by `max_sessions`.
+    pub fn loop_misses(&self) -> u32 {
+        let last = self
+            .done
+            .last()
+            .and_then(|d| d.task.strip_prefix('s')?.parse().ok());
+        let started = self.loop_state.as_ref().map_or(0, |l| l.sessions_started);
+        started.saturating_sub(last.unwrap_or(0))
+    }
+
+    /// Loop budget spent: `max_sessions` sessions in a row without a commit, or the
+    /// hard ceiling on total sessions.
     pub fn loop_exhausted(&self) -> bool {
         match (&self.policy.loop_, &self.loop_state) {
-            (Some(l), Some(ls)) => ls.sessions_started >= l.max_sessions,
+            (Some(l), Some(ls)) => {
+                self.loop_misses() >= l.max_sessions
+                    || ls.sessions_started >= MAX_LOOP_TOTAL_SESSIONS
+            }
             _ => false,
         }
     }
@@ -491,7 +507,8 @@ pub fn read_state(dir: &Path, run_id: &str) -> Result<Option<RunState>> {
                 ok
             });
             ordered
-                && ls.sessions_started <= l.max_sessions
+                && st.loop_misses() <= l.max_sessions
+                && ls.sessions_started <= MAX_LOOP_TOTAL_SESSIONS
                 && seen.len() <= MAX_OBSERVED_SESSION_IDS
                 && !ls.session_id_overflow
                 && seen.iter().enumerate().all(|(i, s)| !seen[..i].contains(s))
@@ -1479,7 +1496,10 @@ fn drive(c: &mut Ctx) -> Result<Finish> {
         c.st.failure = Some(Failure {
             task: "loop".into(),
             reason: "budget".into(),
-            detail: format!("session budget exhausted ({used} sessions); not complete"),
+            detail: format!(
+                "{} sessions in a row without a commit ({used} sessions in all); not complete",
+                c.st.loop_misses()
+            ),
         });
         c.save()?;
         c.emit(

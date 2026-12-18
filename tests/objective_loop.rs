@@ -314,20 +314,29 @@ fn context_boundary_never_grants_budget_or_approves_a_plan() {
 }
 
 #[test]
-fn planning_then_two_commits_then_budget_stop_is_not_complete() {
+fn commits_never_spend_the_budget_only_sessions_in_a_row_without_one_do() {
     let e = Env::new("budget");
     e.act(1, &format!("{PLAN}printf 'learned one' > $findings\n"));
     e.act(2, "echo 2 > src/a.txt\nprintf -- '- [x] step\\n- [ ] more\\n' > $plan\nprintf 'learned two' > $findings\n");
     e.act(3, "echo 3 > src/b.txt\n");
-    let o = e.run(3);
+    // Plan-only sessions make progress but land no commit: two in a row spend a budget of 2.
+    e.act(
+        4,
+        "printf -- '- [x] step\\n- [ ] more\\n- [ ] again\\n' > $plan\n",
+    );
+    e.act(
+        5,
+        "printf -- '- [x] step\\n- [ ] more\\n- [ ] again\\n- [ ] still\\n' > $plan\n",
+    );
+    let o = e.run(2);
     let st = e.run_json();
     assert_eq!(st["phase"], "stopped", "{o:?} {}", st["failure"]);
     assert_eq!(st["failure"]["reason"], "budget");
-    assert_eq!(st["loop_state"]["sessions_started"], 3);
+    assert_eq!(st["loop_state"]["sessions_started"], 5);
     assert_eq!(st["done"].as_array().unwrap().len(), 2);
     assert_eq!(st["done"][0]["task"], "s2");
     assert_eq!(st["done"][1]["task"], "s3");
-    assert_eq!(e.kinds("planning_checkpoint").len(), 1);
+    assert_eq!(e.kinds("planning_checkpoint").len(), 3); // s1, s4, s5
     assert_eq!(e.kinds("budget_exhausted").len(), 1);
     assert!(e.kinds("run_completed").is_empty());
     // Each commit's tree is exactly its gated tree; the head is the last commit.
@@ -389,11 +398,12 @@ fn bad_findings_keep_last_good_and_no_progress_fails_then_resumes() {
     assert_eq!(st["loop_state"]["findings_version"], 1);
     assert_eq!(e.kinds("findings_rejected").len(), 3);
     assert!(e.dir().join("findings.v1.md").exists() && !e.dir().join("findings.v2.md").exists());
-    // Resume: budget remains (4 of 5 spent), a fresh session s5 runs with the last good findings.
+    // Resume: a fresh session s5 runs with the last good findings and commits; the loop
+    // goes on (s6 has no script: no_progress).
     e.act(5, "echo 4 > src/a.txt\n");
     e.lmloop(&["fixture-resume", "r1"]);
     let st = e.run_json();
-    assert_eq!(st["loop_state"]["sessions_started"], 5);
+    assert_eq!(st["loop_state"]["sessions_started"], 6);
     assert_eq!(st["done"][0]["task"], "s5");
     assert!(e.prompt(5).contains("good notes"));
 }
@@ -670,7 +680,7 @@ fn cli_run_and_browser_review_use_the_loop_template() {
 }
 
 #[test]
-fn last_session_landed_commit_recovers_without_spending_more_budget() {
+fn landed_commit_recovers_without_rerunning_its_session() {
     let e = Env::new("recovery");
     e.act(1, &format!("{PLAN}echo ok > src/a.txt\n"));
     let m = e.manifest(1);
@@ -691,13 +701,13 @@ fn last_session_landed_commit_recovers_without_spending_more_budget() {
     assert_eq!(st["phase"], "committing");
     let oid = st["intent"]["commit"].as_str().unwrap().to_string();
     let o = e.lmloop(&["fixture-resume", "r1"]);
-    assert_eq!(o.status.code(), Some(11), "{o:?}");
+    assert_eq!(o.status.code(), Some(10), "{o:?}");
     let st = e.run_json();
     assert_eq!(st["done"].as_array().unwrap().len(), 1);
     assert_eq!(st["done"][0]["commit"], oid);
-    assert_eq!(st["loop_state"]["sessions_started"], 1);
-    assert_eq!(st["failure"]["reason"], "budget");
-    assert!(!e.0.join("prompt.2").exists());
+    // s1 is recovered, not rerun; the loop moves on to s2 (no script: no_progress).
+    assert_eq!(st["loop_state"]["sessions_started"], 2);
+    assert_eq!(st["failure"]["task"], "s2");
 }
 
 #[test]
@@ -962,7 +972,7 @@ fn approval_resumes_autonomous_work_and_all_checked_completes() {
     assert_eq!(st["loop_state"]["sessions_started"], 2);
     assert!(e.prompt(2).contains("Operator-approved plan summary"));
     assert!(!e.prompt(2).contains("PLANNING ONLY"));
-    assert!(e.prompt(1).contains("use at most 1 item"));
+    assert!(e.prompt(1).contains("commits never use up the budget"));
     assert!(e.prompt(1).contains("observable behavior"));
     assert!(
         e.prompt(2)
@@ -995,7 +1005,7 @@ fn unchecked_budget_end_is_stopped_and_no_commit_is_never_complete() {
     assert_eq!(e.review_run(2).status.code(), Some(12));
     e.op().plan_decision("r1", true, 1, "").unwrap();
     e.op().resume("r1").unwrap();
-    assert_eq!(e.run_json()["phase"], "stopped");
+    assert_ne!(e.run_json()["phase"], "complete");
     let f = Env::new("nocommit");
     f.act(1, RPLAN);
     f.act(2, "printf -- '- [x] step\\n' > $plan\n");

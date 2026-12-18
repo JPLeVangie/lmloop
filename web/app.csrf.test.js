@@ -225,7 +225,7 @@ test("launch options: objective session budget is reviewed as sessions, not fixe
   await t.settle();
   const [o] = t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 4 } })).options;
   assert.equal(o.sessions, 4);
-  assert.match(JSON.stringify(t.launchRows(o, "objective")), /Up to 4 fresh sessions, including planning/);
+  assert.match(JSON.stringify(t.launchRows(o, "objective")), /stops after 4 in a row without a commit/);
   for (const sessions of [0, 33, true, "4", 1.5]) assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions } })).options.length, 0);
 });
 

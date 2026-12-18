@@ -139,7 +139,8 @@ pub struct RunSummary {
     pub owner_lost: bool,
     pub tasks_done: usize,
     pub tasks_total: usize,
-    /// Objective loop only: sessions started and the budget (`tasks_total` repeats the budget).
+    /// Objective loop only: sessions started and the budget of sessions in a row without a
+    /// commit (`tasks_total` is 0: a loop has no fixed total).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_started: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1006,7 +1007,8 @@ fn summarize(id: &str, dir: &Path, ins: &Inspected) -> RunSummary {
                 },
                 snake(&st.phase),
                 st.done.len(),
-                st.policy.task_count(),
+                // A loop has no fixed total: it runs until its plan is done.
+                st.policy.tasks.len(),
                 st.failure
                     .as_ref()
                     .map(|f| clean(&format!("{}: {} ({})", f.task, f.reason, f.detail), false)),
