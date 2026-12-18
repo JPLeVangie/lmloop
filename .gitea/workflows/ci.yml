@@ -31,7 +31,7 @@ jobs:
         run: |
           set -eu
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git nodejs build-essential curl ca-certificates pkg-config libssl-dev
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git nodejs bubblewrap build-essential curl ca-certificates pkg-config libssl-dev
           curl -fsSL -o /tmp/rustup-init \
             https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
           echo "$RUSTUP_INIT_SHA256  /tmp/rustup-init" | sha256sum -c -
