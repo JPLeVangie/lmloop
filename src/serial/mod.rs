@@ -448,6 +448,16 @@ fn write_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     let dest = dir.join(name);
     let mut body = serde_json::to_vec_pretty(value).map_err(|e| Error::new("io", e.to_string()))?;
     body.push(b'\n');
+    // Never replace the last readable checkpoint with one read_bounded would refuse.
+    if body.len() as u64 > state::MAX_JSON_BYTES {
+        body = serde_json::to_vec(value).map_err(|e| Error::new("io", e.to_string()))?;
+        if body.len() as u64 > state::MAX_JSON_BYTES {
+            return Err(Error::new(
+                "io",
+                format!("{name} exceeds the state size limit; previous checkpoint kept"),
+            ));
+        }
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -499,8 +509,9 @@ pub fn read_state(dir: &Path, run_id: &str) -> Result<Option<RunState>> {
             let mut tip = ls.start_head.as_deref();
             let ordered = st.done.iter().all(|d| {
                 let k = d.task.strip_prefix('s').and_then(|k| k.parse::<u32>().ok());
-                let ok = k.is_some_and(|k| k > prev && k <= ls.sessions_started)
-                    && seen.contains(&d.session_id)
+                let ok = k.is_some_and(|k| {
+                    k > prev && k - prev <= l.max_sessions && k <= ls.sessions_started
+                }) && seen.contains(&d.session_id)
                     && tip == Some(d.head.as_str());
                 prev = k.unwrap_or(u32::MAX);
                 tip = Some(d.commit.as_str());
@@ -1496,10 +1507,14 @@ fn drive(c: &mut Ctx) -> Result<Finish> {
         c.st.failure = Some(Failure {
             task: "loop".into(),
             reason: "budget".into(),
-            detail: format!(
-                "{} sessions in a row without a commit ({used} sessions in all); not complete",
-                c.st.loop_misses()
-            ),
+            detail: if used >= MAX_LOOP_TOTAL_SESSIONS {
+                format!("reached the limit of {used} total sessions; not complete")
+            } else {
+                format!(
+                    "{} sessions in a row without a commit ({used} sessions in all); not complete",
+                    c.st.loop_misses()
+                )
+            },
         });
         c.save()?;
         c.emit(
@@ -2232,8 +2247,20 @@ pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
         st.phase,
         RunPhase::Worker | RunPhase::Gate | RunPhase::Committing
     ) && lease.state != lease::LeaseState::Held;
+    let progress = match &st.loop_state {
+        Some(ls) => format!(
+            "commits: {}  sessions: {}",
+            st.done.len(),
+            ls.sessions_started
+        ),
+        None => format!(
+            "tasks committed: {}/{}",
+            st.done.len(),
+            st.policy.tasks.len()
+        ),
+    };
     let text = format!(
-        "run: {run_id} ({})\nphase: {:?}{}\ntasks committed: {}/{}\nlast commit: {}\nfailure: {}",
+        "run: {run_id} ({})\nphase: {:?}{}\n{progress}\nlast commit: {}\nfailure: {}",
         if st.pilot {
             "gate-checked commit"
         } else {
@@ -2245,8 +2272,6 @@ pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
         } else {
             ""
         },
-        st.done.len(),
-        st.policy.task_count(),
         st.done.last().map_or("none", |d| d.commit.as_str()),
         st.failure.as_ref().map_or("none".into(), |f| format!(
             "{}: {} ({})",

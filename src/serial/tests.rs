@@ -12,6 +12,18 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn oversized_history_cannot_replace_a_readable_checkpoint() {
+    let dir = tmp("history");
+    let path = dir.join("run.json");
+    let limit = state::MAX_JSON_BYTES as usize;
+    let fits = vec!["a".repeat(limit - 4)]; // exactly the limit when compact
+    write_json(&dir, "run.json", &fits).unwrap();
+    assert!(write_json(&dir, "run.json", &"x".repeat(limit)).is_err());
+    let saved = state::read_bounded(&path).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Vec<String>>(&saved).unwrap(), fits);
+}
+
 fn mkfifo(p: &Path) {
     let c = CString::new(p.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);

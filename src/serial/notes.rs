@@ -435,7 +435,7 @@ pub(super) fn review_block(st: &RunState, planning: bool, review: Option<&PlanRe
             plan::MAX_REVIEW_BYTES
         );
         out.push_str(
-            "\nInspect only the entry points needed to plan. Write short unchecked lines, one observable behavior and expected result each. Split independent routes and workflows. Order by dependency. Finish with a check of the main user journey through real defaults against the goal, in a fresh session if possible. Each session lands one item; commits never use up the budget, so a large goal may take many sessions. If the whole job won't fit in the plan file, plan the first milestones and say so in the approach; later sessions extend the checklist.",
+            "\nInspect only the entry points needed to plan. Write short unchecked lines, one observable behavior and expected result each. Split independent routes and workflows. Order by dependency. Finish with a check of the main user journey through real defaults against the goal, in a fresh session if possible. A commit resets the no-commit count. Cover the whole goal, even when it takes many sessions. Keep every milestone in the checklist; later sessions may split an item by inserting smaller steps before it.",
         );
         if let Some(fb) = review.and_then(|r| r.feedback.as_deref()) {
             out.push_str(&format!(

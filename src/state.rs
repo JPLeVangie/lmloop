@@ -14,7 +14,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// it to an exact Git snapshot, so it is not evidence anyone may reuse.
 pub const EVIDENCE: &str = "diagnostic_only_not_bound_to_git_snapshot";
 const STATE_SUBDIR: &str = "v1";
-const MAX_JSON_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_JSON_BYTES: u64 = 1 << 20;
 
 #[derive(Debug)]
 pub struct Error {

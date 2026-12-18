@@ -772,15 +772,19 @@ fn control_name(c: Control) -> &'static str {
     }
 }
 
+fn progress(s: &RunSummary) -> String {
+    match s.sessions_started {
+        Some(n) => format!("commits: {}  sessions: {n}", s.tasks_done),
+        None => format!("{}/{}", s.tasks_done, s.tasks_total),
+    }
+}
+
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = app
         .runs
         .iter()
         .map(|r| {
-            let mut s = format!(
-                "{} {} {}/{}",
-                r.run_id, r.phase, r.tasks_done, r.tasks_total
-            );
+            let mut s = format!("{} {} {}", r.run_id, r.phase, progress(r));
             if r.lease
                 .as_ref()
                 .is_some_and(|l| l.state == LeaseState::Held)
@@ -870,10 +874,9 @@ fn detail_lines(v: &RunView) -> Vec<Line<'static>> {
     let mut out = vec![
         Line::styled(format!("{} ({:?})", s.run_id, s.kind), bold),
         Line::from(format!(
-            "phase {}  tasks {}/{}{}",
+            "phase {}  {}{}",
             s.phase,
-            s.tasks_done,
-            s.tasks_total,
+            progress(s),
             if s.owner_lost { "  OWNER LOST" } else { "" }
         )),
     ];

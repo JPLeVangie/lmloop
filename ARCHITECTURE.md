@@ -48,7 +48,10 @@ Plan one observable result per line. “Build the API” is too large. “Starti
 a timer on one device shows it running on another” has a clear check. Split
 an oversized item by inserting steps before it. Keep the original outcome
 and the rest of the plan intact. Only the first open line can be ticked.
-Leave room for repair and a final check when planning the session budget.
+Plan the whole goal, including the final check. `loop.max_sessions` (1–32)
+limits consecutive sessions without a commit. Planning, retries and handoffs
+count. Each gated commit resets the count. A run stops after 1,024 sessions
+in total if the checklist is still open.
 
 ## What counts as done
 

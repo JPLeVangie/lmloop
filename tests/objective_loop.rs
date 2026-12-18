@@ -336,6 +336,16 @@ fn commits_never_spend_the_budget_only_sessions_in_a_row_without_one_do() {
     assert_eq!(st["done"].as_array().unwrap().len(), 2);
     assert_eq!(st["done"][0]["task"], "s2");
     assert_eq!(st["done"][1]["task"], "s3");
+    let (_, status) = lmloop::serial::status(&e.dir(), "r1").unwrap().unwrap();
+    assert!(status.contains("commits: 2  sessions: 5"), "{status}");
+    // Even a commit on the final session cannot open another one.
+    let mut run = lmloop::serial::read_state(&e.dir(), "r1").unwrap().unwrap();
+    let cap = lmloop::serial::MAX_LOOP_TOTAL_SESSIONS;
+    for n in [cap - 1, cap] {
+        run.loop_state.as_mut().unwrap().sessions_started = n;
+        run.done.last_mut().unwrap().task = format!("s{n}");
+        assert_eq!(run.loop_exhausted(), n == cap);
+    }
     assert_eq!(e.kinds("planning_checkpoint").len(), 3); // s1, s4, s5
     assert_eq!(e.kinds("budget_exhausted").len(), 1);
     assert!(e.kinds("run_completed").is_empty());
@@ -642,6 +652,7 @@ fn cli_run_and_browser_review_use_the_loop_template() {
             .to_string(),
     )
     .unwrap();
+    fs::set_permissions(&big_reg, fs::Permissions::from_mode(0o600)).unwrap();
     let big_opt = lmloop::project::Registry::load(&big_reg)
         .unwrap()
         .options(&e.0.join("state"));
@@ -972,7 +983,8 @@ fn approval_resumes_autonomous_work_and_all_checked_completes() {
     assert_eq!(st["loop_state"]["sessions_started"], 2);
     assert!(e.prompt(2).contains("Operator-approved plan summary"));
     assert!(!e.prompt(2).contains("PLANNING ONLY"));
-    assert!(e.prompt(1).contains("commits never use up the budget"));
+    assert!(e.prompt(1).contains("Cover the whole goal"));
+    assert!(!e.prompt(1).contains("use at most 1 item"));
     assert!(e.prompt(1).contains("observable behavior"));
     assert!(
         e.prompt(2)
