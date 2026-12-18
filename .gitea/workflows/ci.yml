@@ -56,7 +56,18 @@ jobs:
           set -eu
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+          # The container runner can deny nested user namespaces. Keep the full
+          # sandbox suite mandatory on the release host; fail on other errors.
+          set --
+          if ! probe=$(bwrap --unshare-all --ro-bind / / -- /bin/true 2>&1); then
+            case "$probe" in
+              *"No permissions to create new namespace"*)
+                echo "::warning::No nested user namespaces; two real sandbox tests require the release host"
+                set -- --skip pi_sandbox_isolation_and_bridge_roundtrip --skip opencode_sandbox_end_to_end_and_policy_enforcement ;;
+              *) echo "$probe" >&2; exit 1 ;;
+            esac
+          fi
+          cargo test --locked -- "$@"
       - name: Node
         run: |
           set -eu
