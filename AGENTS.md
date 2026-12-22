@@ -6,7 +6,7 @@ of frontend, plus ~6,800 of tests. Python 3.11+, standard library only, no
 build step.
 
 **Read `ETHOS.md` first.** It says what lmloop is for: a short goal becomes an
-approved checklist, and a small model does one item per session. Changes that
+approved checklist of milestones, and fresh sessions work through it. Changes that
 don't serve that loop don't belong here. The live implementation is the Rust
 binary at the repo root; the Python described below was removed and is
 historical (`git show fac1d4c` has it).
