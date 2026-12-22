@@ -123,6 +123,8 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
     );
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("demo/cfg/manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["loop"]["batch_related"], true);
+    assert!(manifest["loop"].get("context_window").is_none());
     let prompt = manifest["loop"]["prompt"].as_str().unwrap();
     for banned in ["node --check", "node --test ", "review.json", "500 lines"] {
         assert!(
@@ -131,17 +133,103 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
         );
     }
 
+    // Explicit --context-window sets loop.context_window (both harnesses) and Pi model metadata.
+    for (id, harness, window) in [
+        ("big-pi", None, 1_048_576u64),
+        ("small-oc", Some("opencode"), 65_536u64),
+    ] {
+        let ws = window.to_string();
+        let mut args = vec![
+            "project",
+            "new",
+            id,
+            "Ctx app",
+            "--root",
+            r,
+            "--context-window",
+            &ws,
+        ];
+        if let Some(h) = harness {
+            args.extend(["--harness", h]);
+        }
+        let out = run(&home, &args);
+        assert!(
+            out.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let d = root.join(id);
+        let m: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.join("cfg/manifest.json")).unwrap()).unwrap();
+        assert_eq!(m["loop"]["batch_related"], true);
+        assert_eq!(m["loop"]["context_window"], window);
+        if harness.is_none() {
+            let models: serde_json::Value =
+                serde_json::from_slice(&fs::read(d.join("project/pi-models.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                models["providers"]["9router"]["models"][0]["contextWindow"],
+                window
+            );
+            assert_eq!(
+                models["providers"]["9router"]["models"][0]["maxTokens"],
+                16_384
+            );
+        }
+        let prog = home.join(format!("prog-{id}"));
+        write_private(&prog, "");
+        let out = Command::new(BIN)
+            .current_dir(&home)
+            .args(["runner", "launch", "--config"])
+            .arg(d.join("cfg/runner.json"))
+            .arg("--project-dir")
+            .arg(d.join("project"))
+            .arg("--progress-file")
+            .arg(&prog)
+            .args(["--context-window", &ws, "noop"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("checkout guard rejected"), "{id}: {err}");
+    }
+    let reg = fs::read_to_string(root.join("registry.json")).unwrap();
+
     for args in [
-        ["project", "new", "demo", "Again", "--root", r],
-        ["project", "new", "Bad_ID", "x", "--root", r],
-        ["project", "new", "ok", "a\tb", "--root", r],
+        vec!["project", "new", "demo", "Again", "--root", r],
+        vec!["project", "new", "Bad_ID", "x", "--root", r],
+        vec!["project", "new", "ok", "a\tb", "--root", r],
+        vec![
+            "project",
+            "new",
+            "low",
+            "Low",
+            "--root",
+            r,
+            "--context-window",
+            "32767",
+        ],
+        vec![
+            "project",
+            "new",
+            "high",
+            "High",
+            "--root",
+            r,
+            "--context-window",
+            "1048577",
+        ],
     ] {
         let out = run(&home, &args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
-    assert!(!root.join("ok").exists() && !root.join("Bad_ID").exists());
+    assert!(
+        !root.join("ok").exists()
+            && !root.join("Bad_ID").exists()
+            && !root.join("low").exists()
+            && !root.join("high").exists()
+    );
     assert_eq!(fs::read_to_string(root.join("registry.json")).unwrap(), reg);
-    for id in ["demo", "legacy"] {
+    for id in ["demo", "legacy", "big-pi", "small-oc"] {
         fs::set_permissions(root.join(id).join("pin"), fs::Permissions::from_mode(0o700)).unwrap();
     }
     fs::remove_dir_all(&home).unwrap();

@@ -123,14 +123,16 @@ fn a_work_session_is_focused_on_the_first_unchecked_item_only() {
     let plan = "- [x] scaffold\n- [ ] timer button\n- [ ] project list\n";
     assert_eq!(next_item(plan), Some("timer button"));
     assert_eq!(next_item("- [x] a\n- [x] b\n"), None);
-    let block = focus_block(Some(plan));
+    let block = focus_block(Some(plan), false);
     assert!(block.contains("item (the first unchecked one): timer button\n"));
     assert!(!block.contains("project list"));
     assert!(block.contains("focused check") && !block.contains("Last item"));
-    assert!(focus_block(Some("- [ ] check\n")).contains("real defaults"));
-    assert_eq!(focus_block(None), "");
+    assert!(focus_block(Some("- [ ] check\n"), false).contains("real defaults"));
+    assert_eq!(focus_block(None, true), "");
     let long = format!("- [ ] {}\n", "é".repeat(400));
-    assert!(focus_block(Some(&long)).len() < FOCUS_RESERVE);
+    for count in 1..=3 {
+        assert!(focus_block(Some(&long.repeat(count)), true).len() < FOCUS_RESERVE);
+    }
 }
 
 #[test]

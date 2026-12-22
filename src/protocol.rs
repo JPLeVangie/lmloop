@@ -16,12 +16,17 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const EVENT_VERSION: u32 = 1;
-/// The agent-local backend has one 96 Ki-token slot, shared by prompt and reply.
+/// Default context window (96 Ki tokens) when a loop policy omits `context_window`.
 pub const CONTEXT_WINDOW: u64 = 98_304;
+pub const MIN_CONTEXT_WINDOW: u64 = 32_768;
+pub const MAX_CONTEXT_WINDOW: u64 = 1_048_576;
+pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u64> =
+    MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW;
 
 /// Count a single completed turn, including cached input. Do not add turns together:
 /// each already contains the conversation. Never interrupt a tool or a final stop.
-pub(crate) fn context_boundary(line: &[u8]) -> Option<u64> {
+/// `window` must come from trusted policy, never from worker events.
+pub(crate) fn context_boundary(line: &[u8], window: u64) -> Option<u64> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let (usage, fields) = match v["type"].as_str()? {
         "turn_end" if matches!(v["message"]["stopReason"].as_str()?, "toolUse" | "length") => (
@@ -40,7 +45,7 @@ pub(crate) fn context_boundary(line: &[u8]) -> Option<u64> {
         .fold(0u64, u64::saturating_add);
     let tokens = parts.max(usage["totalTokens"].as_u64().unwrap_or(0));
     // Leave a third of the slot for overshoot from the last tool result and generation.
-    (tokens >= CONTEXT_WINDOW * 2 / 3).then_some(tokens)
+    (tokens >= window.saturating_mul(2) / 3).then_some(tokens)
 }
 
 #[derive(Debug, PartialEq, Eq)]

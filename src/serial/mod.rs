@@ -938,7 +938,12 @@ fn context_handoff(
     c.st.loop_state.as_mut().unwrap().context_tokens = Some(tokens);
     c.st.phase = RunPhase::Idle;
     c.save()?;
-    c.emit("context_handoff", Some(id), json!({"tokens": tokens, "window": protocol::CONTEXT_WINDOW, "log": rec.log, "tree": c.st.partial_retry.as_ref().map(|p| &p.snapshot.tree)}))?;
+    let window =
+        c.st.policy
+            .loop_
+            .as_ref()
+            .map_or(protocol::CONTEXT_WINDOW, LoopConfig::context_window);
+    c.emit("context_handoff", Some(id), json!({"tokens": tokens, "window": window, "log": rec.log, "tree": c.st.partial_retry.as_ref().map(|p| &p.snapshot.tree)}))?;
     Ok(None)
 }
 
@@ -1013,16 +1018,26 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         Ok(a) => a,
         Err(e) => return c.fail(id, "findings_invalid", &e.message),
     };
+    let batch = !planning && notes::batching(&c.st);
+    // Let the final session form its own expectation, without injecting the
+    // implementer's verdict. Keep the notes on disk and include them on retries.
+    let final_check = batch
+        && accepted.as_deref().is_some_and(|plan| {
+            plan.lines()
+                .filter(|line| line.starts_with("- [ ] "))
+                .count()
+                == 1
+        });
     let task_prompt = format!(
         "{}{}{}{}{}",
         t.prompt,
         objective_block(&policy),
         plan_block(&c.st, accepted.as_deref()),
-        findings_block(&c.st, findings.as_deref()),
+        findings_block(&c.st, findings.as_deref().filter(|_| !final_check)),
         review_block(&c.st, planning, review_state.as_ref())
     );
     let task_prompt = if looped && !planning {
-        task_prompt + &focus_block(accepted.as_deref())
+        task_prompt + &focus_block(accepted.as_deref(), batch)
     } else {
         task_prompt
     };
@@ -1091,7 +1106,18 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             }
         }
     }
+    if let Some(window) = policy.loop_.as_ref().and_then(|l| l.context_window)
+        && argv.get(1).map(String::as_str) == Some("runner")
+        && argv.get(2).map(String::as_str) == Some("launch")
+    {
+        argv.push("--context-window".into());
+        argv.push(window.to_string());
+    }
     argv.push(prompt);
+    let context_window = policy
+        .loop_
+        .as_ref()
+        .map_or(protocol::CONTEXT_WINDOW, LoopConfig::context_window);
     let watched = dog.is_some() || looped;
     // The monitor receives disjoint chunks of bounded stdout, including a final drain.
     let mut line = Vec::new();
@@ -1104,7 +1130,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             for part in out.split_inclusive(|b| *b == b'\n') {
                 line.extend_from_slice(part);
                 if part.last() == Some(&b'\n') {
-                    boundary = protocol::context_boundary(&line);
+                    boundary = protocol::context_boundary(&line, context_window);
                     line.clear();
                     if boundary.is_some() {
                         return Some("context boundary".into());
@@ -1154,7 +1180,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     }
     // A failed attempt can leave a tick in the worker's file. Keep the accepted
     // checklist on the same item until the candidate passes or a clean checkpoint settles.
-    if !looped && let Some(f) = ingest_plan(c, id, false)? {
+    if !looped && let Some(f) = ingest_plan(c, id, false, false)? {
         return Ok(Some(f));
     }
     let previous = c.st.loop_state.as_ref().map(|ls| ls.findings_version);
@@ -1202,7 +1228,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     }))?;
 
     if planning {
-        if let Some(f) = ingest_plan(c, id, false)? {
+        if let Some(f) = ingest_plan(c, id, false, false)? {
             return Ok(Some(f));
         }
         return park_for_review(c, id, &repo.head);
@@ -1296,7 +1322,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         Ok(o) => o,
         Err(e) => return c.fail(id, e.kind, &e.message),
     };
-    if looped && let Some(f) = ingest_plan(c, id, fresh_findings)? {
+    if looped && let Some(f) = ingest_plan(c, id, fresh_findings, batch)? {
         return Ok(Some(f));
     }
     c.st.intent = Some(Intent {
@@ -1387,7 +1413,7 @@ fn no_diff(
         Ok(_) => return c.fail(id, "head_moved", "HEAD moved during the session"),
         Err(e) => return c.fail(id, e.kind, &e.message),
     }
-    if let Some(f) = ingest_plan(c, id, fresh_findings)? {
+    if let Some(f) = ingest_plan(c, id, fresh_findings, false)? {
         return Ok(Some(f));
     }
     let version = c.st.plan.as_ref().map_or(0, |p| p.version);

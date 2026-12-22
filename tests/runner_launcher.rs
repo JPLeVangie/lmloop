@@ -921,7 +921,7 @@ fn sandbox_copies_cap_the_model_slot() {
             "baseUrl": "http://127.0.0.1:18080/v1", "api": "openai-completions",
             "apiKey": "synthetic", "models": [entry],
         }}});
-        let sandbox = sandbox_pi_models(doc.to_string().as_bytes()).unwrap();
+        let sandbox = sandbox_pi_models(doc.to_string().as_bytes(), None).unwrap();
         let v: Value = serde_json::from_slice(&sandbox).unwrap();
         assert_eq!(
             v["providers"]["9router"]["models"][0]["contextWindow"],
@@ -929,4 +929,186 @@ fn sandbox_copies_cap_the_model_slot() {
         );
         assert_eq!(v["providers"]["9router"]["models"][0]["maxTokens"], want_o);
     }
+
+    // Explicit per-project overrides: 64k and 1m work within pinned declaration, output cap stays.
+    for (declared, override_w, output, want_w, want_o) in [
+        (
+            Some(1_048_576),
+            Some(1_048_576),
+            Some(32_768),
+            1_048_576,
+            16_384,
+        ),
+        (Some(1_048_576), Some(65_536), Some(8_192), 65_536, 8_192),
+        (Some(65_536), Some(65_536), None, 65_536, 16_384),
+    ] {
+        let mut entry = json!({"id": "agent-local", "input": ["text"]});
+        if let Some(w) = declared {
+            entry["contextWindow"] = json!(w);
+        }
+        if let Some(o) = output {
+            entry["maxTokens"] = json!(o);
+        }
+        let doc = json!({"providers": {"9router": {
+            "baseUrl": "http://127.0.0.1:18080/v1", "api": "openai-completions",
+            "apiKey": "synthetic", "models": [entry],
+        }}});
+        let sandbox = sandbox_pi_models(doc.to_string().as_bytes(), override_w).unwrap();
+        let v: Value = serde_json::from_slice(&sandbox).unwrap();
+        assert_eq!(
+            v["providers"]["9router"]["models"][0]["contextWindow"],
+            want_w
+        );
+        assert_eq!(v["providers"]["9router"]["models"][0]["maxTokens"], want_o);
+    }
+
+    // Conflicting explicit raise above smaller pinned declaration is rejected.
+    let small_doc = json!({"providers": {"9router": {
+        "baseUrl": "http://127.0.0.1:18080/v1", "api": "openai-completions",
+        "apiKey": "synthetic", "models": [{"id": "agent-local", "input": ["text"], "contextWindow": 65_536}],
+    }}});
+    let err = sandbox_pi_models(small_doc.to_string().as_bytes(), Some(98_304)).unwrap_err();
+    assert!(
+        err.contains("exceeds pinned pi-models.json contextWindow"),
+        "{err}"
+    );
+
+    // Out-of-range overrides are rejected.
+    for bad in [32_767, 1_048_577] {
+        assert!(sandbox_pi_models(small_doc.to_string().as_bytes(), Some(bad)).is_err());
+    }
+}
+
+#[test]
+fn context_window_override_applies_to_pi_and_opencode_sandboxes() {
+    // 1. Pi: 1m and 64k overrides reach sandbox models.json; conflicting raise and invalid limits exit 76.
+    let fx = SandboxFixture::new("lmloop-pi-ctx");
+    let upstream = MockUpstream::start(Arc::new(|_, _| sse_text_response("ok")));
+    let bundle = fx._tmp.path().join("pi_ctx_bundle");
+    mkdir_700(&bundle);
+    let cli_js = r#"
+const fs = require('fs');
+const assert = require('assert');
+const want = JSON.parse(fs.readFileSync(0, 'utf8')).want;
+const entry = JSON.parse(fs.readFileSync('/sbcfg/pi-agent/models.json', 'utf8')).providers['9router'].models[0];
+assert.strictEqual(entry.contextWindow, want, 'contextWindow mismatch: ' + entry.contextWindow);
+assert.strictEqual(entry.maxTokens, 16384, 'maxTokens mismatch: ' + entry.maxTokens);
+console.log(JSON.stringify({ type: 'session', id: 'pi-ctx-1' }));
+console.log(JSON.stringify({ type: 'turn_start' }));
+console.log(JSON.stringify({ type: 'turn_end', message: { stopReason: 'stop' } }));
+console.log(JSON.stringify({ type: 'agent_end', willRetry: false }));
+console.log(JSON.stringify({ type: 'agent_settled', aborted: false }));
+"#;
+    write_mode(&bundle.join("cli.js"), cli_js.as_bytes(), 0o644);
+    let pkg = fx._tmp.path().join("package.json");
+    write_mode(&pkg, b"{\"name\":\"mock-pi\"}\n", 0o600);
+
+    let write_pi_with_window = |declared: u64| {
+        let models = json!({
+            "providers": {
+                "9router": {
+                    "baseUrl": "http://127.0.0.1:18080/v1",
+                    "api": "openai-completions",
+                    "apiKey": "synthetic",
+                    "models": [{"id": "agent-local", "input": ["text"], "contextWindow": declared, "maxTokens": 32768}]
+                }
+            }
+        });
+        let p = fx.proj_dir.join("pi-models.json");
+        write_mode(&p, models.to_string().as_bytes(), 0o600);
+        let cfg = json!({
+            "node": fx.node,
+            "upstream": upstream.url(),
+            "model": "agent-local",
+            "vault_env": fx.vault_env,
+            "vault_profile": "default",
+            "pi_bundle": bundle,
+            "pi_package_json": pkg,
+            "sha256": {
+                "node": hash_file(&fx.node).unwrap(),
+                "vault_env": hash_file(&fx.vault_env).unwrap(),
+                "pi_bundle": hash_dir_tree(&bundle).unwrap(),
+                "pi_package_json": hash_file(&pkg).unwrap(),
+                "pi_models": hash_file(&p).unwrap(),
+            }
+        });
+        write_mode(&fx.config_path, cfg.to_string().as_bytes(), 0o600);
+    };
+
+    write_pi_with_window(1_048_576);
+    for w in [65_536u64, 1_048_576] {
+        let ws = w.to_string();
+        let out = fx.launch(
+            &fx.repo,
+            &["--context-window", &ws],
+            &json!({"want": w}).to_string(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "pi w={w} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Invalid limits rejected with 76.
+    for bad in ["32767", "1048577"] {
+        let out = fx.launch(&fx.repo, &["--context-window", bad], "{}");
+        assert_eq!(out.status.code(), Some(76), "pi bad={bad}");
+    }
+    // Conflicting explicit raise above smaller pinned declaration rejected with 76.
+    write_pi_with_window(65_536);
+    let out = fx.launch(&fx.repo, &["--context-window", "98304"], "{}");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("exceeds pinned pi-models.json contextWindow")
+    );
+
+    // 2. OpenCode: sandbox limit.context updated while pinned policy and output cap stay intact.
+    let oc_fx = SandboxFixture::new("lmloop-oc-ctx");
+    let oc_cfg_path = oc_fx.proj_dir.join("opencode.jsonc");
+    write_mode(&oc_cfg_path, OPENCODE_POLICY.as_bytes(), 0o600);
+    let mock_oc = oc_fx._tmp.path().join("opencode");
+    let oc_script = r#"#!/bin/sh
+exec /opt/node-bin/node -e '
+const fs = require("fs");
+const assert = require("assert");
+const want = Number(process.argv[process.argv.length - 1]);
+const cfg = JSON.parse(fs.readFileSync("/sbhome/.config/opencode/opencode.jsonc", "utf8"));
+const lim = cfg.providers["9router"].models["agent-local"].limit;
+assert.strictEqual(lim.context, want, "context mismatch: " + lim.context);
+assert.strictEqual(lim.output, 16384, "output cap changed: " + lim.output);
+console.log(JSON.stringify({ type: "step_start", sessionID: "oc-ctx-1" }));
+console.log(JSON.stringify({ type: "step_finish", sessionID: "oc-ctx-1", part: { reason: "stop" } }));
+' "$@"
+"#;
+    write_mode(&mock_oc, oc_script.as_bytes(), 0o700);
+    let oc_runner = json!({
+        "harness": "opencode",
+        "opencode": mock_oc,
+        "node": oc_fx.node,
+        "upstream": upstream.url(),
+        "model": "agent-local",
+        "vault_env": oc_fx.vault_env,
+        "vault_profile": "default",
+        "sha256": {
+            "opencode": hash_file(&mock_oc).unwrap(),
+            "node": hash_file(&oc_fx.node).unwrap(),
+            "vault_env": hash_file(&oc_fx.vault_env).unwrap(),
+            "opencode_config": hash_file(&oc_cfg_path).unwrap(),
+        }
+    });
+    write_mode(&oc_fx.config_path, oc_runner.to_string().as_bytes(), 0o600);
+    for w in [65_536u64, 1_048_576] {
+        let ws = w.to_string();
+        let out = oc_fx.launch(&oc_fx.repo, &["--context-window", &ws], &ws);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "oc w={w} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let bad = oc_fx.launch(&oc_fx.repo, &["--context-window", "1048577"], "1048577");
+    assert_eq!(bad.status.code(), Some(76));
 }

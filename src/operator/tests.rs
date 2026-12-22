@@ -341,6 +341,8 @@ fn multi_task_pilot_allows_boundary_stop_while_single_task_does_not() {
             prompt: "p".into(),
             scopes: vec!["src/a.txt".into()],
             require_plan_approval: true,
+            batch_related: false,
+            context_window: None,
         });
         st.loop_state = Some(serial::LoopState {
             sessions_started: 1,

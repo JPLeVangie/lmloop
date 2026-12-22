@@ -47,7 +47,15 @@ stops the run. Never trade a larger timeout for a fresh context.
 Plan one observable result per line. “Build the API” is too large. “Starting
 a timer on one device shows it running on another” has a clear check. Split
 an oversized item by inserting steps before it. Keep the original outcome
-and the rest of the plan intact. Only the first open line can be ticked.
+and the rest of the plan intact. Files, components and routine gate commands
+are not milestones.
+
+By default only the first open line can be ticked. With `loop.batch_related`,
+a session that changes code may tick several consecutive open lines after one
+passing gate, if it also updated the findings. It can never tick the last line
+in a batch, split and batch at once, or batch during a retry or context
+handoff. The first attempt at the last line does not get the earlier findings
+in its prompt, so it forms its own expectation.
 Plan the whole goal, including the final check. `loop.max_sessions` (1–32)
 limits consecutive sessions without a commit. Planning, retries and handoffs
 count. Each gated commit resets the count. A run stops after 1,024 sessions

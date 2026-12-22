@@ -62,6 +62,9 @@ pub struct LaunchArgs {
     /// Metadata log path (default: <progress_file>.bridge.log; empty disables)
     #[arg(long, value_name = "PATH")]
     pub bridge_log: Option<String>,
+    /// Internal per-run context window override from trusted policy (32768..=1048576)
+    #[arg(long, value_name = "TOKENS", hide = true)]
+    pub context_window: Option<u64>,
     /// Worker prompt
     #[arg(allow_hyphen_values = true)]
     pub prompt: String,
@@ -820,24 +823,45 @@ fn validate_pi_models(bytes: &[u8], expected_model: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Sandbox copy of validated Pi `models.json` bytes: match the new profile on the
-/// model entry. A missing or excessive limit is capped; a smaller one stays
-/// (missing `contextWindow` means pi's 128k default, so it fills the cap).
+/// Sandbox copy of validated Pi `models.json` bytes: match the active window on the
+/// model entry. Without an explicit override, a missing or excessive limit is capped at
+/// `CONTEXT_WINDOW` and a smaller declared window stays. With an explicit override, raising
+/// above a smaller pinned `contextWindow` is rejected to avoid a silent mismatch.
 /// ponytail: whole-doc re-serialize (serde_json sorts keys); byte-splice only if
 /// a sandbox-copy diff ever matters.
-pub fn sandbox_pi_models(validated: &[u8]) -> Result<Vec<u8>, String> {
+pub fn sandbox_pi_models(validated: &[u8], context_window: Option<u64>) -> Result<Vec<u8>, String> {
+    if let Some(w) = context_window
+        && !crate::protocol::CONTEXT_WINDOW_RANGE.contains(&w)
+    {
+        return Err(format!(
+            "context_window must be {}-{}",
+            crate::protocol::MIN_CONTEXT_WINDOW,
+            crate::protocol::MAX_CONTEXT_WINDOW
+        ));
+    }
     let mut val = deserialize_strict_json(validated).map_err(|e| format!("pi-models.json: {e}"))?;
     let m = val
         .pointer_mut("/providers/9router/models/0")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| "pi-models.json model entry missing".to_string())?;
-    for (k, cap) in [
-        ("contextWindow", crate::protocol::CONTEXT_WINDOW),
-        ("maxTokens", MAX_TOKENS),
-    ] {
-        let capped = m.get(k).and_then(Value::as_u64).unwrap_or(cap).min(cap);
-        m.insert(k.to_string(), json!(capped));
-    }
+    let declared_window = m.get("contextWindow").and_then(Value::as_u64);
+    let effective_window = match (context_window, declared_window) {
+        (Some(w), Some(decl)) if w > decl => {
+            return Err(format!(
+                "context_window ({w}) exceeds pinned pi-models.json contextWindow ({decl})"
+            ));
+        }
+        (Some(w), _) => w,
+        (None, Some(decl)) => decl.min(crate::protocol::CONTEXT_WINDOW),
+        (None, None) => crate::protocol::CONTEXT_WINDOW,
+    };
+    m.insert("contextWindow".to_string(), json!(effective_window));
+    let capped_max_tokens = m
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_TOKENS)
+        .min(MAX_TOKENS);
+    m.insert("maxTokens".to_string(), json!(capped_max_tokens));
     serde_json::to_vec(&val).map_err(|e| e.to_string())
 }
 
@@ -1139,6 +1163,15 @@ pub fn run(args: LaunchArgs) -> u8 {
 }
 
 fn run_inner(args: LaunchArgs) -> LResult<u8> {
+    if let Some(w) = args.context_window
+        && !crate::protocol::CONTEXT_WINDOW_RANGE.contains(&w)
+    {
+        return fail76(format!(
+            "context-window must be {}-{}",
+            crate::protocol::MIN_CONTEXT_WINDOW,
+            crate::protocol::MAX_CONTEXT_WINDOW
+        ));
+    }
     let self_exe = fs::canonicalize(
         std::env::current_exe().map_err(|_| (75, "cannot resolve current_exe".to_string()))?,
     )
@@ -1160,7 +1193,10 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 return fail76("sha256 mismatch for pi-models.json");
             }
             validate_pi_models(&bytes, &cfg.model).map_err(|e| (76, e))?;
-            (p, sandbox_pi_models(&bytes).map_err(|e| (76, e))?)
+            (
+                p,
+                sandbox_pi_models(&bytes, args.context_window).map_err(|e| (76, e))?,
+            )
         }
         Harness::Opencode {
             opencode_config_sha,
@@ -1179,8 +1215,11 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 return fail76("OpenCode config must match the reviewed bridge-only policy");
             }
             // Preserve pinned host bytes. Apply the local limit only to the sandbox copy.
+            let effective_window = args
+                .context_window
+                .unwrap_or(crate::protocol::CONTEXT_WINDOW);
             worker_cfg["providers"]["9router"]["models"]["agent-local"]["limit"]["context"] =
-                json!(crate::protocol::CONTEXT_WINDOW);
+                json!(effective_window);
             (p, worker_cfg.to_string().into_bytes())
         }
     };

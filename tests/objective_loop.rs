@@ -913,6 +913,39 @@ fn edit_feedback_drives_a_fresh_planning_session_that_spends_budget_and_reviews_
 }
 
 #[test]
+fn related_work_shares_one_gate_but_never_the_final_check() {
+    let e = Env::new("batch-related");
+    let m = e.manifest(4);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    v["loop"]["batch_related"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    e.act(
+        1,
+        &format!("{RPLAN}printf -- '- [ ] link\\n- [ ] journey\\n' >> $plan\n"),
+    );
+    e.act(2, "echo ok > src/a.txt\necho linked > src/b.txt\necho builder-verdict > $findings\nprintf -- '- [x] step\\n- [x] link\\n- [ ] journey\\n' > $plan\n");
+    e.act(3, "echo independently-checked > $findings\nprintf -- '- [x] step\\n- [x] link\\n- [x] journey\\n' > $plan\n");
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert!(e.op().view("r1").unwrap().complete);
+    assert!(e.prompt(1).contains("milestones"));
+    assert!(e.prompt(2).contains("related"));
+    assert!(e.prompt(3).contains("first unchecked one): journey"));
+    assert!(!e.prompt(3).contains("builder-verdict"));
+    assert_eq!(e.prompts(), 3);
+    assert_eq!(e.kinds("gate_finished").len(), 1);
+    assert_eq!(e.kinds("task_committed").len(), 1);
+}
+
+#[test]
 fn reviewed_plan_cannot_skip_a_session_or_reuse_old_findings() {
     for (name, plan) in [
         ("skip", "- [x] step\\n- [x] journey"),
@@ -1158,5 +1191,162 @@ fn completed_reviewed_runs_retain_their_branch_and_worktree_with_unchanged_base(
     assert!(
         st["loop_state"]["findings_version"].as_u64().unwrap() >= 1,
         "{st}"
+    );
+}
+
+#[test]
+fn loop_context_window_controls_handoff_threshold_event_window_and_resume() {
+    // 1. Invalid loop.context_window values and manual runner launch --context-window are rejected.
+    let v_env = Env::new("ctx-valid");
+    let m = v_env.manifest(3);
+    let base: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    for bad in [0u64, 32_767, 1_048_577] {
+        let mut w = base.clone();
+        w["loop"]["context_window"] = json!(bad);
+        fs::write(&m, w.to_string()).unwrap();
+        let o = v_env.lmloop(&["fixture-run", "bad", "--manifest", m.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(2), "bad={bad}");
+    }
+    let mut manual_flag = base.clone();
+    manual_flag["worker"]["argv"] = json!([
+        v_env.worker(),
+        "runner",
+        "launch",
+        "--context-window",
+        "65536",
+        "{plan_file}",
+        "{findings_file}"
+    ]);
+    fs::write(&m, manual_flag.to_string()).unwrap();
+    assert_eq!(
+        v_env
+            .lmloop(&["fixture-run", "bad", "--manifest", m.to_str().unwrap()])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // 2. 64k window: cuts at two-thirds (43690), records window=65536, and stays stable across resume.
+    let e64 = Env::new("ctx-64k");
+    e64.act(1, PLAN);
+    e64.act(
+        2,
+        "echo partial > src/a.txt\n\
+         echo '{\"type\":\"session\",\"id\":\"pi_64k\"}'\n\
+         echo '{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"toolUse\",\"usage\":{\"totalTokens\":43690}}}'\n\
+         sleep 2\n\
+         exit 0\n",
+    );
+    // Session 3 stops cleanly via failure so we exercise resume preserving loop.context_window.
+    e64.act(3, "exit 1\n");
+    let m64 = e64.manifest(4);
+    let mut v64: Value = serde_json::from_slice(&fs::read(&m64).unwrap()).unwrap();
+    v64["loop"]["context_window"] = json!(65_536);
+    fs::write(&m64, v64.to_string()).unwrap();
+    let o = e64.lmloop(&["fixture-run", "r1", "--manifest", m64.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(10), "{o:?}");
+    let st = e64.run_json();
+    assert_eq!(st["policy"]["loop"]["context_window"], 65_536);
+    let handoffs = e64.kinds("context_handoff");
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0]["data"]["tokens"], 43_690);
+    assert_eq!(handoffs[0]["data"]["window"], 65_536);
+    // Resume preserves 65_536 and finishes.
+    e64.act(
+        4,
+        "test \"$(cat src/a.txt)\" = partial || exit 1\n\
+         echo done > src/a.txt\n\
+         printf -- '- [x] step\\n' > $plan\n",
+    );
+    let o = e64.lmloop(&["fixture-resume", "r1"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let st = e64.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(st["policy"]["loop"]["context_window"], 65_536);
+
+    // 3. 1m window: old 96k threshold (65536 and 98304) does NOT cut; 699050 cuts with window=1048576.
+    let e1m = Env::new("ctx-1m");
+    e1m.act(1, PLAN);
+    e1m.act(
+        2,
+        "echo first > src/a.txt\n\
+         echo '{\"type\":\"session\",\"id\":\"pi_1m_nocut\"}'\n\
+         echo '{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"toolUse\",\"usage\":{\"totalTokens\":65536}}}'\n\
+         echo '{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"toolUse\",\"usage\":{\"totalTokens\":98304}}}'\n\
+         echo '{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"stop\",\"usage\":{\"totalTokens\":98304}}}'\n\
+         echo '{\"type\":\"agent_end\",\"willRetry\":false}'\n\
+         echo '{\"type\":\"agent_settled\",\"aborted\":false}'\n\
+         printf -- '- [x] step\\n- [ ] more\\n' > $plan\n\
+         exit 0\n",
+    );
+    e1m.act(
+        3,
+        "echo second > src/b.txt\n\
+         echo '{\"type\":\"step_finish\",\"sessionID\":\"oc_1m_cut\",\"part\":{\"reason\":\"tool-calls\",\"tokens\":{\"input\":699050}}}'\n\
+         sleep 2\n\
+         exit 0\n",
+    );
+    e1m.act(
+        4,
+        "test \"$(cat src/b.txt)\" = second || exit 1\n\
+         echo final > src/b.txt\n\
+         printf -- '- [x] step\\n- [x] more\\n' > $plan\n",
+    );
+    let m1m = e1m.manifest(4);
+    let mut v1m: Value = serde_json::from_slice(&fs::read(&m1m).unwrap()).unwrap();
+    v1m["loop"]["context_window"] = json!(1_048_576);
+    fs::write(&m1m, v1m.to_string()).unwrap();
+    let o = e1m.lmloop(&["fixture-run", "r1", "--manifest", m1m.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let st = e1m.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    let handoffs = e1m.kinds("context_handoff");
+    assert_eq!(handoffs.len(), 1, "only s3 should cut, not s2 at 98304");
+    assert_eq!(handoffs[0]["task"], "s3");
+    assert_eq!(handoffs[0]["data"]["tokens"], 699_050);
+    assert_eq!(handoffs[0]["data"]["window"], 1_048_576);
+
+    // 4. Built-in runner launch receives internal --context-window <N> right before prompt.
+    let prop = Env::new("ctx-prop");
+    let fake_runner = prop.0.join("fake-lmloop");
+    let argv_log = prop.0.join("argv.log");
+    fs::write(
+        &fake_runner,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n\
+             printf '{{\"type\":\"step_start\",\"sessionID\":\"ses_prop\"}}\\n'\n\
+             printf '{{\"type\":\"step_finish\",\"sessionID\":\"ses_prop\",\"part\":{{\"reason\":\"stop\"}}}}\\n'\n",
+            argv_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_runner, fs::Permissions::from_mode(0o700)).unwrap();
+    let mp = prop.manifest(1);
+    let mut vp: Value = serde_json::from_slice(&fs::read(&mp).unwrap()).unwrap();
+    vp["worker"]["argv"] = json!([
+        fake_runner,
+        "runner",
+        "launch",
+        "--plan-file",
+        "{plan_file}",
+        "--findings-file",
+        "{findings_file}"
+    ]);
+    vp["loop"]["context_window"] = json!(1_048_576);
+    fs::write(&mp, vp.to_string()).unwrap();
+    let _ = prop.lmloop(&["fixture-run", "r1", "--manifest", mp.to_str().unwrap()]);
+    let logged: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let idx = logged
+        .iter()
+        .position(|a| a == "--context-window")
+        .expect("missing --context-window");
+    assert_eq!(logged[idx + 1], "1048576");
+    assert!(
+        logged[idx + 2].contains("continue the objective"),
+        "expected prompt immediately after --context-window: {logged:?}"
     );
 }

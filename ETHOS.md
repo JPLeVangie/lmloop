@@ -18,9 +18,10 @@ steps and holds the model to them.
 3. **A person approves the plan.** Or sends it back with a note. This is the
    only place a human has to steer, so the plan is kept short enough to read on
    a phone.
-4. **Each later session gets exactly one item.** The engine picks the first
-   unchecked item and tells the model to finish it, verify it, tick it, and
-   stop. The rest of the checklist is context, not an invitation.
+4. **Each later session starts at the first open item.** With
+   `loop.batch_related` on, it may finish the related items that follow in the
+   same session, as one gated change. Without it, a session does one item and
+   stops. The last item always gets its own fresh session.
 5. **The model checks the behaviour. The gate protects the commit.** Predict
    the result from the goal and try a case that could prove it wrong. Record
    what happened. The project gate checks the exact candidate tree. A failed
@@ -31,8 +32,9 @@ steps and holds the model to them.
 
 ## Rules this implies
 
-- **Bite size beats cleverness.** If the model can't finish an item in one
-  session, the item was too big. Fix the plan, not the model.
+- **Keep related work together.** A fresh session costs the model everything it
+  just learned. Plan the fewest milestones that can each be checked, and split
+  one when a session shows it is too big.
 - **State lives in files the engine owns:** the accepted checklist, the
   findings notes and git. Never the model's memory, never its summary.
 - **Git is the only witness.** Claims of progress count for nothing; commits

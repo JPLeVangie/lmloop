@@ -144,6 +144,19 @@ pub struct LoopConfig {
     /// Opt-in upfront review: the first session only plans and parks for operator approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_plan_approval: bool,
+    /// Reviewed plans may group adjacent implementation work into one gated change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_related: bool,
+    /// Optional per-project context window in tokens (32768..=1048576); defaults to legacy 98304.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+impl LoopConfig {
+    pub fn context_window(&self) -> u64 {
+        self.context_window
+            .unwrap_or(crate::protocol::CONTEXT_WINDOW)
+    }
 }
 
 /// One upfront plan review. `revision` rises with every new review of the run; `plan_version`
@@ -289,12 +302,33 @@ pub(super) fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), Strin
     if pilot && p.tasks.len() > MAX_PILOT_TASKS {
         return Err(format!("a run has 1-{MAX_PILOT_TASKS} tasks"));
     }
+    if p.worker.argv.get(1).map(String::as_str) == Some("runner")
+        && p.worker.argv.get(2).map(String::as_str) == Some("launch")
+        && p.worker
+            .argv
+            .iter()
+            .skip(3)
+            .any(|a| a == "--context-window" || a.starts_with("--context-window="))
+    {
+        return Err(
+            "worker.argv must not pass --context-window; set loop.context_window instead".into(),
+        );
+    }
     if let Some(l) = &p.loop_ {
         if !p.tasks.is_empty() {
             return Err("loop and tasks are mutually exclusive".into());
         }
         if !(1..=MAX_LOOP_SESSIONS).contains(&l.max_sessions) {
             return Err(format!("loop.max_sessions must be 1-{MAX_LOOP_SESSIONS}"));
+        }
+        if let Some(w) = l.context_window
+            && !crate::protocol::CONTEXT_WINDOW_RANGE.contains(&w)
+        {
+            return Err(format!(
+                "loop.context_window must be {}-{}",
+                crate::protocol::MIN_CONTEXT_WINDOW,
+                crate::protocol::MAX_CONTEXT_WINDOW
+            ));
         }
         if p.objective.is_none() || p.plan.is_none() {
             return Err("loop requires an objective and a plan".into());

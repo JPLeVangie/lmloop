@@ -10,12 +10,44 @@ fn context_uses_per_turn_usage_not_text_or_cumulative_traffic() {
         ("error", 98304, None),
     ] {
         let row = json!({"type":"turn_end","message":{"stopReason":reason,"usage":{"totalTokens":total}}});
-        assert_eq!(context_boundary(row.to_string().as_bytes()), expected);
+        assert_eq!(
+            context_boundary(row.to_string().as_bytes(), CONTEXT_WINDOW),
+            expected
+        );
     }
     let row = json!({"type":"step_finish","part":{"reason":"tool-calls","tokens":{"input":100,"cache":{"read":65435},"reasoning":600}}});
-    assert_eq!(context_boundary(row.to_string().as_bytes()), None);
+    assert_eq!(
+        context_boundary(row.to_string().as_bytes(), CONTEXT_WINDOW),
+        None
+    );
     let text = json!({"type":"tool_execution_end","result":{"content":"context length exceeded"}});
-    assert_eq!(context_boundary(text.to_string().as_bytes()), None);
+    assert_eq!(
+        context_boundary(text.to_string().as_bytes(), CONTEXT_WINDOW),
+        None
+    );
+    // Explicit per-project windows: two-thirds boundary scales and ignores untrusted event window fields.
+    for (window, total, expected) in [
+        (65_536, 43_689, None),
+        (65_536, 43_690, Some(43_690)),
+        (1_048_576, 65_536, None),
+        (1_048_576, 98_304, None),
+        (1_048_576, 699_049, None),
+        (1_048_576, 699_050, Some(699_050)),
+    ] {
+        let row = json!({
+            "type": "turn_end",
+            "message": {
+                "stopReason": "toolUse",
+                "contextWindow": 32768,
+                "usage": {"totalTokens": total}
+            }
+        });
+        assert_eq!(
+            context_boundary(row.to_string().as_bytes(), window),
+            expected,
+            "window={window} total={total}"
+        );
+    }
 }
 
 fn rec(seq: u64) -> String {

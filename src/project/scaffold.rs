@@ -44,6 +44,9 @@ pub struct NewArgs {
     /// Coding-agent harness this project runs
     #[arg(long, value_enum, default_value = "pi")]
     pub harness: Harness,
+    /// Optional model context window in tokens (32768..=1048576)
+    #[arg(long, value_name = "TOKENS")]
+    pub context_window: Option<u64>,
 }
 
 fn usage(m: impl Into<String>) -> Error {
@@ -118,6 +121,16 @@ pub fn run(a: NewArgs) -> Result<u8> {
     if a.label.is_empty() || a.label.chars().count() > 80 || a.label.chars().any(char::is_control) {
         return Err(usage("LABEL must be 1-80 printable characters"));
     }
+    if let Some(w) = a.context_window
+        && !crate::protocol::CONTEXT_WINDOW_RANGE.contains(&w)
+    {
+        return Err(usage(format!(
+            "--context-window must be {}-{}",
+            crate::protocol::MIN_CONTEXT_WINDOW,
+            crate::protocol::MAX_CONTEXT_WINDOW
+        )));
+    }
+    let context_window = a.context_window.unwrap_or(crate::protocol::CONTEXT_WINDOW);
     let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| usage("HOME is not set"))?);
     let root = a.root.clone().unwrap_or_else(|| home.join("lmloop"));
     if !root.is_absolute() {
@@ -182,7 +195,7 @@ pub fn run(a: NewArgs) -> Result<u8> {
             let models = pretty(&json!({ "providers": { "9router": {
                 "baseUrl": "http://127.0.0.1:18080/v1", "api": "openai-completions",
                 "apiKey": "synthetic", "models": [{ "id": model, "input": ["text"],
-                    "contextWindow": crate::protocol::CONTEXT_WINDOW,
+                    "contextWindow": context_window,
                     "maxTokens": MAX_TOKENS }],
             }}}));
             runner["harness"] = json!("pi");
@@ -268,7 +281,7 @@ pub fn run(a: NewArgs) -> Result<u8> {
     let cfg = dst.join("cfg");
     write_new(&cfg.join("runner.json"), &pretty(&runner), 0o600)?;
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
-    let manifest = json!({
+    let mut manifest = json!({
         "manifest_version": 1,
         "repo": site,
         "objective": "Set from the browser at launch.",
@@ -283,8 +296,11 @@ pub fn run(a: NewArgs) -> Result<u8> {
         },
         "gate": { "argv": [gate], "timeout_secs": 180 },
         "plan": { "dir": dst.join("plans") },
-        "loop": { "max_sessions": 24, "prompt": PROMPT, "scopes": ["app"] },
+        "loop": { "max_sessions": 24, "batch_related": true, "prompt": PROMPT, "scopes": ["app"] },
     });
+    if let Some(w) = a.context_window {
+        manifest["loop"]["context_window"] = json!(w);
+    }
     let manifest_path = cfg.join("manifest.json");
     write_new(&manifest_path, &pretty(&manifest), 0o600)?;
 

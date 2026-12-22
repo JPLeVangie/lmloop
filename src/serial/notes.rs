@@ -143,31 +143,45 @@ pub(super) fn plan_block(st: &RunState, accepted: Option<&str>) -> String {
     out
 }
 
-/// The first unchecked checklist item, if any (ETHOS.md: one bite per session).
+/// Retries and context handoffs must first recover the unfinished item.
+pub(super) fn batching(st: &RunState) -> bool {
+    st.policy
+        .loop_
+        .as_ref()
+        .is_some_and(|l| l.require_plan_approval && l.batch_related)
+        && st.partial_retry.is_none()
+        && st
+            .loop_state
+            .as_ref()
+            .is_some_and(|ls| ls.context_tokens.is_none())
+}
+
+/// The first unchecked checklist item, if any.
 pub fn next_item(plan: &str) -> Option<&str> {
     plan.lines()
         .find_map(|l| l.strip_prefix("- [ ] "))
         .map(str::trim)
 }
 
-/// Prompt block for a loop work session: the one item it must finish, then stop.
-pub(super) fn focus_block(accepted: Option<&str>) -> String {
+/// The last open line is always a separate check, never part of a batch.
+pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     let plan = accepted.unwrap_or_default();
     let Some(item) = next_item(plan) else {
         return String::new();
     };
-    let check = if plan
-        .lines()
-        .filter(|l| l.starts_with("- [ ] "))
-        .nth(1)
-        .is_none()
-    {
-        "Last item: check the main user journey against the goal using real defaults. Update findings.md with what you tried and saw before the final tick. Leave gaps open."
-    } else {
-        "Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case."
+    let check = match plan.lines().filter(|l| l.starts_with("- [ ] ")).count() {
+        1 => {
+            "Last item: check the main user journey against the goal using real defaults. Predict independently before reading prior findings. Record expected vs observed and gaps in findings.md. Tick only after verifying; leave gaps open."
+        }
+        3.. if batch => {
+            "Start here. With code changes, you may finish consecutive related items as one change. Stop before unrelated work or the last item. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix."
+        }
+        _ => {
+            "Do only this item. Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case. Tick only the first verified step and stop."
+        }
     };
     format!(
-        "\n\nThis session's item (the first unchecked one): {}\nDo only this item. Use the checklist above, even if plan.md differs. Keep every line. To split, insert smaller steps before this one. Read targeted lines, limit tool output, avoid process dumps. {check} Tick only the first verified step in plan.md and stop.",
+        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md. To split, insert smaller steps before this one instead of batching. Limit tool output. {check}",
         &item[..item.floor_char_boundary(FOCUS_LABEL_BYTES)]
     )
 }
@@ -198,6 +212,7 @@ fn check_progress(
     old: &str,
     new: &str,
     fresh_findings: bool,
+    batch: bool,
 ) -> std::result::Result<(), &'static str> {
     fn items(text: &str) -> Vec<(bool, &str)> {
         text.lines()
@@ -214,8 +229,16 @@ fn check_progress(
         return Err("checklist_changed");
     }
     let extra = new.len() - old.len();
-    let tick = new[i].0;
-    new[i].0 = false;
+    // Normalize only a contiguous prefix of previously open lines. Never batch
+    // insertions or the final journey. The full comparison below catches skips.
+    let ticks = new[i..].iter().take_while(|(done, _)| *done).count();
+    if ticks > 1 && (!batch || extra != 0 || !fresh_findings || i + ticks == new.len()) {
+        return Err("batch_not_allowed");
+    }
+    for (done, _) in &mut new[i..i + ticks] {
+        *done = false;
+    }
+    let tick = ticks != 0;
     if new[i + extra..] != old[i..] || new[i..i + extra].iter().any(|(done, _)| *done) {
         return Err("checklist_changed");
     }
@@ -229,7 +252,12 @@ fn check_progress(
 }
 
 /// Reject a bad update without losing the last good checklist or a gate-passed edit.
-pub(super) fn ingest_plan(c: &mut Ctx, task: &str, fresh_findings: bool) -> Result<Option<Finish>> {
+pub(super) fn ingest_plan(
+    c: &mut Ctx,
+    task: &str,
+    fresh_findings: bool,
+    batch: bool,
+) -> Result<Option<Finish>> {
     let Some(ps) = c.st.plan.clone() else {
         return Ok(None);
     };
@@ -257,7 +285,7 @@ pub(super) fn ingest_plan(c: &mut Ctx, task: &str, fresh_findings: bool) -> Resu
             && let Some(old) = current.as_deref()
             && old != text
         {
-            check_progress(old, &text, fresh_findings)?;
+            check_progress(old, &text, fresh_findings, batch)?;
         }
         Ok(text)
     });
@@ -324,7 +352,7 @@ pub(super) fn findings_block(st: &RunState, accepted: Option<&str>) -> String {
         return String::new();
     };
     let mut out = format!(
-        "\n\nRetain findings at {} (UTF-8, max {} bytes). Keep a few lines current as you work: files, expected vs observed, next risk. A fresh session may take over after any tool. Read only relevant lines and limit test output.",
+        "\n\nRetain findings at {} (UTF-8, max {} bytes). Replace stale detail with decisions and why, invariants, key files, expected vs observed, next risk. A fresh session may take over after any tool. Read only relevant lines and limit test output.",
         ps.dir.join(FINDINGS_FILE).display(),
         plan::MAX_FINDINGS_BYTES
     );
@@ -435,7 +463,7 @@ pub(super) fn review_block(st: &RunState, planning: bool, review: Option<&PlanRe
             plan::MAX_REVIEW_BYTES
         );
         out.push_str(
-            "\nInspect only the entry points needed to plan. Write short unchecked lines, one observable behavior and expected result each. Split independent routes and workflows. Order by dependency. Finish with a check of the main user journey through real defaults against the goal, in a fresh session if possible. A commit resets the no-commit count. Cover the whole goal, even when it takes many sessions. Keep every milestone in the checklist; later sessions may split an item by inserting smaller steps before it.",
+            "\nInspect only relevant entry points. Cover the whole goal in the fewest cohesive milestones, one unchecked line per observable behavior with its expected result. Keep related layers and design decisions together. Order by dependency. Do not make files, components, setup or routine gate commands separate milestones. Split only when needed. Reserve the last line for a fresh check of the main user journey through real defaults, including a case that could disprove the result.",
         );
         if let Some(fb) = review.and_then(|r| r.feedback.as_deref()) {
             out.push_str(&format!(
