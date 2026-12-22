@@ -174,14 +174,14 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
             "Last item: check the main user journey against the goal using real defaults. Predict independently before reading prior findings. Record expected vs observed and gaps in findings.md. Tick only after verifying; leave gaps open."
         }
         3.. if batch => {
-            "Start here. With code changes, you may finish consecutive related items as one change. Stop before unrelated work or the last item. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix."
+            "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the last item. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix."
         }
         _ => {
             "Do only this item. Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case. Tick only the first verified step and stop."
         }
     };
     format!(
-        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md. To split, insert smaller steps before this one instead of batching. Limit tool output. {check}",
+        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md. To split, insert smaller steps before this one. Limit tool output. {check}",
         &item[..item.floor_char_boundary(FOCUS_LABEL_BYTES)]
     )
 }
@@ -229,10 +229,10 @@ fn check_progress(
         return Err("checklist_changed");
     }
     let extra = new.len() - old.len();
-    // Normalize only a contiguous prefix of previously open lines. Never batch
-    // insertions or the final journey. The full comparison below catches skips.
+    // Normalize only a contiguous prefix of open lines, split steps included. Never
+    // batch the final journey. The full comparison below catches skips and rewrites.
     let ticks = new[i..].iter().take_while(|(done, _)| *done).count();
-    if ticks > 1 && (!batch || extra != 0 || !fresh_findings || i + ticks == new.len()) {
+    if ticks > 1 && (!batch || !fresh_findings || i + ticks == new.len()) {
         return Err("batch_not_allowed");
     }
     for (done, _) in &mut new[i..i + ticks] {

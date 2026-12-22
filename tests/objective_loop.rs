@@ -914,35 +914,38 @@ fn edit_feedback_drives_a_fresh_planning_session_that_spends_budget_and_reviews_
 
 #[test]
 fn related_work_shares_one_gate_but_never_the_final_check() {
-    let e = Env::new("batch-related");
-    let m = e.manifest(4);
-    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
-    v["loop"]["require_plan_approval"] = json!(true);
-    v["loop"]["batch_related"] = json!(true);
-    fs::write(&m, v.to_string()).unwrap();
-    e.act(
-        1,
-        &format!("{RPLAN}printf -- '- [ ] link\\n- [ ] journey\\n' >> $plan\n"),
-    );
-    e.act(2, "echo ok > src/a.txt\necho linked > src/b.txt\necho builder-verdict > $findings\nprintf -- '- [x] step\\n- [x] link\\n- [ ] journey\\n' > $plan\n");
-    e.act(3, "echo independently-checked > $findings\nprintf -- '- [x] step\\n- [x] link\\n- [x] journey\\n' > $plan\n");
-    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
-    assert_eq!(
-        out.status.code(),
-        Some(12),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    e.op().plan_decision("r1", true, 1, "").unwrap();
-    e.op().resume("r1").unwrap();
-    assert!(e.op().view("r1").unwrap().complete);
-    assert!(e.prompt(1).contains("milestones"));
-    assert!(e.prompt(2).contains("related"));
-    assert!(e.prompt(3).contains("first unchecked one): journey"));
-    assert!(!e.prompt(3).contains("builder-verdict"));
-    assert_eq!(e.prompts(), 3);
-    assert_eq!(e.kinds("gate_finished").len(), 1);
-    assert_eq!(e.kinds("task_committed").len(), 1);
+    // Splitting an item and finishing the pieces in one session is still a batch.
+    for (name, split) in [("batch", ""), ("batch-split", "- [x] store\\n- [x] ui\\n")] {
+        let e = Env::new(name);
+        let m = e.manifest(4);
+        let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+        v["loop"]["require_plan_approval"] = json!(true);
+        v["loop"]["batch_related"] = json!(true);
+        fs::write(&m, v.to_string()).unwrap();
+        e.act(
+            1,
+            &format!("{RPLAN}printf -- '- [ ] link\\n- [ ] journey\\n' >> $plan\n"),
+        );
+        e.act(2, &format!("echo ok > src/a.txt\necho linked > src/b.txt\necho builder-verdict > $findings\nprintf -- '{split}- [x] step\\n- [x] link\\n- [ ] journey\\n' > $plan\n"));
+        e.act(3, &format!("echo independently-checked > $findings\nprintf -- '{split}- [x] step\\n- [x] link\\n- [x] journey\\n' > $plan\n"));
+        let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        e.op().plan_decision("r1", true, 1, "").unwrap();
+        e.op().resume("r1").unwrap();
+        assert!(e.op().view("r1").unwrap().complete);
+        assert!(e.prompt(1).contains("milestones"));
+        assert!(e.prompt(2).contains("related"));
+        assert!(e.prompt(3).contains("first unchecked one): journey"));
+        assert!(!e.prompt(3).contains("builder-verdict"));
+        assert_eq!(e.prompts(), 3);
+        assert_eq!(e.kinds("gate_finished").len(), 1);
+        assert_eq!(e.kinds("task_committed").len(), 1);
+    }
 }
 
 #[test]

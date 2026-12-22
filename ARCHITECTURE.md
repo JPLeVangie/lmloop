@@ -52,8 +52,8 @@ are not milestones.
 
 By default only the first open line can be ticked. With `loop.batch_related`,
 a session that changes code may tick several consecutive open lines after one
-passing gate, if it also updated the findings. It can never tick the last line
-in a batch, split and batch at once, or batch during a retry or context
+passing gate, if it also updated the findings. Steps it split off count too.
+It can never tick the last line in a batch, or batch during a retry or context
 handoff. The first attempt at the last line does not get the earlier findings
 in its prompt, so it forms its own expectation.
 Plan the whole goal, including the final check. `loop.max_sessions` (1–32)
