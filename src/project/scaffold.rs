@@ -26,6 +26,9 @@ const PI_ROOT: &str = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
 // ponytail: one built-in profile (offline vanilla-JS PWA); add a --kind flag when a project needs another stack.
 const PROMPT: &str = "Edit only app/ in /work/site. Build a dependency-free vanilla PWA with index.html, manifest.json and sw.js. No npm, build step or CDN. Cache local client assets for offline use, never API responses. Bump the cache version when assets change. Add focused node:test cases in app/test/*.test.mjs. Run the relevant check; the gate runs the full suite.";
 
+/// Added to the prompt when runner.conf sets BROWSER.
+const BROWSER_PROMPT: &str = " For browser checks, serve app/ on 127.0.0.1 with node:http and use Playwright: const { chromium } = require('/opt/browser'); chromium.launch({ executablePath: '/opt/browser/chrome/chrome-headless-shell', args: ['--no-sandbox'] }). Keep these scripts in /tmp.";
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Harness {
     Pi,
@@ -185,6 +188,13 @@ pub fn run(a: NewArgs) -> Result<u8> {
         "vault_env": vault_env, "vault_profile": vault_profile,
         "sha256": { "node": sha(&node)?, "vault_env": sha(&vault_env)? },
     });
+    let mut prompt = PROMPT.to_string();
+    if let Some(b) = conf.get("BROWSER").filter(|v| !v.is_empty()) {
+        let b = canon(b.into())?;
+        runner["sha256"]["browser"] = json!(hash_dir_tree(&b).map_err(|e| Error::new("io", e))?);
+        runner["browser"] = json!(b);
+        prompt.push_str(BROWSER_PROMPT);
+    }
     let (harness_file, harness_body) = match a.harness {
         Harness::Pi => {
             let pi = canon(
@@ -296,7 +306,7 @@ pub fn run(a: NewArgs) -> Result<u8> {
         },
         "gate": { "argv": [gate], "timeout_secs": 180 },
         "plan": { "dir": dst.join("plans") },
-        "loop": { "max_sessions": 24, "batch_related": true, "prompt": PROMPT, "scopes": ["app"] },
+        "loop": { "max_sessions": 24, "batch_related": true, "prompt": prompt, "scopes": ["app"] },
     });
     if let Some(w) = a.context_window {
         manifest["loop"]["context_window"] = json!(w);

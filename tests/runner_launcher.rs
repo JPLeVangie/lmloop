@@ -543,6 +543,9 @@ const assert = require('assert');
   assert(!fs.existsSync(cfg.host_home + '/.local'), 'host HOME/.local must not be visible');
   assert(!fs.existsSync(cfg.host_home + '/.config'), 'host HOME/.config must not be visible');
 
+  assert.strictEqual(fs.existsSync('/opt/browser/cli.js'), !!cfg.browser, 'browser mount');
+  if (cfg.browser) assert.throws(() => fs.writeFileSync('/opt/browser/pwn', 'x'), 'browser must be read-only');
+
   fs.writeFileSync('/work/site/probe.txt', 'probe-ok\n');
   fs.writeFileSync(cfg.plan_file, 'plan-ok\n');
 
@@ -1111,4 +1114,42 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "oc-ctx-1", part: {
     }
     let bad = oc_fx.launch(&oc_fx.repo, &["--context-window", "1048577"], "1048577");
     assert_eq!(bad.status.code(), Some(76));
+}
+
+#[test]
+fn optional_browser_is_pinned_and_read_only() {
+    let fx = SandboxFixture::new("lmloop-browser");
+    let upstream = MockUpstream::start(Arc::new(|_, _| sse_text_response("ok")));
+    let (bundle, pkg) = create_mock_pi_bundle(fx._tmp.path());
+    fx.write_pi_config(&upstream.url(), &bundle, &pkg);
+    let browser = fx._tmp.path().join("browser");
+    mkdir_700(&browser);
+    write_mode(&browser.join("cli.js"), b"1;\n", 0o644);
+
+    let plan_file = fx.plan_dir.join("plan.md");
+    write_mode(&plan_file, b"initial\n", 0o600);
+    let plan = plan_file.to_str().unwrap();
+    let prompt = json!({ "host_home": std::env::var("HOME").unwrap(), "plan_file": plan,
+        "marker": "pkill-me-c0ffee", "browser": true })
+    .to_string();
+    let base: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    let launch = |pin: Option<String>| {
+        let mut c = base.clone();
+        c["browser"] = json!(browser);
+        if let Some(p) = pin {
+            c["sha256"]["browser"] = json!(p);
+        }
+        write_mode(&fx.config_path, c.to_string().as_bytes(), 0o600);
+        fx.launch(&fx.repo, &["--plan-file", plan], &prompt)
+    };
+    let pin = hash_dir_tree(&browser).unwrap();
+    let out = launch(Some(pin.clone()));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(launch(None).status.code(), Some(76), "unpinned");
+    write_mode(&browser.join("cli.js"), b"2;\n", 0o644);
+    assert_eq!(launch(Some(pin)).status.code(), Some(76), "tampered");
 }

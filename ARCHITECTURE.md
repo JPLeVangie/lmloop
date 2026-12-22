@@ -89,3 +89,9 @@ protect the checkpoint. `src/operator.rs` gives the consoles one view of it.
 Use `tests/objective_loop.rs` to exercise the boundaries with real Git and a
 scripted worker. Use a real model run to judge whether the steps are small
 enough. If a new mechanism helps neither, leave it out.
+
+The sandbox has no browser unless the runner config pins one. `browser` is a
+playwright-core folder with headless Chromium in `chrome/`, checked by hash on
+every launch and mounted read-only at `/opt/browser`. Set `BROWSER=` in
+`runner.conf` and `lmloop project new` adds the pin and tells the worker how to
+use it. Without it, a worker can only read UI code, not click through it.

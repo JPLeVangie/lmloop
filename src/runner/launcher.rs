@@ -37,7 +37,7 @@ pub const MAX_TOKENS: u64 = 16_384;
 const BRIDGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const VAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DIR_ENTRIES: usize = 10_000;
-const MAX_DIR_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DIR_BYTES: u64 = 512 * 1024 * 1024; // the optional browser is ~290 MiB
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static SIGNAL_NUM: AtomicI32 = AtomicI32::new(0);
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
@@ -395,7 +395,7 @@ fn walk_dir_hash(
                 .checked_add(len)
                 .ok_or_else(|| "pinned directory size overflow".to_string())?;
             if *total_bytes > MAX_DIR_BYTES {
-                return Err("pinned directory exceeds 64 MiB limit".into());
+                return Err("pinned directory exceeds 512 MiB limit".into());
             }
             h.update(rel_child.as_os_str().as_bytes());
             h.update(b"\0");
@@ -470,6 +470,8 @@ struct RunnerConfig {
     model: String,
     vault_env: PathBuf,
     vault_profile: String,
+    /// Optional pinned playwright-core tree with a browser inside, read-only at /opt/browser.
+    browser: Option<PathBuf>,
     harness: Harness,
 }
 
@@ -577,8 +579,17 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
         true,
     )?;
 
-    let keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
-    let pin_keys: HashSet<&str> = pins.keys().map(String::as_str).collect();
+    let mut keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
+    let mut pin_keys: HashSet<&str> = pins.keys().map(String::as_str).collect();
+    // Optional for either harness, but never unpinned.
+    let browser = match (keys.remove("browser"), pin_keys.remove("browser")) {
+        (false, false) => None,
+        _ => Some(verify_pinned_dir(
+            Path::new(req_str(obj, "browser")?),
+            &pin_str("browser")?,
+            "browser",
+        )?),
+    };
 
     let harness = if harness_name == "pi" {
         let required: HashSet<&str> = [
@@ -697,6 +708,7 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
             model,
             vault_env,
             vault_profile,
+            browser,
             harness,
         },
         pins.clone(),
@@ -1489,6 +1501,9 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
 
     if let Some(ref pd) = plan_dir {
         bwrap.arg("--bind").arg(pd).arg(pd);
+    }
+    if let Some(ref b) = cfg.browser {
+        bwrap.arg("--ro-bind").arg(b).arg("/opt/browser");
     }
 
     match &cfg.harness {
