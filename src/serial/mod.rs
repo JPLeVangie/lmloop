@@ -154,6 +154,12 @@ pub struct LoopState {
     /// A session boundary, not a completed item. Also bounds repeated empty handoffs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// Why the last checklist update was refused; the next worker is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_rejected: Option<String>,
+    /// Fewest open items so far, and the session count when that was reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fewest_open: Option<(usize, u32)>,
     /// Latest upfront plan review (opt-in `require_plan_approval`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<PlanReview>,
@@ -990,6 +996,22 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             "HEAD is not the loop's last committed head",
         );
     }
+    if !planning && policy.loop_.as_ref().is_some_and(|l| l.batch_related) {
+        let open = match accepted_plan(c) {
+            Ok(p) => p.map_or(0, |p| p.lines().filter(|l| l.starts_with("- [ ] ")).count()),
+            Err(e) => return c.fail(id, "plan_invalid", &e.message),
+        };
+        if notes::stalled(c.st.loop_state.as_mut().unwrap(), open) {
+            return c.fail(
+                id,
+                "stalled",
+                &format!(
+                    "{} sessions closed no checklist item; check the first open item, then resume",
+                    notes::STALL_SESSIONS
+                ),
+            );
+        }
+    }
     if let Some(ls) = c.st.loop_state.as_mut() {
         // Budget is spent durably, with the Worker phase, before any worker can spawn.
         ls.sessions_started += 1;
@@ -1037,7 +1059,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         review_block(&c.st, planning, review_state.as_ref())
     );
     let task_prompt = if looped && !planning {
-        task_prompt + &focus_block(accepted.as_deref(), batch)
+        task_prompt + &focus_block(accepted.as_deref(), batch) + &notes::rejected_block(&c.st)
     } else {
         task_prompt
     };
@@ -1853,6 +1875,8 @@ fn begin(
                 seen_session_ids: Vec::new(),
                 session_id_overflow: false,
                 context_tokens: None,
+                plan_rejected: None,
+                fewest_open: None,
                 findings_version: 0,
                 review: None,
                 review_gen: 0,

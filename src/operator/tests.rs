@@ -350,6 +350,8 @@ fn multi_task_pilot_allows_boundary_stop_while_single_task_does_not() {
             seen_session_ids: vec!["s1".into()],
             session_id_overflow: false,
             context_tokens: None,
+            plan_rejected: None,
+            fewest_open: None,
             findings_version: 0,
             review: Some(serial::PlanReview {
                 revision: 1,

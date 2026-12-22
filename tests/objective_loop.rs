@@ -970,6 +970,8 @@ fn reviewed_plan_cannot_skip_a_session_or_reuse_old_findings() {
         assert!(!e.op().view("r1").unwrap().complete, "{name}");
         assert_eq!(e.run_json()["plan"]["version"], 1, "{name}");
         assert!(e.prompt(3).contains("first unchecked one): step"));
+        assert!(!e.prompt(2).contains("update was refused"), "{name}");
+        assert!(e.prompt(3).contains("update was refused"), "{name}");
     }
     let e = Env::new("stale-evidence");
     e.act(1, &format!("{RPLAN}echo stale > $findings\n"));
@@ -984,6 +986,46 @@ fn reviewed_plan_cannot_skip_a_session_or_reuse_old_findings() {
     assert_eq!(e.prompts(), 3);
     assert_eq!(e.kinds("gate_finished").len(), 1);
     assert!(e.op().view("r1").unwrap().complete);
+}
+
+#[test]
+fn reworded_rechecks_stop_the_run_until_the_operator_resumes() {
+    for batch in [true, false] {
+        let e = Env::new(if batch { "stall" } else { "stall-legacy" });
+        let m = e.manifest(30);
+        let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+        v["loop"]["require_plan_approval"] = json!(true);
+        v["loop"]["batch_related"] = json!(batch);
+        fs::write(&m, v.to_string()).unwrap();
+        e.act(1, &format!("{RPLAN}echo '- [ ] journey' >> $plan\n"));
+        // Every session commits and gets a plan version accepted, yet nothing closes.
+        for n in 2..=11 {
+            e.act(
+                n,
+                &format!(
+                    "echo {n} > src/a.txt\nsed -i '/^- \\[ \\] step/i - [x] re-ran {n}' $plan\n"
+                ),
+            );
+        }
+        let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(12));
+        e.op().plan_decision("r1", true, 1, "").unwrap();
+        e.op().resume("r1").unwrap();
+        if !batch {
+            assert_ne!(e.run_json()["failure"]["reason"], "stalled");
+            assert!(e.prompts() > 11);
+            continue;
+        }
+        assert_eq!(e.run_json()["failure"]["reason"], "stalled");
+        assert_eq!((e.prompts(), e.kinds("task_committed").len()), (9, 8));
+        e.act(10, "echo done > src/a.txt\necho ok > $findings\nsed -i 's/^- \\[ \\] step/- [x] step/' $plan\n");
+        e.act(
+            11,
+            "echo ok2 > $findings\nsed -i 's/^- \\[ \\] journey/- [x] journey/' $plan\n",
+        );
+        e.op().resume("r1").unwrap();
+        assert!(e.op().view("r1").unwrap().complete);
+    }
 }
 
 #[test]

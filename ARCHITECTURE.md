@@ -56,6 +56,12 @@ passing gate, if it also updated the findings. Steps it split off count too.
 It can never tick the last line in a batch, or batch during a retry or context
 handoff. The first attempt at the last line does not get the earlier findings
 in its prompt, so it forms its own expectation.
+
+If a checklist update is refused, the next session is told why. With
+`loop.batch_related`, a run also stops as `stalled` after eight sessions that
+leave no fewer items open, even if they committed. Splitting an item and
+ticking the pieces does not hide that. Resume starts a new count.
+
 Plan the whole goal, including the final check. `loop.max_sessions` (1–32)
 limits consecutive sessions without a commit. Planning, retries and handoffs
 count. Each gated commit resets the count. A run stops after 1,024 sessions

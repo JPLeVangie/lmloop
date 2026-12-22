@@ -23,7 +23,9 @@ pub(super) const FINDINGS_ARG: &str = "{findings_file}";
 pub(super) const FINDINGS_FILE: &str = "findings.md";
 /// Longest item label quoted in the focus block; the full item is in the plan block anyway.
 const FOCUS_LABEL_BYTES: usize = 300;
-pub(super) const FOCUS_RESERVE: usize = FOCUS_LABEL_BYTES + 512;
+pub(super) const FOCUS_RESERVE: usize = FOCUS_LABEL_BYTES + 1024;
+/// ponytail: fixed; make it a loop setting if a real plan needs longer per item.
+pub(super) const STALL_SESSIONS: u32 = 8;
 pub const MAX_PLAN_NOTE_BYTES: usize = 2000;
 pub(super) const REVIEW_FILE: &str = "review.json";
 pub(super) const REVIEW_RESERVE: usize =
@@ -156,6 +158,33 @@ pub(super) fn batching(st: &RunState) -> bool {
             .is_some_and(|ls| ls.context_tokens.is_none())
 }
 
+/// Splitting an item and ticking the pieces must end with fewer open items than before, or a
+/// worker can add and tick "re-checked it" steps forever. Context handoffs do not count. A
+/// stalled run starts a fresh count, so the operator can resume it.
+pub(super) fn stalled(ls: &mut super::LoopState, open: usize) -> bool {
+    let now = ls.sessions_started;
+    let (fewest, mut since) = ls.fewest_open.unwrap_or((usize::MAX, now));
+    if ls.context_tokens.is_some() {
+        since += 1;
+    }
+    let stalled = open >= fewest && now.saturating_sub(since) >= STALL_SESSIONS;
+    if open < fewest || stalled {
+        since = now;
+    }
+    ls.fewest_open = Some((open.min(fewest), since));
+    stalled
+}
+
+/// Without this a worker repeats the refused update, because its own plan.md looks finished.
+pub(super) fn rejected_block(st: &RunState) -> String {
+    st.loop_state
+        .as_ref()
+        .and_then(|ls| ls.plan_rejected.as_deref())
+        .map_or_else(String::new, |why| {
+            format!("\nThe last plan.md update was refused ({why}), so its ticks did not count. Copy the checklist above into plan.md, then tick only what this session's rules allow.")
+        })
+}
+
 /// The first unchecked checklist item, if any.
 pub fn next_item(plan: &str) -> Option<&str> {
     plan.lines()
@@ -169,16 +198,16 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     let Some(item) = next_item(plan) else {
         return String::new();
     };
+    // Not for the final journey: that one must really be performed.
+    let equivalent = " If an item names an exact command that cannot work here, an equivalent check counts: record both in findings.md.";
     let check = match plan.lines().filter(|l| l.starts_with("- [ ] ")).count() {
-        1 => {
-            "Last item: check the main user journey against the goal using real defaults. Predict independently before reading prior findings. Record expected vs observed and gaps in findings.md. Tick only after verifying; leave gaps open."
-        }
-        3.. if batch => {
-            "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the last item. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix."
-        }
-        _ => {
-            "Do only this item. Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case. Tick only the first verified step and stop."
-        }
+        1 => "Last item: check the main user journey against the goal using real defaults. Predict independently before reading prior findings. Record expected vs observed and gaps in findings.md. Tick only after verifying; leave gaps open.".to_string(),
+        3.. if batch => format!(
+            "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the last item. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix.{equivalent}"
+        ),
+        _ => format!(
+            "Do only this item. Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case. Tick only the first verified step and stop.{equivalent}"
+        ),
     };
     format!(
         "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md. To split, insert smaller steps before this one. Limit tool output. {check}",
@@ -292,6 +321,10 @@ pub(super) fn ingest_plan(
     let text = match verdict {
         Ok(t) => t,
         Err(reason) => {
+            if let Some(ls) = c.st.loop_state.as_mut() {
+                ls.plan_rejected = Some(reason.into());
+                c.save()?;
+            }
             c.emit(
                 "plan_rejected",
                 Some(task),
@@ -307,6 +340,9 @@ pub(super) fn ingest_plan(
             return Ok(None);
         }
     };
+    if let Some(ls) = c.st.loop_state.as_mut() {
+        ls.plan_rejected = None; // saved with the session's outcome
+    }
     if current.as_deref() == Some(text.as_str()) {
         return Ok(None);
     }
@@ -463,7 +499,7 @@ pub(super) fn review_block(st: &RunState, planning: bool, review: Option<&PlanRe
             plan::MAX_REVIEW_BYTES
         );
         out.push_str(
-            "\nInspect only relevant entry points. Cover the whole goal in the fewest cohesive milestones, one unchecked line per observable behavior with its expected result. Keep related layers and design decisions together. Order by dependency. Do not make files, components, setup or routine gate commands separate milestones. Split only when needed. Reserve the last line for a fresh check of the main user journey through real defaults, including a case that could disprove the result.",
+            "\nInspect only relevant entry points. Cover the whole goal in the fewest cohesive milestones, one unchecked line per observable behavior with its expected result. Keep related layers and design decisions together. Order by dependency. Do not make files, components, setup or routine gate commands separate milestones, and name results rather than exact commands. Split only when needed. Reserve the last line for a fresh check of the main user journey through real defaults, including a case that could disprove the result.",
         );
         if let Some(fb) = review.and_then(|r| r.feedback.as_deref()) {
             out.push_str(&format!(
