@@ -989,6 +989,37 @@ fn reviewed_plan_cannot_skip_a_session_or_reuse_old_findings() {
 }
 
 #[test]
+fn a_gap_found_in_the_final_check_is_fixed_then_checked_again_in_a_fresh_session() {
+    let e = Env::new("final-gap");
+    let m = e.manifest(8);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    v["loop"]["batch_related"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    e.act(1, RPLAN);
+    e.act(
+        2,
+        "echo ok > $findings\nsed -i 's/^- \\[ \\] step/- [ ] close gap\\n&/' $plan\n",
+    );
+    e.act(
+        3,
+        "echo fixed > src/a.txt\nsed -i 's/^- \\[ \\] close/- [x] close/' $plan\n",
+    );
+    e.act(
+        4,
+        "echo all ok > $findings\nsed -i 's/^- \\[ \\] step/- [x] step/' $plan\n",
+    );
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert!(e.prompt(2).contains("every other requirement in the goal"));
+    assert!(e.prompt(3).contains("first unchecked one): close gap"));
+    assert!(e.prompt(4).contains("every other requirement in the goal"));
+    assert!(e.op().view("r1").unwrap().complete);
+}
+
+#[test]
 fn reworded_rechecks_stop_the_run_until_the_operator_resumes() {
     for batch in [true, false] {
         let e = Env::new(if batch { "stall" } else { "stall-legacy" });
