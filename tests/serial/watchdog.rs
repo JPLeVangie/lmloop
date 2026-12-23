@@ -247,8 +247,16 @@ fn a_hard_timeout_still_applies_and_stop_now_still_works_with_a_watchdog() {
     let s = Scratch::new("wd-stopnow");
     let base = s.head();
     let (m, progress) = watch_run(&s, &[("t1", "forever", "src/one.txt")], (5, 5), None);
-    let child = s.spawn_pilot("p1", &m);
+    let mut child = s.spawn_pilot("p1", &m);
     wait_until("model records", || {
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = std::io::read_to_string(child.stderr.take().unwrap()).unwrap();
+            let state = fs::read(s.run_dir("p1").join("run.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let failure = state.as_ref().map(|run| &run["failure"]);
+            panic!("pilot exited before STOP-NOW: {status}; {stderr}; {failure:?}");
+        }
         fs::metadata(&progress).is_ok_and(|m| m.len() >= 12)
     });
     s.control("p1", "STOP-NOW");
