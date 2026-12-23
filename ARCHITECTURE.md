@@ -78,8 +78,9 @@ keep the edits and retry the same item once if budget remains. On interruption,
 resume from a validated checkpoint. Never spend a failed attempt's tick.
 
 The last item checks the main user journey and every other requirement in the
-approved goal. A large gap becomes a new open step before it, so a later fresh
-session repeats the whole check after the fix. Prefer
+approved goal. A small fix adds a ticked line before it and a large gap adds
+an open step. Both leave the last item open, so a fresh session repeats the
+whole check after any code change. Prefer
 a fresh session. The last tick requires updated findings. Show the model's
 account separately from the Git receipt. Leave gaps open. If the check
 needs a fix, it goes through the same gate. A check that changes no code needs

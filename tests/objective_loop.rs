@@ -1078,6 +1078,12 @@ fn reviewed_plan_starts_open_and_can_split_in_place() {
     e.op().resume("r1").unwrap();
     assert!(e.op().view("r1").unwrap().complete);
     assert!(e.prompt(3).contains("- [x] part"));
+    // A fix made during the last check buys a fresh check, not a tick.
+    assert!(e.prompt(2).contains("Tick it only if you changed no code"));
+    assert!(
+        e.prompt(3)
+            .contains("Last item: check the main user journey")
+    );
 }
 
 #[test]
