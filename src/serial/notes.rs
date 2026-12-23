@@ -232,7 +232,7 @@ pub fn plan_at(dir: &Path, version: u32) -> Result<Option<String>> {
         .ok_or_else(|| Error::new("plan", format!("accepted {name} is missing or unsafe")))?;
     let text = plan::parse(&bytes)
         .map_err(|r| Error::new("plan", format!("accepted {name} is invalid: {r}")))?;
-    Ok(Some(text.to_string()))
+    Ok(Some(text))
 }
 
 /// A split inserts steps before the current item, leaving its approved outcome in view.
@@ -292,7 +292,7 @@ pub(super) fn ingest_plan(
     };
     let verdict = match plan::read_in(&ps.dir, PLAN_FILE, false) {
         Ok(None) => Err("absent"),
-        Ok(Some(b)) => plan::parse(&b).map(str::to_owned),
+        Ok(Some(b)) => plan::parse(&b),
         Err(r) => Err(r),
     };
     let current = accepted_plan(c)?;

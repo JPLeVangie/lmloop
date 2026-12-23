@@ -12,8 +12,9 @@ use std::path::Path;
 pub const MAX_PLAN_BYTES: usize = 8192;
 
 /// Strict checklist: every non-blank line is `- [ ] label` or `- [x] label`, at least one item,
-/// no controls except newline/tab. Command-looking labels are inert text.
-pub fn parse(bytes: &[u8]) -> Result<&str, &'static str> {
+/// no controls except newline/tab. Command-looking labels are inert text. Models like to group
+/// items under Markdown headings, so those lines are dropped rather than refused.
+pub fn parse(bytes: &[u8]) -> Result<String, &'static str> {
     if bytes.len() > MAX_PLAN_BYTES {
         return Err("oversize");
     }
@@ -24,6 +25,10 @@ pub fn parse(bytes: &[u8]) -> Result<&str, &'static str> {
     {
         return Err("control_characters");
     }
+    let text: String = text
+        .split_inclusive('\n')
+        .filter(|l| !(l.starts_with('#') && l.trim_start_matches('#').starts_with(' ')))
+        .collect();
     let mut items = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let label = line

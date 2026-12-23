@@ -181,6 +181,16 @@ fn rejected_plans_retain_the_last_good_version_and_never_reach_a_prompt() {
             "control_characters",
         ),
         ("empty", ": > $plan\n", "not_a_checklist"),
+        (
+            "only-headings",
+            "printf '# EVIL\\n## EVIL\\n' > $plan\n",
+            "not_a_checklist",
+        ),
+        (
+            "oversize-heading",
+            "{ printf '# EVIL '; head -c 9000 /dev/zero | tr '\\0' a; printf '\\n- [ ] ok\\n'; } > $plan\n",
+            "oversize",
+        ),
         ("absent", "rm -f $plan\n", "absent"),
         (
             "symlink",
@@ -227,6 +237,32 @@ fn rejected_plans_retain_the_last_good_version_and_never_reach_a_prompt() {
             json!(["src/2.txt"])
         );
     }
+}
+
+#[test]
+fn headings_are_dropped_from_an_accepted_plan() {
+    let e = Env::new("headings");
+    e.act(
+        1,
+        &format!(
+            "printf -- '# EVIL plan\\n{}## EVIL part\\n' > $plan\n",
+            GOOD.replace('\n', "\\n")
+        ),
+    );
+    let o = e.run(&e.manifest(2, true));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(e.dir().join("plan.v1.md")).unwrap(),
+        GOOD
+    );
+    assert!(e.kinds("plan_rejected").is_empty());
+    let p2 = e.prompt(2);
+    assert!(p2.contains(GOOD) && !p2.contains("EVIL"));
 }
 
 #[test]
