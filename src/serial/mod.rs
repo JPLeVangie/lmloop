@@ -1100,7 +1100,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         }
     }
     if let Some(tokens) = c.st.loop_state.as_ref().and_then(|ls| ls.context_tokens) {
-        prompt.push_str(&format!("\nPrevious session reached {tokens} tokens. Continue the same item in smaller steps. Verify retained work before ticking.\n"));
+        prompt.push_str(&format!("\nPrevious session ran out of room at {tokens} tokens. Continue the same item in smaller steps. Write a small working piece to disk first instead of designing it all up front. Verify retained work before ticking.\n"));
     }
     if planning && let Some(ps) = &c.st.plan {
         // A stale summary must never be re-read as this session's: the worker rewrites it.
@@ -1216,7 +1216,8 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     if let Some(why) = tripped {
         return c.fail(id, "worker_watchdog", &why);
     }
-    if let Some(tokens) = boundary
+    if let Some(tokens) =
+        boundary.or_else(|| looped.then(|| protocol::reply_cut_off(&stdout)).flatten())
         && !rec.output_incomplete
         && !rec.log_truncated
         && (rec.outcome == Outcome::Passed

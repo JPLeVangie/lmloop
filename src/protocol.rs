@@ -48,6 +48,24 @@ pub(crate) fn context_boundary(line: &[u8], window: u64) -> Option<u64> {
     (tokens >= window.saturating_mul(2) / 3).then_some(tokens)
 }
 
+/// Tokens in the session's last turn, if that reply was cut off at the output limit.
+/// An earlier cut-off does not count: the worker already carried on after it.
+pub(crate) fn reply_cut_off(stdout: &[u8]) -> Option<u64> {
+    stdout.rsplit(|b| *b == b'\n').find_map(|line| {
+        let v: Value = serde_json::from_slice(line).ok()?;
+        let reason = match v["type"].as_str()? {
+            "turn_end" => &v["message"]["stopReason"],
+            "step_finish" => &v["part"]["reason"],
+            _ => return None,
+        };
+        Some(
+            (reason == "length")
+                .then(|| context_boundary(line, 0))
+                .flatten(),
+        )
+    })?
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Summary {
     pub session_id: String,

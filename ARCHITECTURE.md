@@ -43,6 +43,8 @@ When a tool turn reaches two thirds of the local context window, hand the
 same item to a fresh session. Keep the edits and notes, but accept no tick
 or commit from the interrupted session. Spending the last session still
 stops the run. Never trade a larger timeout for a fresh context.
+A session whose last reply is cut off at the output limit is handed off the
+same way. Two handoffs in a row without new edits stop the run.
 
 Plan one observable result per line. “Build the API” is too large. “Starting
 a timer on one device shows it running on another” has a clear check. Split

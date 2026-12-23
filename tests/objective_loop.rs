@@ -289,6 +289,40 @@ fn context_handoff_keeps_unverified_work_and_the_same_reviewed_item() {
     }
 }
 
+/// The end of a Pi session whose last reply spent the whole output limit on thinking.
+const PI_CUT_OFF: &str = r#"echo '{"type":"session","id":"pi_SID"}'
+echo '{"type":"turn_end","message":{"stopReason":"length","usage":{"input":151,"cacheRead":5000,"output":16384}}}'
+echo '{"type":"agent_end","willRetry":false}'
+echo '{"type":"agent_settled","aborted":false}'
+exit 0
+"#;
+
+#[test]
+fn a_reply_cut_off_at_the_output_limit_hands_off_once_then_stops() {
+    let e = Env::new("cut-off");
+    e.act(1, RPLAN);
+    e.act(2, PI_CUT_OFF);
+    e.act(3, "echo checked > src/a.txt\necho 'expected and saw checked' > $findings\necho '- [x] step' > $plan\n");
+    assert_eq!(e.review_run(3).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(e.kinds("context_handoff")[0]["data"]["tokens"], 21535);
+    assert_eq!(st["done"][0]["task"], "s3");
+    assert!(
+        e.prompt(3)
+            .contains("Write a small working piece to disk first")
+    );
+
+    let e = Env::new("cut-off-twice");
+    e.act(1, &PI_CUT_OFF.replace("SID", "one"));
+    e.act(2, &PI_CUT_OFF.replace("SID", "two"));
+    e.run(4);
+    assert_eq!(e.run_json()["failure"]["reason"], "no_progress");
+    assert_eq!(e.prompts(), 2);
+}
+
 #[test]
 fn context_boundary_never_grants_budget_or_approves_a_plan() {
     let e = Env::new("context-plan");
