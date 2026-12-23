@@ -1016,6 +1016,8 @@ fn a_gap_found_in_the_final_check_is_fixed_then_checked_again_in_a_fresh_session
     assert!(e.prompt(2).contains("every other requirement in the goal"));
     assert!(e.prompt(3).contains("first unchecked one): close gap"));
     assert!(e.prompt(4).contains("every other requirement in the goal"));
+    assert!(e.prompt(4).contains("outrank existing tests"));
+    assert!(!e.prompt(3).contains("outrank existing tests"));
     assert!(e.op().view("r1").unwrap().complete);
 }
 
