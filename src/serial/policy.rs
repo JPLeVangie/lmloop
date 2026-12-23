@@ -62,7 +62,8 @@ pub struct Cmd {
 /// checkout that a trusted bridge appends `model\n` to after each substantive model delta (see
 /// `protocol::Progress`). Stdout lines, retries, keepalives and Git changes never count as
 /// liveness. There is no `tool_secs`: the CLI reports completed tools only, so a running tool is
-/// indistinguishable from a silent model and `idle_secs` must outlast the longest tool.
+/// indistinguishable from a silent model and `idle_secs` must outlast the longest tool
+/// (Pi's bash is capped at 540s in `runner/pi-bash-timeout.js`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Watchdog {

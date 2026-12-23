@@ -518,6 +518,16 @@ const assert = require('assert');
   }
   assert(!('NINE_ROUTER_API_KEY' in process.env), 'NINE_ROUTER_API_KEY leaked');
 
+  // A hung command must end before the idle watchdog fails the whole run.
+  const hook = (await import(args[args.indexOf('--extension') + 1])).default;
+  const limit = (toolName, input) => {
+    hook({ on: (event, fn) => { assert.strictEqual(event, 'tool_call'); fn({ toolName, input }); } });
+    return input.timeout;
+  };
+  assert.deepStrictEqual(
+    [limit('bash', {}), limit('bash', { timeout: 30 }), limit('bash', { timeout: 9999 }), limit('read', {})],
+    [300, 30, 540, undefined], 'bash time limit');
+
   let gitRo = false;
   try {
     fs.writeFileSync('/work/site/.git/pwn', 'x');

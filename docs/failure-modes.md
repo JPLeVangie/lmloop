@@ -37,6 +37,12 @@ different budgets. Reproducible without a model:
 echo '{"outcome": "hang", "command": "chrome-headless --serve"}' > .fake-agent.json
 ```
 
+The Rust loop cannot see a running tool, so it limits the command instead. Pi's
+bash gets a 300-second default and a 540-second maximum, both under the
+600-second idle watchdog. Pi kills the process tree and tells the model, and the
+session continues. `timeout 30 node check.mjs` is not enough: Playwright catches
+the polite signal, and an open web server then keeps Node alive.
+
 ## Compaction thrash
 
 **Shape.** The agent reads a dozen files, overflows its context, pi compacts

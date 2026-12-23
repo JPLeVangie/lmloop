@@ -1322,6 +1322,8 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
     }
 
     let sock_path = sock_dir.join("b.sock");
+    fs::write(sock_dir.join("jiti.js"), include_str!("pi-bash-timeout.js"))
+        .map_err(|e| (75, format!("failed to write the Pi bash time limit: {e}")))?;
     let mut bridge_cmd = Command::new(&self_exe);
     bridge_cmd
         .args([
@@ -1530,6 +1532,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 .arg("--ro-bind")
                 .arg(pi_package_json)
                 .arg("/opt/pi/package.json")
+                .args(["--symlink", "/bridge", "/opt/pi/node_modules"])
                 .args(["--perms", "0444", "--ro-bind-data"])
                 .arg(sandbox_cfg_fd.to_string())
                 .arg("/sbcfg/pi-agent/models.json")
@@ -1550,6 +1553,8 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                     "--agent-dir",
                     "/sbcfg/pi-agent",
                     "--no-extensions",
+                    "--extension",
+                    "/bridge/jiti.js",
                     "--no-skills",
                     "--no-mcp",
                     "--no-prompt-templates",
