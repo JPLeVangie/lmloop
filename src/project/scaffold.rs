@@ -300,7 +300,7 @@ pub fn run(a: NewArgs) -> Result<u8> {
             "argv": [bin, "runner", "launch", "--config", cfg.join("runner.json"),
                      "--project-dir", proj, "--progress-file", "{progress_file}",
                      "--plan-file", "{plan_file}", "--findings-file", "{findings_file}"],
-            "timeout_secs": 3600,
+            // No total limit: long sessions are normal, and the watchdog ends silent ones.
             "watchdog": { "progress_file": format!("{}/{{run_id}}", s(dst.join("prog"))),
                           "startup_secs": 300, "idle_secs": 600 },
         },

@@ -125,6 +125,9 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
         serde_json::from_slice(&fs::read(root.join("demo/cfg/manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["loop"]["batch_related"], true);
     assert!(manifest["loop"].get("context_window").is_none());
+    // Long sessions are normal: only silence ends one, never total time.
+    assert!(manifest["worker"].get("timeout_secs").is_none());
+    assert_eq!(manifest["worker"]["watchdog"]["idle_secs"], 600);
     let prompt = manifest["loop"]["prompt"].as_str().unwrap();
     for banned in ["node --check", "node --test ", "review.json", "500 lines"] {
         assert!(
