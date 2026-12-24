@@ -61,9 +61,11 @@ jobs:
           set --
           if ! probe=$(bwrap --unshare-all --ro-bind / / -- /bin/true 2>&1); then
             case "$probe" in
-              *"No permissions to create new namespace"*)
-                echo "::warning::No nested user namespaces; two real sandbox tests require the release host"
-                set -- --skip pi_sandbox_isolation_and_bridge_roundtrip --skip opencode_sandbox_end_to_end_and_policy_enforcement ;;
+              *"No permissions to create"*"new namespace"*)
+                echo "::warning::No nested user namespaces; the real sandbox tests require the release host"
+                set -- --skip pi_sandbox_isolation_and_bridge_roundtrip --skip opencode_sandbox_end_to_end_and_policy_enforcement \
+                  --skip context_window_override_applies_to_pi_and_opencode_sandboxes --skip optional_browser_is_pinned_and_read_only \
+                  --skip registers_an_existing_repo_without_touching_it ;;
               *) echo "$probe" >&2; exit 1 ;;
             esac
           fi
