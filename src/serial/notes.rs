@@ -243,39 +243,39 @@ fn check_progress(
     fresh_findings: bool,
     batch: bool,
 ) -> std::result::Result<(), &'static str> {
-    fn items(text: &str) -> Vec<(bool, &str)> {
-        text.lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| (l.starts_with("- [x] "), l[6..].trim()))
-            .collect()
+    // Finished lines are the worker's notes: only open lines are held to the old text.
+    fn split(text: &str) -> (Vec<&str>, Vec<&str>) {
+        let lines = text.lines().map(str::trim_end).filter(|l| !l.is_empty());
+        lines.partition(|l| l.starts_with("- [x] "))
     }
-    let old = items(old);
-    let mut new = items(new);
-    let Some(i) = old.iter().position(|(done, _)| !done) else {
+    let (old_done, old_open) = split(old);
+    let (new_done, new_open) = split(new);
+    if old_open.is_empty() {
         return Err("no_open_item");
-    };
-    if new.len() < old.len() || new[..i].iter().any(|(done, _)| !done) {
+    }
+    let lines = new.lines().filter(|l| !l.trim().is_empty());
+    let in_order = lines.is_sorted_by_key(|l| !l.starts_with("- [x] "));
+    let kept = old_open
+        .iter()
+        .rev()
+        .zip(new_open.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let closed = old_open.len() - kept;
+    let added = new_done.len().saturating_sub(old_done.len());
+    let fresh = new_done.iter().filter(|l| !old_done.contains(l)).count();
+    // A closed item must show up as a tick, or deleting it would count as finishing it.
+    if !in_order || (closed > 0 && new_open.len() > kept) || closed > added.max(fresh) {
         return Err("checklist_changed");
     }
-    let extra = new.len() - old.len();
-    // Normalize only a contiguous prefix of open lines, split steps included. Never
-    // batch the final journey. The full comparison below catches skips and rewrites.
-    let ticks = new[i..].iter().take_while(|(done, _)| *done).count();
-    if ticks > 1 && (!batch || !fresh_findings || i + ticks == new.len()) {
+    // Never batch the final journey.
+    if closed.max(added) > 1 && (!batch || !fresh_findings || new_open.is_empty()) {
         return Err("batch_not_allowed");
     }
-    // Ticked lines match by position: workers reword them with results as they tick.
-    for k in i..i + ticks {
-        new[k] = old[k.saturating_sub(extra).max(i)];
-    }
-    let tick = ticks != 0;
-    if new[i + extra..] != old[i..] || new[i..i + extra].iter().any(|(done, _)| *done) {
-        return Err("checklist_changed");
-    }
-    if extra == 0 && !tick {
+    if closed == 0 && added == 0 && new_open.len() == kept {
         return Err("no_progress");
     }
-    if tick && new[i + 1..].iter().all(|(done, _)| *done) && !fresh_findings {
+    if new_open.is_empty() && !fresh_findings {
         return Err("final_findings_missing");
     }
     Ok(())
