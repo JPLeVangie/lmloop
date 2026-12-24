@@ -254,7 +254,6 @@ fn check_progress(
     let Some(i) = old.iter().position(|(done, _)| !done) else {
         return Err("no_open_item");
     };
-    // Finished lines are only history: workers shorten them to fit the size limit.
     if new.len() < old.len() || new[..i].iter().any(|(done, _)| !done) {
         return Err("checklist_changed");
     }
@@ -265,8 +264,9 @@ fn check_progress(
     if ticks > 1 && (!batch || !fresh_findings || i + ticks == new.len()) {
         return Err("batch_not_allowed");
     }
-    for (done, _) in &mut new[i..i + ticks] {
-        *done = false;
+    // Ticked lines match by position: workers reword them with results as they tick.
+    for k in i..i + ticks {
+        new[k] = old[k.saturating_sub(extra).max(i)];
     }
     let tick = ticks != 0;
     if new[i + extra..] != old[i..] || new[i..i + extra].iter().any(|(done, _)| *done) {

@@ -988,7 +988,8 @@ fn reviewed_plan_cannot_skip_a_session_or_reuse_old_findings() {
         ("skip", "- [x] step\\n- [x] journey"),
         ("drop", "- [x] step"),
         ("later", "- [ ] step\\n- [x] journey"),
-        ("rewrite", "- [x] different\\n- [ ] journey"),
+        ("rewrite", "- [ ] different\\n- [ ] journey"),
+        ("rewrite-later", "- [x] step\\n- [ ] different"),
     ] {
         let e = Env::new(name);
         e.act(1, &format!("{RPLAN}echo '- [ ] journey' >> $plan\n"));
@@ -1056,7 +1057,7 @@ fn a_gap_found_in_the_final_check_is_fixed_then_checked_again_in_a_fresh_session
 }
 
 #[test]
-fn shortening_finished_lines_never_costs_a_passing_final_check() {
+fn rewording_finished_lines_never_costs_a_passing_final_check() {
     let e = Env::new("trim-done");
     e.act(1, &format!("{RPLAN}echo '- [ ] journey' >> $plan\n"));
     e.act(
@@ -1065,10 +1066,10 @@ fn shortening_finished_lines_never_costs_a_passing_final_check() {
     );
     // No room for the fix line, so the worker trims a finished one to fit.
     e.act(3, "echo fixed > src/a.txt\necho ok > $findings\nprintf -- '- [x] st\\n- [x] fixed a\\n- [ ] journey\\n' > $plan\n");
-    // The clean final check retypes the list and drops a word from a finished line.
+    // The clean final check rewords finished lines, including the one it ticks.
     e.act(
         4,
-        "echo all ok > $findings\nprintf -- '- [x] s\\n- [x] fixed\\n- [x] journey\\n' > $plan\n",
+        "echo all ok > $findings\nprintf -- '- [x] s\\n- [x] fixed\\n- [x] all 58 checks pass\\n' > $plan\n",
     );
     assert_eq!(e.review_run(6).status.code(), Some(12));
     e.op().plan_decision("r1", true, 1, "").unwrap();

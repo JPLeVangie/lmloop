@@ -68,8 +68,8 @@ approval is offered for objective loops. Legacy executor decisions are unchanged
   at a clean checkpoint or after the gate passes. Reviewed plans start unchecked.
   A session may tick only the first open line. To split it, insert smaller steps
   immediately before it, retaining the original outcome. Reject malformed updates,
-  deleted items, rewritten open items and extra ticks. Finished lines may be
-  shortened to fit the size limit. Preserve the prior checklist and
+  deleted items, rewritten open items and extra ticks. Ticked lines may be
+  reworded. Preserve the prior checklist and
   any gate-passed edits. The engine never parses the worker's final message.
 - **Handoff.** Bounded worker-written findings, plus a receipt the engine builds
   from the commits it made. If the findings are missing or too large, the last
