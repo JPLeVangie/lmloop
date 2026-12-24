@@ -186,7 +186,7 @@ fn registers_an_existing_repo_without_touching_it() {
         git(&site, &["rev-parse", "HEAD"]),
         git(&src, &["rev-parse", "HEAD"])
     );
-    // Finished work not pulled back yet is fine; commits on both sides are refused, not merged.
+    // Work merged in the clone but not pulled back yet is fine; commits on both sides are refused, not merged.
     commit(&site, "run");
     launch().unwrap();
     commit(&src, "three");

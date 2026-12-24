@@ -247,8 +247,8 @@ pub fn close_worktree(base_repo: &Path, worktree: &Path, branch: &str) -> Result
     Ok(Repo::open(&base.root)?.head)
 }
 
-/// Fast-forward a cloned project to its branch in `source`. A clone that is only ahead (finished
-/// runs not pulled back yet) is left as it is; a diverged one is refused.
+/// Fast-forward a cloned project to its branch in `source`. A clone that is only ahead (runs
+/// merged there, not pulled back yet) is left as it is; a diverged one is refused.
 pub fn catch_up(repo: &Path, source: &Path) -> Result<()> {
     let base = Repo::open(repo)?;
     let src = source

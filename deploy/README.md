@@ -87,8 +87,9 @@ The second form registers an existing repo. It clones the committed branch into
 `site/` and leaves the original alone. `--gate` is the check that must pass before
 each commit; it runs offline with `/usr`, the pinned Node and the original's
 `node_modules`, and must already pass when you register. Each launch first
-fast-forwards the clone from the original. Finished runs stay in the clone until
-you fetch them: `git -C REPO pull --no-rebase ~/lmloop/ID/site`.
+fast-forwards the clone from the original. A finished run stays on its own
+branch in the clone; to merge it into the original, run
+`git -C REPO pull --no-rebase ~/lmloop/ID/site lmloop/RUN_ID`.
 
 If the project uses Beads, New run lists its ready beads and picking one fills
 the objective. lmloop only reads them; close the bead yourself.

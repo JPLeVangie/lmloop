@@ -449,7 +449,7 @@ pub fn run(a: NewArgs) -> Result<u8> {
     );
     if let Some(src) = &source {
         println!(
-            "finished runs land in the clone; fetch them with: git -C {} pull --no-rebase {}",
+            "each run stays on its own branch in the clone; to merge one: git -C {} pull --no-rebase {} lmloop/RUN_ID",
             sh_quote(src),
             site.display()
         );
