@@ -103,7 +103,9 @@ dialog.
 
 `runner.conf` is `KEY=VALUE` lines with no secrets: `NODE`, `VAULT_ENV`,
 `VAULT_PROFILE`, `UPSTREAM`, `MODEL`, plus `OPENCODE` for OpenCode projects and
-optionally `PI_ROOT` (default `~/.local/lib/node_modules/@earendil-works/pi-coding-agent`).
+optionally `PI_ROOT` (default `~/.local/lib/node_modules/@earendil-works/pi-coding-agent`)
+and `BROWSER` (a playwright-core folder with headless Chromium in `chrome/`). Without
+`BROWSER`, new projects' workers cannot click through the pages they build.
 
 Each run keeps its worktree at `~/lmloop/ID/worktrees/RUN`. Completion leaves
 the candidate on `lmloop/RUN` without moving `site/main`. Review the changes
