@@ -203,9 +203,9 @@ fn launch_templates_with_unsafe_scope_stale_watchdog_or_no_prompt_room_are_not_e
     s.private_bytes(&progress, b"");
     assert_eq!(demo(a)["eligible"], true);
 
-    // No room left for even a minimal objective: not advertised as launchable.
+    // An invalid template is not advertised as launchable.
     s.edit_template(&template, |v| {
-        v["tasks"][0]["prompt"] = json!("x".repeat(16 * 1024));
+        v["tasks"][0]["prompt"] = json!("x".repeat(16 * 1024 + 1));
     });
     let p = demo(a);
     assert_eq!(p["eligible"], false);
@@ -303,7 +303,11 @@ fn launch_checks_input_revision_and_eligibility_before_starting_anything() {
     );
     assert_eq!(kind(body("demo", "  ", &rev)), (400, "usage".into()));
     assert_eq!(
-        kind(body("demo", &"x".repeat(4 * 1024 + 1), &rev)),
+        kind(body(
+            "demo",
+            &"x".repeat(lmloop::serial::MAX_OBJECTIVE_BYTES + 1),
+            &rev
+        )),
         (400, "usage".into())
     );
     assert_eq!(
@@ -332,7 +336,14 @@ fn launch_checks_input_revision_and_eligibility_before_starting_anything() {
     );
     // The refusals released the one-at-a-time slot.
     fs::write(s.0.join("repo/README"), "base\n").unwrap();
-    assert_eq!(body("demo", "do it", &rev).status, 202);
+    // The longest goal, a pasted plan with its line breaks, starts a run and is kept whole.
+    let plan = "- [ ] a\n".repeat(lmloop::serial::MAX_OBJECTIVE_BYTES / 8);
+    let r = body("demo", &plan, &rev);
+    assert_eq!(r.status, 202);
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let run = fs::read(s.state().join("v1/runs").join(id).join("run.json")).unwrap();
+    let run: Value = serde_json::from_slice(&run).unwrap();
+    assert_eq!(run["policy"]["objective"], plan.trim());
 }
 
 #[test]

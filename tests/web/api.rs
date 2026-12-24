@@ -318,7 +318,7 @@ fn denies_foreign_hosts_origins_types_and_oversize_bodies() {
 
     // Bodies: oversize and unknown/malformed shapes are refused before any action.
     assert_eq!(
-        send(with("Origin", &origin), &vec![b' '; 64 * 1024]).status,
+        send(with("Origin", &origin), &vec![b' '; 512 * 1024]).status,
         413
     );
     assert_eq!(

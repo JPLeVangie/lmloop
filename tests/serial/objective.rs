@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use std::fs;
 
+const MAX: usize = lmloop::serial::MAX_OBJECTIVE_BYTES;
+
 #[test]
 fn objective_is_stored_separately_exposed_and_sent_once_per_task_and_resume() {
     let s = Scratch::new("objective");
@@ -128,7 +130,7 @@ fn objective_validation_is_shared_and_refuses_before_creating_a_run() {
         );
         (code(&out), String::from_utf8_lossy(&out.stderr).to_string())
     };
-    let (c, e) = go(&"x".repeat(4097));
+    let (c, e) = go(&"x".repeat(MAX + 1));
     assert_eq!((c, e.contains("too large")), (2, true), "{e}");
     let (c, e) = go("a\u{1b}[2Jb");
     assert_eq!((c, e.contains("control characters")), (2, true), "{e}");
@@ -136,12 +138,12 @@ fn objective_validation_is_shared_and_refuses_before_creating_a_run() {
     assert!(!s.run_dir("r1").exists());
     for ok in [
         "a\tb\nc",
-        &"y".repeat(4096),
-        &format!("  {}  ", "z".repeat(4096)),
+        &"y".repeat(MAX),
+        &format!("  {}  ", "z".repeat(MAX)),
     ] {
         assert!(lmloop::serial::validate_objective(ok).is_ok(), "{ok:?}");
     }
-    assert!(lmloop::serial::validate_objective(&"x".repeat(4097)).is_err());
+    assert!(lmloop::serial::validate_objective(&"x".repeat(MAX + 1)).is_err());
     let dry = s.lmloop(
         &[
             "run",
@@ -168,7 +170,7 @@ fn manifest_and_stored_objectives_cannot_bypass_validation() {
         "   ".into(),
         " padded ".into(),
         "a\u{1b}".into(),
-        "x".repeat(4097),
+        "x".repeat(MAX + 1),
     ] {
         let mut manifest = valid.clone();
         manifest["objective"] = json!(objective);
@@ -216,11 +218,15 @@ fn stdin_objective_rejects_truncation_and_invalid_utf8() {
     };
     check(b"  build\tthis\nnow  ", 0, "build");
     check(&[0xff], 2, "valid UTF-8");
-    check("x".repeat(4097).as_bytes(), 2, "too large");
+    check("x".repeat(MAX + 1).as_bytes(), 2, "too large");
     check(
-        format!("{}payload", " ".repeat(16384)).as_bytes(),
+        format!("{}payload", " ".repeat(4 * MAX)).as_bytes(),
         2,
         "too large",
     );
-    check(format!("{}é", " ".repeat(16384)).as_bytes(), 2, "too large");
+    check(
+        format!("{}é", " ".repeat(4 * MAX)).as_bytes(),
+        2,
+        "too large",
+    );
 }

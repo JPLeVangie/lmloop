@@ -142,7 +142,6 @@ const edge = () => state.auth === "oidc";
 const posInt = (v) => (Number.isInteger(v) && v > 0 ? v : null);
 const noteMaxBytes = () => posInt(state.limits.note_max_bytes);
 const loopMaxSessions = () => posInt(state.limits.loop_max_sessions);
-const wireMaxBytes = () => posInt(state.limits.wire_max_bytes);
 const objectiveMaxBytes = () => posInt(state.launch.max) || posInt(state.limits.objective_max_bytes);
 
 function applyConfig(cfg) {
@@ -1377,8 +1376,7 @@ function normalizeOptions(raw) {
 }
 
 /** "" when the server would accept this objective, else why not. Mirrors project.rs `prepare`
- *  (trim, non-empty, UTF-8 byte cap, C0/C1 controls refused except \n and \t) plus web.rs's
- *  wire body cap, which JSON escaping (each \n is two bytes) can reach before the objective cap. */
+ *  (trim, non-empty, UTF-8 byte cap, C0/C1 controls refused except \n and \t). */
 function objectiveGap(text) {
   const t = text.trim();
   if (!t) return "an objective is required";
@@ -1390,12 +1388,6 @@ function objectiveGap(text) {
   if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(t)) return "the objective contains control characters";
   const objMax = objectiveMaxBytes();
   if (objMax && utf8(t) > objMax) return "the objective is too large";
-  const o = selectedOption();
-  const wireMax = wireMaxBytes();
-  if (wireMax && utf8(JSON.stringify({ project: o ? o.id : "", objective: t, revision: o ? o.revision : "" })) > wireMax) {
-    const cap = wireMax >= 1024 && wireMax % 1024 === 0 ? `${wireMax / 1024} KiB` : bytesLabel(wireMax);
-    return `the request would exceed the ${cap} wire limit once JSON-escaped; shorten it or use fewer line breaks`;
-  }
   return "";
 }
 

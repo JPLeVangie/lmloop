@@ -31,7 +31,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub use serial::MAX_OBJECTIVE_BYTES; // under web.rs's 8 KiB body cap, so it is ours that answers
+pub use serial::MAX_OBJECTIVE_BYTES;
 const MAX_PROJECTS: usize = 16;
 const UNUSABLE: &str = "the project template is not usable";
 const SPENT: &str = "the one-shot launch was already used";
@@ -303,7 +303,7 @@ fn ready(root: &Path, e: &Entry, p: &Policy, log: bool) -> std::result::Result<(
             Err(_) => return Err(UNCHECKED),
         }
     }
-    eligibility(p)
+    checkout_ready(p)
 }
 
 /// Whether the project's claim exists; `Err` when it cannot be trusted (malformed, foreign,
@@ -402,17 +402,6 @@ fn revision_of(e: &Entry, p: &Policy) -> String {
 
 /// The engine's own clean-baseline and fresh-watchdog checks, run early (the engine checks again
 /// at start); reasons are fixed text (no paths).
-fn eligibility(p: &Policy) -> std::result::Result<(), &'static str> {
-    checkout_ready(p)?;
-    // Probe with a maximal ASCII objective so a template whose prompt leaves no room for one is
-    // not advertised as launchable.
-    serial::with_objective(p.clone(), &"x".repeat(MAX_OBJECTIVE_BYTES))
-        .map(|_| ())
-        .map_err(|_| UNUSABLE)
-}
-
-/// Clean attached checkout and fresh watchdog file; safe to call on a policy that already
-/// carries its objective.
 fn checkout_ready(p: &Policy) -> std::result::Result<(), &'static str> {
     Repo::open(&p.repo).map(|_| ()).map_err(|e| match e.kind {
         "git_dirty" => "the checkout has uncommitted changes",

@@ -23,7 +23,8 @@ pub(super) const FINDINGS_ARG: &str = "{findings_file}";
 pub(super) const FINDINGS_FILE: &str = "findings.md";
 /// Longest item label quoted in the focus block; the full item is in the plan block anyway.
 const FOCUS_LABEL_BYTES: usize = 300;
-pub(super) const FOCUS_RESERVE: usize = FOCUS_LABEL_BYTES + 1280;
+/// The focus block, plus the two lines a refusal may quote.
+pub(super) const FOCUS_RESERVE: usize = 3 * FOCUS_LABEL_BYTES + 1400;
 /// ponytail: fixed; make it a loop setting if a real plan needs longer per item.
 pub(super) const STALL_SESSIONS: u32 = 8;
 pub const MAX_PLAN_NOTE_BYTES: usize = 2000;
@@ -253,12 +254,12 @@ pub fn plan_at(dir: &Path, version: u32) -> Result<Option<String>> {
 
 /// A split inserts steps before the current item, leaving its approved outcome in view.
 /// Compare parsed lines so whitespace alone never buys a session of progress.
-fn check_progress(
+pub(super) fn check_progress(
     old: &str,
     new: &str,
     fresh_findings: bool,
     batch: bool,
-) -> std::result::Result<(), &'static str> {
+) -> std::result::Result<(), String> {
     // Finished lines are the worker's notes: only open lines are held to the old text.
     fn split(text: &str) -> (Vec<&str>, Vec<&str>) {
         let lines = text.lines().map(str::trim_end).filter(|l| !l.is_empty());
@@ -267,7 +268,7 @@ fn check_progress(
     let (old_done, old_open) = split(old);
     let (new_done, new_open) = split(new);
     if old_open.is_empty() {
-        return Err("no_open_item");
+        return Err("no_open_item".into());
     }
     let lines = new.lines().filter(|l| !l.trim().is_empty());
     let in_order = lines.is_sorted_by_key(|l| !l.starts_with("- [x] "));
@@ -282,18 +283,39 @@ fn check_progress(
     let fresh = new_done.iter().filter(|l| !old_done.contains(l)).count();
     // A closed item must show up as a tick, or deleting it would count as finishing it.
     if !in_order || (closed > 0 && new_open.len() > kept) || closed > added.max(fresh) {
-        return Err("checklist_changed");
+        // Name the line: the next worker overwrites the refused file (lm-3c6).
+        let quote = |l: &str| l[..l.floor_char_boundary(FOCUS_LABEL_BYTES)].to_string();
+        let at = |v: &[&str]| {
+            v.iter()
+                .rev()
+                .nth(kept)
+                .map_or("nothing".into(), |l| quote(l))
+        };
+        return Err(if !in_order {
+            "checklist_changed: a ticked line comes after an open one".into()
+        } else if new_open.len() > kept {
+            format!(
+                "checklist_changed: expected the open line `{}`, found `{}`",
+                at(&old_open),
+                at(&new_open)
+            )
+        } else {
+            format!(
+                "checklist_changed: open line removed without a tick: `{}`",
+                at(&old_open)
+            )
+        });
     }
     let checked = closed > work_before_checks(old);
     // Never batch a final check.
     if closed.max(added) > 1 && (!batch || !fresh_findings || checked) {
-        return Err("batch_not_allowed");
+        return Err("batch_not_allowed".into());
     }
     if closed == 0 && added == 0 && new_open.len() == kept {
-        return Err("no_progress");
+        return Err("no_progress".into());
     }
     if checked && !fresh_findings {
-        return Err("final_findings_missing");
+        return Err("final_findings_missing".into());
     }
     Ok(())
 }
@@ -312,7 +334,8 @@ pub(super) fn ingest_plan(
         Ok(None) => Err("absent"),
         Ok(Some(b)) => plan::parse(&b),
         Err(r) => Err(r),
-    };
+    }
+    .map_err(String::from);
     let current = accepted_plan(c)?;
     let reviewed =
         c.st.policy
@@ -326,7 +349,7 @@ pub(super) fn ingest_plan(
             .is_some_and(|r| r.approved);
     let verdict = verdict.and_then(|text| {
         if reviewed && !approved && text.lines().any(|l| l.starts_with("- [x] ")) {
-            return Err("planning_items_must_be_open");
+            return Err("planning_items_must_be_open".into());
         }
         if approved
             && let Some(old) = current.as_deref()
@@ -340,7 +363,7 @@ pub(super) fn ingest_plan(
         Ok(t) => t,
         Err(reason) => {
             if let Some(ls) = c.st.loop_state.as_mut() {
-                ls.plan_rejected = Some(reason.into());
+                ls.plan_rejected = Some(reason.clone());
                 c.save()?;
             }
             c.emit(

@@ -18,9 +18,9 @@ use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use lmloop::edge::oidc::{Oidc, OidcMetadata, SessionClaims};
 use lmloop::edge::{
-    Args, Config, DeviceTokens, LAUNCH_TIMEOUT, MAX_BODY, MAX_UPSTREAM, OIDC_COOKIE,
-    REQUEST_DEADLINE, RouteKind, SESSION_COOKIE, build_with_env, derive_key, launch_reply,
-    serve_listener,
+    Args, Config, DeviceTokens, LAUNCH_TIMEOUT, MAX_BODY, MAX_OBJECTIVE_BYTES, MAX_UPSTREAM,
+    OIDC_COOKIE, REQUEST_DEADLINE, RouteKind, SESSION_COOKIE, build_with_env, derive_key,
+    launch_reply, serve_listener,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -898,7 +898,7 @@ fn test_framing_content_length_grammar_and_413() {
         400
     );
     assert_eq!(
-        h.raw(format!("{post}Content-Length: 99999\r\n\r\n").as_bytes()),
+        h.raw(format!("{post}Content-Length: 999999\r\n\r\n").as_bytes()),
         413
     );
     assert_eq!(
@@ -1838,22 +1838,17 @@ fn test_launch_body_is_exact_and_bounded() {
     }
     assert!(h.seen().is_empty());
 
-    // Escaped-heavy > 8 KiB wire -> 413 too_large mentioning 4096
-    let escaped =
-        json!({"project": "demo", "objective": "\n".repeat(4096), "revision": REV}).to_string();
-    let r = h.call_owned("POST", "/api/runs", &ph, escaped.as_bytes(), Some(HOST));
+    // Only a body no valid objective can need is refused for its size
+    let huge =
+        json!({"project": "demo", "objective": "x".repeat(MAX_BODY), "revision": REV}).to_string();
+    let r = h.call_owned("POST", "/api/runs", &ph, huge.as_bytes(), Some(HOST));
     assert_eq!(r.status, 413);
     assert_eq!(typed_kind(&r), "too_large");
-    assert!(
-        r.json()["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("4096")
-    );
 
-    // 4096-byte multibyte objective fits and is forwarded
-    let obj = "é".repeat(2048);
-    let wire = json!({"project": "demo", "objective": obj, "revision": REV}).to_string();
+    // The longest objective fits even when every character is escaped, and is forwarded
+    let wire =
+        json!({"project": "demo", "objective": "\n".repeat(MAX_OBJECTIVE_BYTES), "revision": REV})
+            .to_string();
     let r2 = h.call_owned("POST", "/api/runs", &ph, wire.as_bytes(), Some(HOST));
     assert_eq!(r2.status, 202);
 }
@@ -2664,7 +2659,7 @@ fn test_real_backend_launch_end_to_end() {
     assert_eq!(opts.status, 200);
     let opts_json = opts.json();
     assert_eq!(opts_json["enabled"], true);
-    assert_eq!(opts_json["objective_max_bytes"], 4096);
+    assert_eq!(opts_json["objective_max_bytes"], MAX_OBJECTIVE_BYTES);
     let rev = opts_json["projects"][0]["revision"]
         .as_str()
         .unwrap()

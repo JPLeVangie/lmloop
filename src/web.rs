@@ -65,7 +65,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Default for `lmloop web --port` (the Python dashboard keeps 8082).
 pub const DEFAULT_PORT: u16 = 18083;
 const MAX_INFLIGHT: usize = 32;
-pub(crate) const MAX_BODY: usize = 8 * 1024;
+/// Room for a full objective even with every character JSON-escaped.
+pub(crate) const MAX_BODY: usize = 256 * 1024;
 const DEFAULT_LOG_BYTES: usize = 16 * 1024;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -306,7 +307,6 @@ fn router(ctx: Arc<Ctx>) -> Router {
                     "limits": {
                         "note_max_bytes": crate::operator::MAX_NOTE_BYTES,
                         "loop_max_sessions": crate::serial::MAX_LOOP_SESSIONS,
-                        "wire_max_bytes": MAX_BODY,
                         "objective_max_bytes": crate::serial::MAX_OBJECTIVE_BYTES,
                     }
                 }))

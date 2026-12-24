@@ -163,7 +163,7 @@ test("refresh recovers lock and timer after a render error", async () => {
 
 /* ───── New run ───── */
 // Shape of src/project.rs `Registry::options`.
-const LIMITS = { note_max_bytes: 2000, loop_max_sessions: 32, wire_max_bytes: 8192, objective_max_bytes: 4096 };
+const LIMITS = { note_max_bytes: 2000, loop_max_sessions: 32, objective_max_bytes: 4096 };
 const BUDGET = { tasks: 1, worker_timeout_secs: 5400, worker_startup_secs: null, worker_idle_secs: null, gate_timeout_secs: 600 };
 const P = { id: "lmloop-main", label: "lmloop main", eligible: true, scopes: ["rust/web"], budget: BUDGET, revision: "r7" };
 const wrap = (...projects) => ({ enabled: true, objective_max_bytes: 4096, projects });
@@ -250,10 +250,7 @@ test("objective gap mirrors the Rust limits", async () => {
   assert.equal(t.objectiveGap("é".repeat(2048)), "", "4096 UTF-8 bytes is the limit, inclusive");
   assert.match(t.objectiveGap("é".repeat(2049)), /too large/, "counted in bytes, not characters");
   assert.match(t.objectiveGap(`${"a".repeat(4095)}${"\n"}z`), /too large/);
-  // 4000 tabs escape to ~8.05 KiB: inside the 4 KiB objective cap and the 8 KiB wire cap
-  assert.equal(t.objectiveGap(`a${"\t".repeat(4000)}a`), "");
-  // 4094 tabs are exactly 4096 objective bytes (allowed) but escape past the 8 KiB wire cap
-  assert.match(t.objectiveGap(`a${"\t".repeat(4094)}a`), /8 KiB/);
+  assert.equal(t.objectiveGap(`a${"\t".repeat(4094)}a`), "", "JSON escaping does not count against the limit");
 });
 
 const opt = () => ({ id: "lmloop-main", revision: "r7" });
@@ -735,8 +732,8 @@ test("checklist: parses markdown items, highlights first unchecked as Now while 
 });
 
 test("config limits: obeys non-default /api/config limits and does not enforce hardcoded caps", async () => {
-  // Custom limits smaller than old hardcoded defaults (note: 40, sessions: 7, wire: 256, objective: 120)
-  const custom = { note_max_bytes: 40, loop_max_sessions: 7, wire_max_bytes: 256, objective_max_bytes: 120 };
+  // Custom limits smaller than old hardcoded defaults (note: 40, sessions: 7, objective: 120)
+  const custom = { note_max_bytes: 40, loop_max_sessions: 7, objective_max_bytes: 120 };
   const { t, els } = planFixture((url, _o, respond) => (url === "/api/config" ? respond({ auth: "oidc", csrf: "c1", limits: custom }) : respond({ runs: [] })));
   await t.settle();
   assert.deepEqual({ ...t.state.limits }, custom);
@@ -757,11 +754,10 @@ test("config limits: obeys non-default /api/config limits and does not enforce h
   assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 8 } })).options.length, 0);
   assert.equal(t.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, sessions: 7 } })).options.length, 1);
 
-  // wire_max_bytes = 256 (objective <= 120 bytes but JSON wire > 256 bytes via escaped tabs)
+  // objective_max_bytes = 120
   assert.equal(t.objectiveGap("a".repeat(121)), "the objective is too large");
-  assert.match(t.objectiveGap(`a${"\t".repeat(115)}a`), /256 B wire limit/);
 
-  // Without /api/config limits, old hardcoded caps (2000, 32, 8192, 4096) are not enforced
+  // Without /api/config limits, old hardcoded caps (2000, 32, 4096) are not enforced
   const bare = load({});
   await bare.settle();
   assert.equal(bare.normalizeOptions(wrap({ ...P, budget: { ...BUDGET, tasks: 33, sessions: 33 } })).options.length, 1);

@@ -1,4 +1,4 @@
-use super::notes::{FOCUS_RESERVE, focus_block};
+use super::notes::{FOCUS_RESERVE, check_progress, focus_block};
 use super::watchdog::{WATCH_FP_BYTES, WATCH_FP_SCOPES, scoped_fingerprint};
 use super::*;
 use std::ffi::CString;
@@ -10,6 +10,22 @@ fn tmp(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
+}
+
+#[test]
+fn a_refused_checklist_names_the_line_at_fault() {
+    let old = "- [ ] build\n- [ ] Final check, keys\n";
+    let why = |new: &str| check_progress(old, new, true, false).unwrap_err();
+    let e = why("- [x] build\n- [ ] Final check of keys\n");
+    assert!(
+        e.contains("`- [ ] Final check, keys`, found `- [ ] Final check of keys`"),
+        "{e}"
+    );
+    let e = why("- [ ] Final check, keys\n");
+    assert!(e.contains("without a tick: `- [ ] build`"), "{e}");
+    let e = why("- [ ] build\n- [x] Final check, keys\n");
+    assert!(e.contains("a ticked line comes after an open one"), "{e}");
+    assert!(check_progress(old, "- [x] build\n- [ ] Final check, keys\n", true, false).is_ok());
 }
 
 #[test]

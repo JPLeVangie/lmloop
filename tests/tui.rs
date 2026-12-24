@@ -345,6 +345,10 @@ fn new_run_form_sends_nothing_by_accident() {
     // Neither a paste ending in a newline nor the key that sends, pasted, sends.
     app.handle_paste("first\r\nsecond\n\u{19}y\n");
     has(&text(&mut app, 100, 24), &["first", "second"]);
+    // Too long is refused whole, never cut short.
+    app.handle_paste(&"x".repeat(lmloop::serial::MAX_OBJECTIVE_BYTES));
+    has(&app.status, &["not pasted"]);
+    assert!(!text(&mut app, 100, 24).contains("xxx"));
     // Leaving keeps the text for next time.
     key(&mut app, KeyCode::Esc);
     keys(&mut app, "n");

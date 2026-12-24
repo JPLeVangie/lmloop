@@ -118,7 +118,7 @@ const REASONS: &[&str] = &[
 fn launch_msg(kind: &str) -> &'static str {
     match kind {
         "usage" => {
-            "The objective was not accepted: it must be non-empty text of at most 4096 bytes without control characters other than newline and tab."
+            "The objective was not accepted: it must be non-empty text of at most 80 KiB without control characters other than newline and tab."
         }
         "no_project" => "No such project.",
         "launch_disabled" => "This server has no launch registry.",
@@ -138,7 +138,7 @@ fn launch_msg(kind: &str) -> &'static str {
             "The request must be a JSON object with exactly project, objective and revision."
         }
         "too_large" => {
-            "The request is over the 8 KiB limit. An objective of up to 4096 bytes can still exceed it once JSON-escaped; shorten it."
+            "The request is over the 256 KiB limit; shorten the objective (at most 80 KiB)."
         }
         "not_found" => "Not found.",
         _ => {

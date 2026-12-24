@@ -227,13 +227,20 @@ impl App {
         }
     }
 
-    /// Paste only ever adds text: it sends nothing and presses no key.
+    /// Paste only ever adds text: it sends nothing and presses no key. All of it or none:
+    /// a silently shortened plan would be built as if it were whole.
     pub fn handle_paste(&mut self, pasted: &str) {
-        if let Mode::Edit { what, text } = &mut self.mode {
-            for c in pasted.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                type_char(what, text, c);
-            }
+        let Mode::Edit { what, text } = &mut self.mode else {
+            return;
+        };
+        let mut pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
+        pasted = pasted.replace('\t', "    ");
+        pasted.retain(|c| !c.is_control() || c == '\n');
+        let max = limit(what);
+        if text.len() + pasted.len() > max {
+            return self.fail(format!("not pasted: longer than the {max} byte limit"));
         }
+        text.push_str(&pasted);
     }
 
     fn normal_key(&mut self, k: KeyEvent) {

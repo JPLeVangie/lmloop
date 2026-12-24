@@ -3,6 +3,7 @@
 mod common;
 
 use common::{git_in, init_git, lmloop_cmd, mkdir_private, scratch_dir};
+use lmloop::serial::MAX_OBJECTIVE_BYTES;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -577,14 +578,14 @@ fn orphan_version_file_is_preserved_and_fails_plan_store() {
 }
 
 #[test]
-fn maximum_combined_prompt_stays_within_32_kib() {
+fn maximum_prompt_reaches_the_worker_whole() {
     let e = Env::new("maxprompt");
     let big = format!("- [ ] {}\n", "a".repeat(8192 - 7));
     assert_eq!(big.len(), 8192);
     e.good_act(1, &big);
     fs::write(e.0.join("fail.3"), "").unwrap();
     let probe = e.manifest_with(3, |v| {
-        v["objective"] = json!("o".repeat(4096));
+        v["objective"] = json!("o".repeat(MAX_OBJECTIVE_BYTES));
         v["tasks"][2]["prompt"] = json!(format!("src/3.txt {}", "x".repeat(20000)));
     });
     let o = e.run(&probe);
@@ -597,13 +598,9 @@ fn maximum_combined_prompt_stays_within_32_kib() {
         .unwrap_or_else(|| panic!("{err}"))
         .parse()
         .unwrap();
-    let obj_block = "\n\nObjective:\n".len() + 4096;
-    let prompt = format!(
-        "src/3.txt {}",
-        "x".repeat(max - obj_block - "src/3.txt ".len())
-    );
+    let prompt = format!("src/3.txt {}", "x".repeat(max - "src/3.txt ".len()));
     let m = e.manifest_with(3, |v| {
-        v["objective"] = json!("o".repeat(4096));
+        v["objective"] = json!("o".repeat(MAX_OBJECTIVE_BYTES));
         v["tasks"][2]["prompt"] = json!(prompt);
     });
     assert_eq!(e.run(&m).status.code(), Some(10));
@@ -618,5 +615,5 @@ fn maximum_combined_prompt_stays_within_32_kib() {
     assert!(
         p.contains(&big) && p.contains("Prior committed") && p.contains("Inspect and continue")
     );
-    assert!(p.len() <= 32 * 1024, "{}", p.len());
+    assert!(p.contains(&"o".repeat(MAX_OBJECTIVE_BYTES)));
 }
