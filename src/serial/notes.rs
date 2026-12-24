@@ -3,6 +3,7 @@
 use super::policy::{PlanReview, Policy};
 use super::{
     Ctx, Finish, PlanState, RunPhase, RunState, claim, journal, paths_overlap, read_state,
+    write_new_private,
 };
 use crate::git::Repo;
 use crate::plan;
@@ -10,7 +11,6 @@ use crate::state::{self, Error, Result, Store, io_err};
 use serde_json::json;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -368,19 +368,12 @@ pub(super) fn ingest_plan(
         return c.fail(task, "plan_store", "plan version overflow");
     };
     let path = c.dir.join(plan_name(version));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
-    if let Err(e) = written {
+    if let Err(e) = write_new_private(&path, text.as_bytes()) {
         // An orphan (or any failure) is retained evidence: never truncated, reused or removed.
         return c.fail(
             task,
             "plan_store",
-            &format!("{}: {e}; retained for inspection", path.display()),
+            &format!("{}; retained for inspection", e.message),
         );
     }
     File::open(c.dir)
@@ -472,18 +465,11 @@ pub(super) fn ingest_findings(c: &mut Ctx, task: &str) -> Result<Option<Finish>>
         return c.fail(task, "findings_store", "findings version overflow");
     };
     let path = c.dir.join(findings_name(version));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
-    if let Err(e) = written {
+    if let Err(e) = write_new_private(&path, text.as_bytes()) {
         return c.fail(
             task,
             "findings_store",
-            &format!("{}: {e}; retained for inspection", path.display()),
+            &format!("{}; retained for inspection", e.message),
         );
     }
     File::open(c.dir)

@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod runner;
 pub mod serial;
 pub mod state;
+mod strict_json;
 pub mod tui;
 pub mod web;
 pub mod worker;

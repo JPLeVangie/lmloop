@@ -25,7 +25,7 @@ and a candidate on its own branch.
 | `lmloop edge` | OIDC and device-token edge in front of `web`. Binds 127.0.0.1 only. |
 | `lmloop project new ID LABEL [--harness opencode]` | Create `~/lmloop/ID/` and register it for launch. |
 | `lmloop runner launch\|bridge\|relay` | Pinned worker launcher (bubblewrap sandbox), model bridge and in-sandbox relay. The engine calls these; you don't. |
-| `lmloop tui` (or bare `lmloop`) | Keyboard console over the same run store. |
+| `lmloop tui` (or bare `lmloop`) | Terminal console: every run in one table; open, start, approve, pause, stop or resume them. Press `?` for keys. New runs use the projects in `~/lmloop/registry.json` (or `LMLOOP_LAUNCH_REGISTRY`). |
 | `lmloop status RUN` / `resume RUN` / `plan-decision` | Inspect, resume or decide on a run from the shell. |
 | `lmloop run --manifest`, `pilot-run`, `fixture-*`, `diagnostic-gate` | Lower-level and test entry points. |
 
@@ -68,6 +68,7 @@ See [`deploy/README.md`](deploy/README.md): two user units, `lmloop-web` and
 | `src/serial/`, `src/git.rs`, `src/gate.rs`, `src/protocol.rs` | Task lifecycle, Git snapshots and commits, gate execution, worker stream parsing (Pi and OpenCode) |
 | `src/state.rs`, `src/lease.rs` | State root guards, run store, `owner.lock` |
 | `src/operator.rs`, `src/web.rs`, `src/tui.rs` | Shared operator API and its two front ends |
+| `src/worker.rs` | Starts and resumes runs that outlive either front end |
 | `src/edge/` | OIDC (PKCE, RS256) and device-token edge |
 | `src/runner/` | Launcher, bridge, relay, checkout guard, SSE progress beacon |
 | `src/project/` | Launch registry and `project new` |

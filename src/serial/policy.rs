@@ -303,8 +303,7 @@ pub(super) fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), Strin
     if pilot && p.tasks.len() > MAX_PILOT_TASKS {
         return Err(format!("a run has 1-{MAX_PILOT_TASKS} tasks"));
     }
-    if p.worker.argv.get(1).map(String::as_str) == Some("runner")
-        && p.worker.argv.get(2).map(String::as_str) == Some("launch")
+    if is_runner_launch(&p.worker.argv)
         && p.worker
             .argv
             .iter()
@@ -459,4 +458,9 @@ fn parse(text: &str, pilot: bool) -> std::result::Result<Policy, String> {
     let policy: Policy = serde_json::from_str(text).map_err(|e| format!("manifest: {e}"))?;
     validate(&policy, pilot)?;
     Ok(policy)
+}
+
+/// Whether a worker argv is `lmloop runner launch ...`.
+pub(super) fn is_runner_launch(argv: &[String]) -> bool {
+    argv.len() > 2 && argv[1] == "runner" && argv[2] == "launch"
 }

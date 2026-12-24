@@ -99,8 +99,8 @@ approval is offered for objective loops. Legacy executor decisions are unchanged
   are an infrastructure precondition. The gate is trusted policy that tests the
   exact candidate tree.
 - **Status.** One engine reports the objective, actual state, committed
-  evidence, why a run is blocked and which controls are available. CLI and
-  browser use the same rules. Full TUI parity is deferred (`lm-1x4.1`).
+  evidence, why a run is blocked and which controls are available. The CLI,
+  the terminal console and the browser use the same rules.
 
 ### Acceptance scenarios
 

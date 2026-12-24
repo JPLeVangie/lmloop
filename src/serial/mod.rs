@@ -66,7 +66,7 @@ use notes::{
 };
 use policy::{
     HANDOFF_HEADER, LOOP_RECEIPT_HEADER, MAX_HANDOFF_BYTES, MAX_OBSERVED_SESSION_IDS,
-    MAX_TIMEOUT_SECS, RETRY_NOTE, objective_block, validate,
+    MAX_TIMEOUT_SECS, RETRY_NOTE, is_runner_launch, objective_block, validate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1123,8 +1123,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         }
     }
     if let Some(window) = policy.loop_.as_ref().and_then(|l| l.context_window)
-        && argv.get(1).map(String::as_str) == Some("runner")
-        && argv.get(2).map(String::as_str) == Some("launch")
+        && is_runner_launch(&argv)
     {
         argv.push("--context-window".into());
         argv.push(window.to_string());
@@ -1683,9 +1682,7 @@ const RUNNER_SNAPSHOT: &str = "runner.json";
 /// breaks the resume of, a run already started (lm-dqa). Other workers are left as they are.
 fn snapshot_runner_config(dir: &Path, policy: &mut Policy) -> Result<()> {
     let argv = &mut policy.worker.argv;
-    if argv.get(1).map(String::as_str) != Some("runner")
-        || argv.get(2).map(String::as_str) != Some("launch")
-    {
+    if !is_runner_launch(argv) {
         return Ok(());
     }
     let Some(i) = argv.iter().position(|a| a == "--config") else {
@@ -1700,12 +1697,13 @@ fn snapshot_runner_config(dir: &Path, policy: &mut Policy) -> Result<()> {
         .and_then(|f| f.take(16 * 1024 + 1).read_to_end(&mut bytes))
         .map_err(io_err(&src))?;
     let dst = dir.join(RUNNER_SNAPSHOT);
-    write_runner_snapshot(&dst, &bytes)?;
+    write_new_private(&dst, &bytes)?;
     argv[i + 1] = dst.to_string_lossy().into_owned();
     Ok(())
 }
 
-fn write_runner_snapshot(dst: &Path, bytes: &[u8]) -> Result<()> {
+/// Create a private file that must not exist yet, synced to disk.
+fn write_new_private(dst: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1885,24 +1883,11 @@ fn begin(
     drive(&mut c)
 }
 
-pub fn resume(store: &Store, run_id: &str) -> Result<Finish> {
-    resume_with_ready(store, run_id, || {})
-}
-
 /// Continue a paused, stopped, idle, or committing run. `on_ready` fires once ownership,
 /// checkout guard, state checks, retained-work snapshot, and journal recovery have
 /// all succeeded — right before `drive` begins executing tasks.
 pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -> Result<Finish> {
-    resume_with_idle(store, run_id, None, on_ready)
-}
-
-pub fn resume_with_idle(
-    store: &Store,
-    run_id: &str,
-    idle_secs: Option<u64>,
-    on_ready: impl FnOnce(),
-) -> Result<Finish> {
-    resume_with_options(store, run_id, idle_secs, false, on_ready)
+    resume_with_options(store, run_id, None, false, on_ready)
 }
 
 pub fn resume_with_options(
@@ -2233,7 +2218,7 @@ pub fn resume_with_options(
                     // Publish the new argv with the retry intent. Crash recovery never rereads live config.
                     let name = format!("runner-pi-{}.json", state::now_nanos());
                     let path = dir.join(&name);
-                    write_runner_snapshot(&path, &bytes)?;
+                    write_new_private(&path, &bytes)?;
                     c.st.policy.worker.argv[4] = path.to_string_lossy().into_owned();
                     retry["runner_snapshot"] = json!(name);
                     retry["harness"] = json!("pi");
