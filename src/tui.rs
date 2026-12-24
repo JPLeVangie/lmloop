@@ -440,6 +440,27 @@ impl App {
         };
     }
 
+    /// The ready bead after the one `text` holds, or the first. Typed text is never replaced.
+    fn next_bead(&self, project: &str, text: &str) -> std::result::Result<String, String> {
+        let beads = Registry::load(&self.registry)
+            .and_then(|r| r.beads(&self.root, project))
+            .map_err(|e| e.message)?;
+        let texts: Vec<&str> = beads["beads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        let at = texts.iter().position(|t| *t == text);
+        if texts.is_empty() {
+            Err("this project has no ready beads".into())
+        } else if at.is_none() && !text.trim().is_empty() {
+            Err("clear the text first to fill it from a bead".into())
+        } else {
+            Ok(texts[at.map_or(0, |i| (i + 1) % texts.len())].to_string())
+        }
+    }
+
     fn edit_key(&mut self, k: KeyEvent, mut what: For, mut text: String) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
@@ -453,6 +474,15 @@ impl App {
             KeyCode::Char('y') if ctrl => {
                 if self.send(&what, &text) {
                     return;
+                }
+            }
+            KeyCode::Char('b') if ctrl => {
+                if let For::New { projects, sel } = &what {
+                    let id = projects[*sel]["id"].as_str().unwrap_or_default();
+                    match self.next_bead(id, &text) {
+                        Ok(t) => text = t,
+                        Err(m) => self.fail(m),
+                    }
                 }
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
@@ -1068,7 +1098,10 @@ fn draw_popup(f: &mut Frame, app: &App) {
                     if p["eligible"] != true {
                         lines.push(Line::styled(get("reason"), fg(BAD)));
                     }
-                    (" New run ", "What should it achieve?")
+                    (
+                        " New run ",
+                        "What should it achieve? Ctrl-B fills in the next ready bead.",
+                    )
                 }
                 For::Decide { decision, .. } => match decision {
                     Decision::Approved => (

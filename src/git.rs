@@ -247,6 +247,25 @@ pub fn close_worktree(base_repo: &Path, worktree: &Path, branch: &str) -> Result
     Ok(Repo::open(&base.root)?.head)
 }
 
+/// Fast-forward a cloned project to its branch in `source`. A clone that is only ahead (finished
+/// runs not pulled back yet) is left as it is; a diverged one is refused.
+pub fn catch_up(repo: &Path, source: &Path) -> Result<()> {
+    let base = Repo::open(repo)?;
+    let src = source
+        .to_str()
+        .ok_or_else(|| err("source", "source path is not UTF-8"))?;
+    let args = [
+        "pull",
+        "-q",
+        "--ff-only",
+        "--no-tags",
+        "--",
+        src,
+        &base.ref_name,
+    ];
+    ok(&base.root, None, &args, None).map(|_| ())
+}
+
 fn err(kind: &'static str, message: impl Into<String>) -> Error {
     Error::new(kind, message)
 }
@@ -345,8 +364,12 @@ fn utf8(bytes: &[u8]) -> Result<String> {
     String::from_utf8(bytes.to_vec()).map_err(|_| err("git_path", "path is not valid UTF-8"))
 }
 
-/// Literal, relative, normalised, outside `.git`; never a glob or a pathspec magic.
+/// Literal, relative, normalised, outside `.git`; never a glob or a pathspec magic. `.` alone is
+/// the whole repo.
 pub fn check_scope(s: &str) -> Result<()> {
+    if s == "." {
+        return Ok(());
+    }
     let bad = s.is_empty()
         || s.starts_with('/')
         || s.ends_with('/')
@@ -383,8 +406,8 @@ fn status(cwd: &Path, index: Option<&Path>) -> Result<Vec<(u8, u8, String)>> {
         .collect()
 }
 
-/// path -> owner-executable, for regular files only; anything else is refused.
-fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, bool>) -> Result<()> {
+/// path -> Git mode, for regular files and symlinks (never followed); anything else is refused.
+fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, &'static str>) -> Result<()> {
     for entry in fs::read_dir(dir).map_err(|e| err("io", format!("{}: {e}", dir.display())))? {
         let entry = entry.map_err(|e| err("io", e.to_string()))?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| err("io", e.to_string()))?;
@@ -397,7 +420,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, bool>) -> Result<()
         if meta.is_dir() {
             walk(&entry.path(), &rel, out)?;
         } else if meta.is_file() {
-            out.insert(rel, meta.permissions().mode() & 0o100 != 0);
+            let exec = meta.permissions().mode() & 0o100 != 0;
+            out.insert(rel, if exec { "100755" } else { "100644" });
+        } else if meta.is_symlink() {
+            out.insert(rel, "120000");
         } else {
             return Err(err(
                 "export_mismatch",
@@ -579,7 +605,7 @@ impl Repo {
             }
             if !scopes
                 .iter()
-                .any(|s| p == *s || p.starts_with(&format!("{s}/")))
+                .any(|s| *s == "." || p == *s || p.starts_with(&format!("{s}/")))
             {
                 return Err(err("git_dirty", format!("change outside task scopes: {p}")));
             }
@@ -673,7 +699,9 @@ impl Repo {
         {
             let entry = utf8(entry)?;
             let (meta, path) = entry.split_once('\t').unwrap_or((&entry, ""));
-            if !(meta.starts_with("100644 ") || meta.starts_with("100755 "))
+            // A symlink the base already has may stay; a worker may not add or change one.
+            let kept_link = meta.starts_with("120000 ") && !changed.iter().any(|c| c == path);
+            if !(meta.starts_with("100644 ") || meta.starts_with("100755 ") || kept_link)
                 || !meta.ends_with(" 0")
             {
                 return Err(err(
@@ -765,7 +793,7 @@ impl Repo {
                 .split_once('\t')
                 .ok_or_else(|| err("git", "bad ls-tree output"))?;
             let f: Vec<&str> = meta.split(' ').collect();
-            want.insert(path.to_string(), (f[0] == "100755", f[2].to_string()));
+            want.insert(path.to_string(), (f[0].to_string(), f[2].to_string()));
         }
         let mut have = BTreeMap::new();
         walk(dir, "", &mut have)?;
@@ -780,14 +808,19 @@ impl Repo {
                 "export files or modes differ from the tree",
             ));
         }
-        if want.is_empty() {
-            return Ok(());
-        }
-        let paths: Vec<&str> = want.keys().map(String::as_str).collect();
-        if !raw_hashes(&self.root, dir, &paths)?
+        // Hashing follows links, so a link is compared by its target text instead.
+        let (links, files): (Vec<_>, Vec<_>) =
+            want.iter().partition(|(_, (mode, _))| mode == "120000");
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        let mut same = raw_hashes(&self.root, dir, &paths)?
             .iter()
-            .eq(want.values().map(|(_, oid)| oid))
-        {
+            .eq(files.iter().map(|(_, (_, oid))| oid));
+        for (p, (_, oid)) in links {
+            let target = fs::read_link(dir.join(p)).map_err(|e| err("io", e.to_string()))?;
+            same &= target.as_os_str().as_encoded_bytes()
+                == self.git(None, &["cat-file", "blob", oid])?;
+        }
+        if !same {
             return Err(err(
                 "export_mismatch",
                 "export content differs from the tree",

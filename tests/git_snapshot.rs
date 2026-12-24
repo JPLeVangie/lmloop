@@ -226,6 +226,33 @@ fn rejects_symlinks_and_gitlinks() {
 }
 
 #[test]
+fn a_committed_symlink_may_stay_but_not_change() {
+    let s = Scratch::new("kept-link");
+    let link = s.repo().join("src/link");
+    symlink("a.txt", &link).unwrap();
+    s.git(&["add", "-A"]);
+    s.git(&["commit", "-qm", "link"]);
+    let repo = s.open();
+
+    s.write("src/a.txt", "edited\n");
+    let snap = repo.capture(&["src"], &s.scratch()).unwrap();
+    assert_eq!(snap.changed, ["src/a.txt"]);
+    repo.verify_snapshot_export(&snap).unwrap();
+    // A gate that repoints the exported link is caught.
+    let out = snap.export.join("src/link");
+    fs::remove_file(&out).unwrap();
+    symlink("/etc/passwd", &out).unwrap();
+    assert_eq!(kind(repo.verify_snapshot_export(&snap)), "export_mismatch");
+
+    fs::remove_file(&link).unwrap();
+    symlink("/etc/passwd", &link).unwrap();
+    assert_eq!(kind(repo.capture(&["src"], &s.scratch())), "git_unsafe");
+    // Removing it is an ordinary change.
+    fs::remove_file(&link).unwrap();
+    repo.capture(&["src"], &s.scratch()).unwrap();
+}
+
+#[test]
 fn export_guards_attributes_filters_and_hidden_conversions() {
     // export-ignore would silently drop the file from the gate's view.
     let s = Scratch::new("ignore");

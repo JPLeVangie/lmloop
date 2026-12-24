@@ -30,6 +30,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub use serial::MAX_OBJECTIVE_BYTES;
 const MAX_PROJECTS: usize = 16;
@@ -50,6 +51,9 @@ struct Entry {
     id: String,
     label: String,
     manifest: PathBuf,
+    /// The repo a `project new --from` checkout was cloned from; its Beads database lives there.
+    #[serde(default)]
+    source: Option<PathBuf>,
     #[serde(default)]
     one_shot: bool,
 }
@@ -133,6 +137,35 @@ impl Registry {
         json!({ "enabled": true, "objective_max_bytes": MAX_OBJECTIVE_BYTES, "projects": projects })
     }
 
+    /// The project's ready beads, each with the text that fills an objective. Read-only, and a
+    /// convenience only: a launch still sends just the objective.
+    pub fn beads(&self, root: &Path, project: &str) -> Result<Value> {
+        let e = self
+            .projects
+            .iter()
+            .find(|e| e.id == project)
+            .ok_or_else(|| Error::new("no_project", "no such project"))?;
+        let dir = match &e.source {
+            Some(s) => s.clone(),
+            None => template(root, e)?.repo,
+        };
+        if !dir.join(".beads").is_dir() {
+            return Ok(json!({ "beads": [] }));
+        }
+        let found = Command::new("timeout")
+            .args(["10", "bd", "--readonly", "ready", "--limit", "0", "--json"])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<Vec<Value>>(&o.stdout).ok())
+            .ok_or_else(|| Error::new("ineligible", "the project's beads could not be read"))?;
+        let beads: Vec<Value> = found.iter().map(bead).collect();
+        Ok(json!({ "beads": beads }))
+    }
+
     /// The policy to launch: the template as it reads now, only if its revision is the reviewed
     /// one and the checkout is eligible, with the objective appended to its single task prompt,
     /// and the `Shot` to take under the engine's checkout guard (see `Shot::claim`).
@@ -165,6 +198,16 @@ impl Registry {
             ));
         }
         ready(root, e, &policy, true).map_err(|r| Error::new("ineligible", r))?;
+        if let Some(src) = &e.source {
+            crate::git::catch_up(&policy.repo, src).map_err(|x| {
+                eprintln!("lmloop: project {}: {}", e.id, clean(&x.message, false));
+                let (s, r) = (src.display(), policy.repo.display());
+                Error::new(
+                    "ineligible",
+                    format!("could not fast-forward from {s}; if both have new commits, run: git -C {s} pull --no-rebase {r}"),
+                )
+            })?;
+        }
         let policy = serial::with_objective(policy, &objective).map_err(|m| usage(&m))?;
         let shot = Shot {
             root: root.to_path_buf(),
@@ -173,6 +216,29 @@ impl Registry {
         };
         Ok((policy, shot))
     }
+}
+
+/// `{id, title, text}` of one `bd --json` issue; `text` holds only characters an objective may.
+fn bead(b: &Value) -> Value {
+    let get = |k: &str| {
+        let s = b[k].as_str().unwrap_or_default().trim();
+        s.chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect::<String>()
+    };
+    let (id, title) = (get("id"), get("title"));
+    let mut text = format!("Bead {id}: {title}");
+    for (head, key) in [
+        ("", "description"),
+        ("Design:\n", "design"),
+        ("Acceptance criteria:\n", "acceptance_criteria"),
+    ] {
+        let body = get(key);
+        if !body.is_empty() {
+            text.push_str(&format!("\n\n{head}{body}"));
+        }
+    }
+    json!({ "id": id, "title": title, "text": text })
 }
 
 /// The template through the TUI's pilot guards (private file, explicit root, no repo/root

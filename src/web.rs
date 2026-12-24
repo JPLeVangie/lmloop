@@ -88,7 +88,8 @@ struct Ctx {
     public_origin: Option<String>,
     auth: Option<(String, String)>,
     inflight: AtomicUsize,
-    launch: Option<Registry>,
+    /// Reread per request, so a new project needs no restart.
+    launch: Option<PathBuf>,
 }
 
 struct Slot<'a>(&'a AtomicUsize);
@@ -120,7 +121,8 @@ pub fn run(
     launch_registry: Option<&FsPath>,
 ) -> StateResult<()> {
     let auth = auth_file.map(read_auth).transpose()?;
-    let launch = launch_registry.map(Registry::load).transpose()?;
+    launch_registry.map(Registry::load).transpose()?;
+    let launch = launch_registry.map(FsPath::to_path_buf);
     if launch.is_some() && auth.is_none() {
         return Err(Error::new(
             "usage",
@@ -314,6 +316,7 @@ fn router(ctx: Arc<Ctx>) -> Router {
         )
         .route("/api/runs", get(list).post(launch))
         .route("/api/launch-options", get(launch_options))
+        .route("/api/beads/{project}", get(beads))
         .route("/api/runs/{project}/{id}", get(android_view))
         .route("/api/runs/{id}", get(view))
         .route("/api/runs/{id}/logs/{name}", get(log))
@@ -704,9 +707,18 @@ async fn resume(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes) 
 async fn launch_options(State(c): State<Arc<Ctx>>) -> Response {
     blocking(move || {
         Ok(match &c.launch {
-            Some(r) => r.options(&c.root),
+            Some(r) => Registry::load(r)?.options(&c.root),
             None => json!({ "enabled": false, "projects": [] }),
         })
+    })
+    .await
+}
+
+/// The project's ready beads, to fill an objective from.
+async fn beads(State(c): State<Arc<Ctx>>, Path(project): Path<String>) -> Response {
+    blocking(move || match &c.launch {
+        Some(r) => Registry::load(r)?.beads(&c.root, &project),
+        None => Ok(json!({ "beads": [] })),
     })
     .await
 }
@@ -734,10 +746,10 @@ async fn launch(State(c): State<Arc<Ctx>>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     accepted(move || {
-        let registry = c.launch.as_ref().expect("checked");
+        let registry = Registry::load(c.launch.as_ref().expect("checked"))?;
         let id = crate::worker::launch(
             &c.root,
-            registry,
+            &registry,
             "web",
             &b.project,
             &b.objective,

@@ -29,7 +29,7 @@ const state = {
   bar: { id: null, view: null, open: false }, // mobile current-run bar
   // New run. Filled from /api/launch-options; sending is the duplicate-submit guard and
   // locked blocks a retry whose first attempt may have created a run.
-  launch: { enabled: false, max: 0, opts: [], unavail: [], dropped: 0, status: "idle", error: null, readOnly: false, sel: null, step: "form", sending: false, locked: false, done: false, invoker: null, seq: 0 },
+  launch: { enabled: false, max: 0, opts: [], unavail: [], dropped: 0, status: "idle", error: null, readOnly: false, sel: null, beads: [], beadErr: "", step: "form", sending: false, locked: false, done: false, invoker: null, seq: 0 },
 };
 
 /* ───── small helpers ───── */
@@ -1462,6 +1462,14 @@ function renderLaunch() {
   $("ldlg-form").hidden = !loaded;
   $("ldlg-opts").hidden = !ready;
   $("ldlg-objwrap").hidden = !ready;
+  $("ldlg-beadwrap").hidden = !ready || !(L.beads.length || L.beadErr);
+  rebuild($("ldlg-bead"), JSON.stringify([L.sel, L.beads, L.beadErr]), () =>
+    [{ id: "", title: L.beadErr || `Choose from ${L.beads.length} ready` }, ...L.beads].map((b) => {
+      const o = el("option", null, b.id ? `${b.id} · ${b.title}` : b.title);
+      o.value = b.id;
+      return o;
+    }),
+  );
   $("ldlg-offwrap").hidden = !loaded || !L.unavail.length;
   if (loaded) {
     rebuild($("ldlg-optlist"), JSON.stringify(L.opts), () =>
@@ -1515,6 +1523,36 @@ function renderLaunch() {
   $("ldlg-cancel").textContent = L.locked ? "Close and check Runs" : "Cancel";
 }
 
+// The chosen project's ready beads. Only a way to fill the objective: a failure never blocks Start.
+async function loadBeads() {
+  const L = state.launch;
+  const id = L.sel;
+  Object.assign(L, { beads: [], beadErr: "" });
+  renderLaunch();
+  if (!id) return;
+  let beads = [];
+  let beadErr = "";
+  try {
+    const r = await api(`/api/beads/${enc(id)}`);
+    beads = (Array.isArray(r.beads) ? r.beads : []).filter((b) => b && [b.id, b.title, b.text].every((s) => typeof s === "string"));
+  } catch (e) {
+    beadErr = `Could not load beads: ${e.message}`;
+  }
+  if (L.sel !== id) return;
+  Object.assign(L, { beads, beadErr });
+  renderLaunch();
+}
+
+// Replaces an empty objective or another bead's text; anything typed is kept above the bead.
+function pickBead(id) {
+  const { beads } = state.launch;
+  const b = beads.find((x) => x.id === id);
+  if (!b) return;
+  const typed = $("ldlg-obj").value.trim();
+  $("ldlg-obj").value = !typed || beads.some((x) => x.text.trim() === typed) ? b.text : `${typed}\n\n${b.text}`;
+  renderLaunch();
+}
+
 async function loadLaunchOptions() {
   const L = state.launch;
   const seq = ++L.seq;
@@ -1539,7 +1577,7 @@ async function loadLaunchOptions() {
     L.status = "error";
     L.error = e;
   }
-  renderLaunch();
+  loadBeads(); // renders
   const a = document.activeElement;
   if ($("ldlg").open && L.status === "ready" && (a === $("ldlg-title") || a === $("ldlg"))) {
     (document.querySelector('#ldlg input[name="ldlg-opt"]:checked') || document.querySelector('#ldlg input[name="ldlg-opt"]') || $("ldlg-title")).focus();
@@ -1610,8 +1648,9 @@ $("new-run").addEventListener("click", (ev) => {
 });
 $("ldlg-optlist").addEventListener("change", (ev) => {
   state.launch.sel = ev.target.value;
-  renderLaunch();
+  loadBeads();
 });
+$("ldlg-bead").addEventListener("change", (ev) => pickBead(ev.target.value));
 $("ldlg-obj").addEventListener("input", renderLaunch);
 $("ldlg-primary").addEventListener("click", (ev) => {
   const L = state.launch;

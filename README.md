@@ -23,7 +23,8 @@ and a candidate on its own branch.
 |---|---|
 | `lmloop web` | Backend: JSON API and browser console. Binds 127.0.0.1 only. |
 | `lmloop edge` | OIDC and device-token edge in front of `web`. Binds 127.0.0.1 only. |
-| `lmloop project new ID LABEL [--harness opencode]` | Create `~/lmloop/ID/` and register it for launch. |
+| `lmloop project new ID LABEL [--harness opencode]` | Create `~/lmloop/ID/` with an empty web app and register it for launch. |
+| `lmloop project new ID LABEL --from REPO --gate CMD` | Register an existing Git repo. Runs work on a clone; `CMD` must pass before each commit. |
 | `lmloop runner launch\|bridge\|relay` | Pinned worker launcher (bubblewrap sandbox), model bridge and in-sandbox relay. The engine calls these; you don't. |
 | `lmloop tui` (or bare `lmloop`) | Terminal console: every run in one table; open, start, approve, pause, stop or resume them. Press `?` for keys. New runs use the projects in `~/lmloop/registry.json` (or `LMLOOP_LAUNCH_REGISTRY`). |
 | `lmloop status RUN` / `resume RUN` / `plan-decision` | Inspect, resume or decide on a run from the shell. |

@@ -536,3 +536,47 @@ fn a_launch_on_a_checkout_held_by_another_process_is_busy_and_publishes_nothing(
     let r = post(a, "/api/runs", body);
     assert_eq!(r.status, 202, "{}", r.body);
 }
+
+#[test]
+fn ready_beads_fill_an_objective_and_new_projects_need_no_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new("beads");
+    let (registry, _) = s.registry("ok|src/one.txt|x");
+    let bd = s.0.join("bin/bd");
+    fs::write(
+        &bd,
+        r#"#!/bin/sh
+[ "$*" = "--readonly ready --limit 0 --json" ] || exit 9
+[ ! -e broken ] || exit 1
+printf '%s' '[{"id":"x-1","title":"Fix it","description":"Why\u0007","acceptance_criteria":"Works","notes":"n"}]'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bd, fs::Permissions::from_mode(0o700)).unwrap();
+    let srv = s.serve_launch(&registry);
+    let a = srv.addr.as_str();
+    assert_eq!(get(a, "/api/beads/demo").json(), json!({ "beads": [] }));
+    assert_eq!(get(a, "/api/beads/nope").status, 404);
+
+    // A cloned project reads the repo it came from; registered while the server runs.
+    let src = s.0.join("source");
+    fs::create_dir_all(src.join(".beads")).unwrap();
+    let mut v: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let mut e = v["projects"][0].clone();
+    e["id"] = json!("cloned");
+    e["source"] = json!(src);
+    v["projects"].as_array_mut().unwrap().push(e);
+    s.private(&registry, &v);
+    assert_eq!(
+        get(a, "/api/beads/cloned").json()["beads"],
+        json!([{ "id": "x-1", "title": "Fix it",
+                 "text": "Bead x-1: Fix it\n\nWhy\n\nAcceptance criteria:\nWorks" }])
+    );
+    fs::write(src.join("broken"), "").unwrap();
+    let r = get(a, "/api/beads/cloned");
+    assert!(
+        r.status >= 400 && r.body.contains("could not be read"),
+        "{}",
+        r.body
+    );
+}

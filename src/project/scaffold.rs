@@ -3,6 +3,8 @@
 //!   ROOT/ID/site           the project's Git repo; finished runs land on main
 //!   ROOT/ID/worktrees/RUN  one worktree per run, removed when the run lands
 //!   ROOT/ID/{cfg,pin,project,plans,prog}  manifest+runner, gate, sandbox policy, run notes
+//! With `--from REPO`, site is a clone of that repo's committed branch: the original is never
+//! written, and its remotes stay behind (the checkout guard refuses them).
 //! Host tool paths come from `~/.config/lmloop/runner.conf` (KEY=VALUE, no secrets); every
 //! digest is computed here. The worker argv names this binary exactly as invoked, so run it via
 //! the `current` symlink and a release switch needs no manifest edit.
@@ -20,11 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const GATE: &str = include_str!("../../deploy/project/gate.sh");
+const REPO_GATE: &str = include_str!("../../deploy/project/gate-repo.sh");
 const OPENCODE_POLICY: &str = include_str!("../runner/opencode_policy.json");
 const RUNNER_CONF: &str = ".config/lmloop/runner.conf";
 const PI_ROOT: &str = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
-// ponytail: one built-in profile (offline vanilla-JS PWA); add a --kind flag when a project needs another stack.
 const PROMPT: &str = "Edit only app/ in /work/site. Build a dependency-free vanilla PWA with index.html, manifest.json and sw.js. No npm, build step or CDN. Cache local client assets for offline use, never API responses. Bump the cache version when assets change. Add focused node:test cases in app/test/*.test.mjs. Run the relevant check; the gate runs the full suite.";
+
+const REPO_PROMPT: &str = "Work on the existing project in /work/site. Read AGENTS.md, CLAUDE.md or README.md first if present and follow the project's conventions. Make the smallest change that meets the goal and leave unrelated files alone. There is no network: do not add or install dependencies. Do not run bd or commit; that happens outside. Where the project has tests, add or update a focused one. Before each commit this check runs from the repository root: ";
 
 /// Added to the prompt when runner.conf sets BROWSER.
 const BROWSER_PROMPT: &str = " For browser checks, serve app/ on 127.0.0.1 with node:http and use Playwright: const { chromium } = require('/opt/browser'); chromium.launch({ executablePath: '/opt/browser/chrome/chrome-headless-shell', args: ['--no-sandbox'] }). Keep these scripts in /tmp.";
@@ -41,6 +45,12 @@ pub struct NewArgs {
     pub id: String,
     /// Label shown in the browser (1-80 printable characters)
     pub label: String,
+    /// Existing Git repo to work on: its committed branch is cloned, the original is left alone
+    #[arg(long, value_name = "REPO", requires = "gate")]
+    pub from: Option<PathBuf>,
+    /// Shell command that must pass before each commit, run offline from the repo root
+    #[arg(long, value_name = "CMD", requires = "from")]
+    pub gate: Option<String>,
     /// Projects root holding registry.json [default: ~/lmloop]
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
@@ -96,6 +106,68 @@ fn pretty(v: &Value) -> Vec<u8> {
     let mut b = serde_json::to_vec_pretty(v).expect("json");
     b.push(b'\n');
     b
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Clone the committed branch of `src` into the empty private `site`, without its remotes.
+fn clone(src: &str, site: &Path) -> Result<()> {
+    // --no-local packs the objects; a plain local clone would hardlink them.
+    git(
+        site,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--single-branch",
+            "--no-tags",
+            "--",
+            src,
+            ".",
+        ],
+    )?;
+    // `remote remove` leaves this symref dangling.
+    git(
+        site,
+        &["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"],
+    )?;
+    git(site, &["remote", "remove", "origin"])?;
+    let dot = site.join(".git");
+    fs::set_permissions(&dot, Permissions::from_mode(0o700)).map_err(io(&dot))?;
+    crate::git::Repo::open(site)?;
+    // A commit would be refused later, after a worker has already been paid for.
+    let index = Command::new("git")
+        .arg("-C")
+        .arg(site)
+        .args(["ls-files", "-s"])
+        .output()
+        .map_err(io(site))?;
+    if !index.status.success() {
+        return Err(Error::new("io", "git ls-files failed"));
+    }
+    if index
+        .stdout
+        .split(|b| *b == b'\n')
+        .any(|l| l.starts_with(b"160000 "))
+    {
+        return Err(usage(
+            "repos with submodules are not supported; nothing was registered",
+        ));
+    }
+    Ok(())
+}
+
+/// The gate must pass before any work, or every run would fail on it.
+fn baseline(gate: &Path, site: &Path) -> Result<()> {
+    let st = Command::new(gate)
+        .current_dir(site)
+        .status()
+        .map_err(io(gate))?;
+    st.success().then_some(()).ok_or_else(|| {
+        usage("the --gate command fails on the repo as committed; nothing was registered")
+    })
 }
 
 fn git(site: &Path, args: &[&str]) -> Result<()> {
@@ -171,6 +243,28 @@ pub fn run(a: NewArgs) -> Result<u8> {
         )));
     }
 
+    if a.gate
+        .as_ref()
+        .is_some_and(|g| g.trim().is_empty() || g.len() > 1000 || g.chars().any(char::is_control))
+    {
+        return Err(usage("--gate must be one line of 1-1000 characters"));
+    }
+    let source = match &a.from {
+        None => None,
+        Some(p) => {
+            let p = fs::canonicalize(p).map_err(io(p))?;
+            if !p.join(".git").exists() {
+                return Err(usage(format!("{} is not a Git repo root", p.display())));
+            }
+            git(&p, &["cat-file", "-e", "HEAD"])?;
+            Some(
+                p.into_os_string()
+                    .into_string()
+                    .map_err(|_| usage("--from path is not UTF-8"))?,
+            )
+        }
+    };
+
     let conf = read_conf(&home.join(RUNNER_CONF))?;
     let get = |k: &str| {
         conf.get(k)
@@ -188,12 +282,17 @@ pub fn run(a: NewArgs) -> Result<u8> {
         "vault_env": vault_env, "vault_profile": vault_profile,
         "sha256": { "node": sha(&node)?, "vault_env": sha(&vault_env)? },
     });
-    let mut prompt = PROMPT.to_string();
+    let mut prompt = match &a.gate {
+        Some(g) => format!("{REPO_PROMPT}{g}"),
+        None => PROMPT.to_string(),
+    };
     if let Some(b) = conf.get("BROWSER").filter(|v| !v.is_empty()) {
         let b = canon(b.into())?;
         runner["sha256"]["browser"] = json!(hash_dir_tree(&b).map_err(|e| Error::new("io", e))?);
         runner["browser"] = json!(b);
-        prompt.push_str(BROWSER_PROMPT);
+        if source.is_none() {
+            prompt.push_str(BROWSER_PROMPT);
+        }
     }
     let (harness_file, harness_body) = match a.harness {
         Harness::Pi => {
@@ -248,7 +347,6 @@ pub fn run(a: NewArgs) -> Result<u8> {
         "project",
         "worktrees",
         "site",
-        "site/app",
     ] {
         DirBuilder::new()
             .mode(0o700)
@@ -272,21 +370,42 @@ pub fn run(a: NewArgs) -> Result<u8> {
     let node_s = node
         .to_str()
         .ok_or_else(|| usage("NODE path is not UTF-8"))?;
-    write_new(&gate, GATE.replace("@NODE@", node_s).as_bytes(), 0o500)?;
+    let gate_body = match (&source, &a.gate) {
+        (Some(src), Some(cmd)) => REPO_GATE
+            .replace("@NODE@", &sh_quote(node_s))
+            .replace("@SOURCE@", &sh_quote(src))
+            .replace("@CMD@", &sh_quote(cmd)),
+        _ => GATE.replace("@NODE@", node_s),
+    };
+    write_new(&gate, gate_body.as_bytes(), 0o500)?;
     fs::set_permissions(dst.join("pin"), Permissions::from_mode(0o500)).map_err(io(&gate))?;
-    write_new(
-        &site.join("README.md"),
-        format!("# {}\n\nThe app lives in app/. Built by lmloop.\n", a.label).as_bytes(),
-        0o600,
-    )?;
-    write_new(
-        &site.join("app/README.md"),
-        b"Empty. Build the app here.\n",
-        0o600,
-    )?;
-    git(&site, &["init", "-q", "-b", "main"])?;
-    git(&site, &["add", "-A"])?;
-    git(&site, &["commit", "-qm", "Empty baseline"])?;
+    if let Some(src) = &source {
+        if let Err(e) = clone(src, &site).and_then(|()| baseline(&gate, &site)) {
+            // Only this call's own new directory; pin/ is read-only until reopened.
+            let _ = fs::set_permissions(dst.join("pin"), Permissions::from_mode(0o700));
+            fs::remove_dir_all(&dst).map_err(io(&dst))?;
+            return Err(e);
+        }
+    } else {
+        let app = site.join("app");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&app)
+            .map_err(io(&app))?;
+        write_new(
+            &site.join("README.md"),
+            format!("# {}\n\nThe app lives in app/. Built by lmloop.\n", a.label).as_bytes(),
+            0o600,
+        )?;
+        write_new(
+            &site.join("app/README.md"),
+            b"Empty. Build the app here.\n",
+            0o600,
+        )?;
+        git(&site, &["init", "-q", "-b", "main"])?;
+        git(&site, &["add", "-A"])?;
+        git(&site, &["commit", "-qm", "Empty baseline"])?;
+    }
 
     let cfg = dst.join("cfg");
     write_new(&cfg.join("runner.json"), &pretty(&runner), 0o600)?;
@@ -304,9 +423,9 @@ pub fn run(a: NewArgs) -> Result<u8> {
             "watchdog": { "progress_file": format!("{}/{{run_id}}", s(dst.join("prog"))),
                           "startup_secs": 300, "idle_secs": 600 },
         },
-        "gate": { "argv": [gate], "timeout_secs": 180 },
+        "gate": { "argv": [gate], "timeout_secs": if source.is_some() { 600 } else { 180 } },
         "plan": { "dir": dst.join("plans") },
-        "loop": { "max_sessions": 24, "batch_related": true, "prompt": prompt, "scopes": ["app"] },
+        "loop": { "max_sessions": 24, "batch_related": true, "prompt": prompt, "scopes": [if source.is_some() { "." } else { "app" }] },
     });
     if let Some(w) = a.context_window {
         manifest["loop"]["context_window"] = json!(w);
@@ -314,20 +433,26 @@ pub fn run(a: NewArgs) -> Result<u8> {
     let manifest_path = cfg.join("manifest.json");
     write_new(&manifest_path, &pretty(&manifest), 0o600)?;
 
-    reg["projects"]
-        .as_array_mut()
-        .expect("checked")
-        .push(json!({
-            "id": a.id, "label": a.label, "manifest": manifest_path,
-        }));
+    let mut entry = json!({ "id": a.id, "label": a.label, "manifest": manifest_path });
+    if let Some(src) = &source {
+        entry["source"] = json!(src);
+    }
+    reg["projects"].as_array_mut().expect("checked").push(entry);
     let tmp = root.join(".registry.json.tmp");
     let _ = fs::remove_file(&tmp);
     write_new(&tmp, &pretty(&reg), 0o600)?;
     fs::rename(&tmp, &reg_path).map_err(io(&reg_path))?;
     println!(
-        "created {}; registered in {} (restart lmloop web)",
+        "created {}; registered in {}",
         dst.display(),
         reg_path.display()
     );
+    if let Some(src) = &source {
+        println!(
+            "finished runs land in the clone; fetch them with: git -C {} pull --no-rebase {}",
+            sh_quote(src),
+            site.display()
+        );
+    }
     Ok(0)
 }

@@ -24,9 +24,8 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-#[test]
-fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
-    let home = scratch_dir("project", "new");
+/// Stub host tools and the runner.conf that names them.
+fn configure(home: &Path) {
     let bin = home.join("bin");
     mkdir_private(&bin.join("pi/dist/bundle"));
     mkdir_private(&home.join(".config/lmloop"));
@@ -44,6 +43,170 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
              MODEL=agent-local\nVAULT_PROFILE=apps\n"
         ),
     );
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn registers_an_existing_repo_without_touching_it() {
+    let home = scratch_dir("project", "from");
+    configure(&home);
+    let src = home.join("it's mine");
+    mkdir_private(&src.join("lib"));
+    git(&src, &["init", "-q", "-b", "trunk"]);
+    write_private(&src.join("lib/a.txt"), "ok\n");
+    git(&src, &["add", "-A"]);
+    git(&src, &["commit", "-qm", "one"]);
+    git(
+        &src,
+        &["remote", "add", "origin", "https://example.invalid/x.git"],
+    );
+    write_private(&src.join("dirty.txt"), "unfinished\n");
+    let before = (
+        git(&src, &["status", "--porcelain"]),
+        git(&src, &["rev-parse", "HEAD"]),
+    );
+    let root = home.join("projects");
+    let new = |id: &str, gate: &str| {
+        let (r, s) = (root.to_str().unwrap(), src.to_str().unwrap());
+        run(
+            &home,
+            &[
+                "project", "new", id, "Mine", "--root", r, "--from", s, "--gate", gate,
+            ],
+        )
+    };
+
+    // A gate that fails on the committed code registers nothing and leaves nothing behind.
+    assert_eq!(new("bad", "false").status.code(), Some(2));
+    assert!(!root.join("bad").exists() && !root.join("registry.json").exists());
+
+    // Submodules cannot be committed later, so they are refused now.
+    let link = format!("160000,{},sub", before.1.trim());
+    git(&src, &["update-index", "--add", "--cacheinfo", &link]);
+    git(&src, &["commit", "-qm", "submodule"]);
+    let out = new("bad", "true");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("submodules"));
+    assert!(!root.join("bad").exists());
+    git(&src, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // The gate sees committed files only, and what it writes stays out of the checkout.
+    let out = new(
+        "mine",
+        "grep -q 'ok' lib/a.txt && test ! -e dirty.txt && echo x > cache",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let d = root.join("mine");
+    let site = d.join("site");
+    assert_eq!(git(&site, &["status", "--porcelain"]), "");
+    assert_eq!(git(&site, &["rev-parse", "HEAD"]), before.1);
+    assert_eq!(git(&site, &["symbolic-ref", "--short", "HEAD"]), "trunk\n");
+    let after = (
+        git(&src, &["status", "--porcelain"]),
+        git(&src, &["rev-parse", "HEAD"]),
+    );
+    assert_eq!(after, before, "the original repo changed");
+    let json =
+        |p: &Path| -> serde_json::Value { serde_json::from_slice(&fs::read(p).unwrap()).unwrap() };
+    assert_eq!(json(&d.join("cfg/manifest.json"))["loop"]["scopes"][0], ".");
+    let source = &json(&root.join("registry.json"))["projects"][0]["source"];
+    assert_eq!(source.as_str(), src.to_str());
+
+    // The launcher's checkout guard accepts a run worktree of the clone.
+    let wt = d.join("worktrees/r1");
+    git(
+        &site,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lmloop/r1",
+            wt.to_str().unwrap(),
+        ],
+    );
+    fs::set_permissions(&wt, fs::Permissions::from_mode(0o700)).unwrap();
+    let prog = home.join("prog");
+    write_private(&prog, "");
+    let out = Command::new(BIN)
+        .current_dir(&wt)
+        .args(["runner", "launch", "--config"])
+        .arg(d.join("cfg/runner.json"))
+        .arg("--project-dir")
+        .arg(d.join("project"))
+        .arg("--progress-file")
+        .arg(&prog)
+        .arg("noop")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && !err.contains("guard rejected"),
+        "{err}"
+    );
+
+    git(
+        &site,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+
+    // A launch first catches the clone up with new commits in the original.
+    let state = home.join("state");
+    mkdir_private(&state);
+    let reg = lmloop::project::Registry::load(&root.join("registry.json")).unwrap();
+    let launch = || {
+        let o = reg.options(&state)["projects"][0].clone();
+        assert_eq!(o["eligible"], true, "{o}");
+        let rev = o["revision"].as_str().unwrap().to_string();
+        reg.prepare(&state, "mine", "go", &rev).map(|_| ())
+    };
+    let commit = |at: &Path, name: &str| {
+        write_private(&at.join(name), "x\n");
+        git(at, &["add", name]);
+        git(at, &["commit", "-qm", name]);
+    };
+    commit(&src, "two");
+    launch().unwrap();
+    assert_eq!(
+        git(&site, &["rev-parse", "HEAD"]),
+        git(&src, &["rev-parse", "HEAD"])
+    );
+    // Finished work not pulled back yet is fine; commits on both sides are refused, not merged.
+    commit(&site, "run");
+    launch().unwrap();
+    commit(&src, "three");
+    let ahead = git(&site, &["rev-parse", "HEAD"]);
+    let e = launch().unwrap_err();
+    assert_eq!(e.kind, "ineligible");
+    assert!(e.message.contains("pull --no-rebase"), "{}", e.message);
+    assert_eq!(git(&site, &["rev-parse", "HEAD"]), ahead);
+    // The printed command resolves it.
+    git(&src, &["pull", "-q", "--no-rebase", site.to_str().unwrap()]);
+    launch().unwrap();
+
+    fs::set_permissions(d.join("pin"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
+    let home = scratch_dir("project", "new");
+    configure(&home);
     let root = home.join("projects");
     let r = root.to_str().unwrap();
 

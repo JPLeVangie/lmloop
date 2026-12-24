@@ -1961,6 +1961,16 @@ fn test_launch_timeout_and_other_routes_closed() {
         .status,
         404
     );
+    let sh = h.session_headers();
+    for (hdrs, path, want) in [
+        (&sh, "/api/beads/", 404),
+        (&sh, "/api/beads/a/b", 404),
+        (&sh, "/api/beads/demo?x=1", 404),
+        (&vec![], "/api/beads/demo", 401),
+    ] {
+        let r = h.call_owned("GET", path, hdrs, b"", Some(HOST));
+        assert_eq!(r.status, want, "{path}");
+    }
     assert!(h.seen().is_empty());
 }
 

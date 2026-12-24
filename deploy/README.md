@@ -80,8 +80,18 @@ process. Check that no run is active first; a stopped run can be resumed.
 
 ```sh
 ~/.local/share/lmloop/current/lmloop project new ID "Label" [--harness opencode]
-systemctl --user restart lmloop-web
+~/.local/share/lmloop/current/lmloop project new ID "Label" --from REPO --gate 'npm test'
 ```
+
+The second form registers an existing repo. It clones the committed branch into
+`site/` and leaves the original alone. `--gate` is the check that must pass before
+each commit; it runs offline with `/usr`, the pinned Node and the original's
+`node_modules`, and must already pass when you register. Each launch first
+fast-forwards the clone from the original. Finished runs stay in the clone until
+you fetch them: `git -C REPO pull --no-rebase ~/lmloop/ID/site`.
+
+If the project uses Beads, New run lists its ready beads and picking one fills
+the objective. lmloop only reads them; close the bead yourself.
 
 This creates `~/lmloop/ID/` (sandbox policy, `gate.sh`, manifest and runner
 pins computed on the spot from `~/.config/lmloop/runner.conf`), an empty `site/`
@@ -154,7 +164,7 @@ process running as the same user.
 ## Launch rules
 
 - A launch goes through the edge's authenticated browser session. A direct call to the backend needs its Basic auth.
-- The registry is read at startup only; manifests are reread on review and on launch.
+- The registry and manifests are reread on review and on launch.
 - `202` means the run was published. `504` means the outcome is uncertain: check the run list. Nothing retries automatically.
 - STOP-NOW takes effect at once, except while a commit is being published.
 - A busy checkout returns `409` (`busy`) before anything is created. The lock (`lmloop-checkout.lock` in the worktree's Git directory) is advisory: it does not stop an orphaned worker or a Git writer that never takes it.

@@ -97,6 +97,14 @@ impl Scratch {
             .args(extra)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .env(
+                "PATH",
+                format!(
+                    "{}/bin:{}",
+                    self.0.display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
             .spawn()
             .unwrap();
         let mut line = String::new();
@@ -170,7 +178,7 @@ impl Scratch {
         self.private(template, &v);
     }
 
-    /// Opt project `demo` into the one-shot policy (the registry is read at startup only).
+    /// Opt project `demo` into the one-shot policy (the registry is reread per request).
     pub(crate) fn one_shot(&self, registry: &Path) {
         let mut v: Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
         v["projects"][0]["one_shot"] = json!(true);

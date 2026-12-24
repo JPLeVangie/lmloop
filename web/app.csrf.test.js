@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass, receiptLive, activityLine, collapseLines };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, loadBeads, pickBead, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass, receiptLive, activityLine, collapseLines };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -805,4 +805,32 @@ test("activity lines: human verbs, plain fallbacks, collapsed repeats", () => {
   assert.equal(c.length, 2);
   assert.equal(c[0].n, 2);
   assert.equal(c[1].n, 1);
+});
+
+test("beads: picking fills the objective, keeps typed text, and a late reply for another project is dropped", async () => {
+  const beads = [{ id: "x-1", title: "A", text: "Bead x-1: A" }, { id: "x-2", title: "B", text: "Bead x-2: B" }, { id: 3 }];
+  const { t, els } = submitFixture((url, o, respond) => respond(url.startsWith("/api/beads/") ? { beads } : {}));
+  const obj = els["ldlg-obj"];
+  await t.loadBeads();
+  assert.equal(t.state.launch.beads.length, 2, "malformed beads are dropped");
+  obj.value = "";
+  t.pickBead("x-1");
+  assert.equal(obj.value, "Bead x-1: A");
+  t.pickBead("x-2");
+  assert.equal(obj.value, "Bead x-2: B");
+  obj.value = "mine";
+  t.pickBead("x-1");
+  assert.equal(obj.value, "mine\n\nBead x-1: A");
+  const late = t.loadBeads();
+  t.state.launch.sel = "other";
+  await late;
+  assert.equal(t.state.launch.beads.length, 0);
+});
+
+test("beads: a failed load says so and never blocks Start", async () => {
+  const { t } = submitFixture((url, o, respond) => (url.startsWith("/api/beads/") ? respond({ error: { kind: "ineligible", message: "nope" } }, 409) : accepted.fetch(url, o, respond)));
+  await t.loadBeads();
+  assert.match(t.state.launch.beadErr, /nope/);
+  await t.submitLaunch();
+  assert.equal(t.mutations().length, 1);
 });

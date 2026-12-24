@@ -957,6 +957,9 @@ fn match_route(method: &Method, path: &str) -> Option<RouteKind> {
             "/api/config" | "/api/runs" => Some(RouteKind::Android),
             "/api/launch-options" => Some(RouteKind::LaunchOptions),
             _ => {
+                if let Some(id) = path.strip_prefix("/api/beads/") {
+                    return valid_run_id(id).then_some(RouteKind::Session);
+                }
                 if let Some(id) = path.strip_prefix("/api/runs/lmloop/") {
                     return valid_run_id(id).then_some(RouteKind::Android);
                 }
