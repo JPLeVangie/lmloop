@@ -4,7 +4,6 @@ use crate::gate::{self, Outcome};
 use crate::lease::{self, Claim, LeaseState};
 use crate::serial::{self, Finish};
 use crate::state::{self, Error, Phase, Snapshot, Store};
-use crate::tui::Scope;
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -54,7 +53,7 @@ struct Cli {
     /// Native state root (default: $XDG_STATE_HOME/lmloop, else ~/.local/state/lmloop)
     #[arg(long, global = true, env = "LMLOOP_STATE_ROOT", value_name = "DIR")]
     state_root: Option<PathBuf>,
-    /// No subcommand on a terminal: the console scoped to the current Git checkout.
+    /// No subcommand on a terminal: the console, as `lmloop tui`.
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -252,10 +251,7 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
             return Ok(EXIT_USAGE);
         }
         let root = state::resolve_root(cli.state_root)?;
-        let cwd = std::env::current_dir().map_err(|e| Error::new("io", e.to_string()))?;
-        let scope = crate::git::toplevel(&cwd).map_or(Scope::NoRepo, Scope::Repo);
-        crate::tui::run(&root, scope, explicit_root)
-            .map_err(|e| Error::new("io", format!("terminal: {e}")))?;
+        crate::tui::run(&root).map_err(|e| Error::new("io", format!("terminal: {e}")))?;
         return Ok(0);
     };
     match command {
@@ -278,8 +274,7 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
         Cmd::PilotRun(a) => pilot_run(cli.state_root, explicit_root, a),
         Cmd::Tui => {
             let root = state::resolve_root(cli.state_root)?;
-            crate::tui::run(&root, Scope::All, explicit_root)
-                .map_err(|e| Error::new("io", format!("terminal: {e}")))?;
+            crate::tui::run(&root).map_err(|e| Error::new("io", format!("terminal: {e}")))?;
             Ok(0)
         }
         Cmd::Web(a) => {

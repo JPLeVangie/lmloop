@@ -199,6 +199,15 @@ fn use_systemd_run() -> bool {
             .is_some_and(|d| PathBuf::from(d).join("bus").exists())
 }
 
+/// Never a terminal: a worker would write over the console that started it.
+fn stderr() -> Stdio {
+    if std::io::stderr().is_terminal() {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    }
+}
+
 /// Spawn a detached `lmloop --state-root <root> _worker <token>` process. Under a systemd user
 /// service the worker gets its own transient unit; elsewhere it detaches via `setsid` with a
 /// reaper thread.
@@ -224,7 +233,7 @@ fn spawn(root: &Path, token: &str) -> StateResult<Option<Arc<AtomicBool>>> {
             .args(["_worker", token])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(stderr())
             .status()
             .map_err(io)?;
         if !status.success() {
@@ -242,12 +251,7 @@ fn spawn(root: &Path, token: &str) -> StateResult<Option<Arc<AtomicBool>>> {
         .args(["_worker", token])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // Never onto a terminal: it would write over the console that started it.
-        .stderr(if std::io::stderr().is_terminal() {
-            Stdio::null()
-        } else {
-            Stdio::inherit()
-        });
+        .stderr(stderr());
     // SAFETY: `setsid` is async-signal-safe and places the child in a new session so stopping
     // the caller (or its process group) never terminates active workers.
     unsafe {

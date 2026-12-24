@@ -455,14 +455,6 @@ fn raw_hashes(git_cwd: &Path, base: &Path, paths: &[&str]) -> Result<Vec<String>
     Ok(hashes)
 }
 
-/// Canonical work-tree root containing `cwd`, read-only. Needs no clean or attached state; a
-/// linked worktree is its own root. `None` for no repository, a bare repo or `.git` itself.
-pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
-    let out = run(cwd, None, &["rev-parse", "--show-toplevel"], None).ok()?;
-    let root = out.status.success().then(|| text(&out.stdout))?;
-    fs::canonicalize(root).ok()
-}
-
 /// The worktree-specific Git directory of `cwd` (a linked worktree has its own), read-only.
 /// `Ok(None)` only when git says `cwd` is not in a repository; any other failure is an error,
 /// so a caller never skips exclusion because a lookup went wrong.

@@ -175,20 +175,6 @@ fn isolated_worktree_commits_on_branch_and_leaves_base_checkout_clean() {
         .unwrap();
     assert_eq!(view.branch.as_deref(), Some("pilot/wt1"));
     assert_eq!(view.tasks.len(), 2);
-    // Repo-scoped listing matches both the base checkout and the isolated worktree checkout.
-    let op = lmloop::operator::Operator::new(&s.0.join("state"));
-    assert_eq!(
-        op.list_runs_in(&fs::canonicalize(s.repo()).unwrap())
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        op.list_runs_in(&fs::canonicalize(&wt_dir).unwrap())
-            .unwrap()
-            .len(),
-        1
-    );
 
     // A failure in an isolated worktree preserves the worktree for inspection while leaving base clean.
     let fail_manifest = s.0.join("wt-fail.json");

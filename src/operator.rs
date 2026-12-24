@@ -303,17 +303,6 @@ impl Operator {
 
     /// Newest-modified runs first, at most 100. An unreadable run is listed as `invalid`.
     pub fn list_runs(&self) -> Result<Vec<RunSummary>> {
-        self.list(None)
-    }
-
-    /// As `list_runs`, but only serial runs whose canonical repo is exactly `repo` (already
-    /// canonical). Invalid and diagnostic runs name no repo, so they are left out.
-    /// shortcut: filters the newest 100 runs of the root; a dedicated pilot root is expected.
-    pub fn list_runs_in(&self, repo: &Path) -> Result<Vec<RunSummary>> {
-        self.list(Some(repo))
-    }
-
-    fn list(&self, repo: Option<&Path>) -> Result<Vec<RunSummary>> {
         let runs = self.store.base().join("runs");
         if !state::private_dir(self.store.base())? || !state::private_dir(&runs)? {
             return Ok(Vec::new());
@@ -335,23 +324,9 @@ impl Operator {
         found.truncate(MAX_RUNS);
         Ok(found
             .into_iter()
-            .filter_map(|(_, id)| match (self.inspect_run(&id), repo) {
-                (Ok((dir, ins)), None) => Some(summarize(&id, &dir, &ins)),
-                (Ok((dir, ins)), Some(r)) => match &ins.loaded {
-                    Loaded::Serial(st)
-                        if fs::canonicalize(&st.policy.repo).is_ok_and(|c| c == r)
-                            || st
-                                .worktree
-                                .as_ref()
-                                .and_then(|w| fs::canonicalize(&w.path).ok())
-                                .is_some_and(|c| c == r) =>
-                    {
-                        Some(summarize(&id, &dir, &ins))
-                    }
-                    _ => None,
-                },
-                (Err(e), None) => Some(invalid_summary(&id, &e)),
-                (Err(_), Some(_)) => None,
+            .map(|(_, id)| match self.inspect_run(&id) {
+                Ok((dir, ins)) => summarize(&id, &dir, &ins),
+                Err(e) => invalid_summary(&id, &e),
             })
             .collect())
     }
@@ -641,20 +616,9 @@ impl Operator {
         ))
     }
 
-    /// Run one pilot task to the end through the engine, as `pilot-run` does. Blocks like
-    /// `resume`: call it from a worker thread. The caller owns the guards (explicit state root,
-    /// repo overlap) and passes a policy it loaded once; nothing here rereads a manifest.
-    pub fn launch_pilot(&self, run_id: &str, policy: serial::Policy) -> Result<ResumeOutcome> {
-        let id = state::validate_run_id(run_id).map_err(|m| Error::new("usage", m))?;
-        Ok(outcome(
-            id.clone(),
-            serial::start_pilot(&self.store, &id, policy)?,
-            true,
-        ))
-    }
-
-    /// `launch_pilot` with a hook that runs under the engine's checkout guard, before the run
-    /// directory exists (see `serial::start_pilot_guarded`).
+    /// Run one pilot to the end through the engine, as `pilot-run` does; blocks like `resume`.
+    /// The caller loaded the policy once and owns its guards. The hook runs under the engine's
+    /// checkout guard, before the run directory exists (see `serial::start_pilot_guarded`).
     pub fn launch_pilot_guarded(
         &self,
         run_id: &str,
