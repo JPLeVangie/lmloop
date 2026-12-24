@@ -210,7 +210,7 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
         ),
     };
     format!(
-        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md. To split, insert smaller steps before this one. Limit tool output. {check}",
+        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md; shorten ticked ones to fit. To split, insert smaller steps before this one. Limit tool output. {check}",
         &item[..item.floor_char_boundary(FOCUS_LABEL_BYTES)]
     )
 }
@@ -254,7 +254,8 @@ fn check_progress(
     let Some(i) = old.iter().position(|(done, _)| !done) else {
         return Err("no_open_item");
     };
-    if new.len() < old.len() || new[..i] != old[..i] {
+    // Finished lines are only history: workers shorten them to fit the size limit.
+    if new.len() < old.len() || new[..i].iter().any(|(done, _)| !done) {
         return Err("checklist_changed");
     }
     let extra = new.len() - old.len();

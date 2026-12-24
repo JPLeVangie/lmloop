@@ -1056,6 +1056,29 @@ fn a_gap_found_in_the_final_check_is_fixed_then_checked_again_in_a_fresh_session
 }
 
 #[test]
+fn shortening_finished_lines_never_costs_a_passing_final_check() {
+    let e = Env::new("trim-done");
+    e.act(1, &format!("{RPLAN}echo '- [ ] journey' >> $plan\n"));
+    e.act(
+        2,
+        "echo ok > src/a.txt\necho ok > $findings\nsed -i 's/^- \\[ \\] step/- [x] step/' $plan\n",
+    );
+    // No room for the fix line, so the worker trims a finished one to fit.
+    e.act(3, "echo fixed > src/a.txt\necho ok > $findings\nprintf -- '- [x] st\\n- [x] fixed a\\n- [ ] journey\\n' > $plan\n");
+    // The clean final check retypes the list and drops a word from a finished line.
+    e.act(
+        4,
+        "echo all ok > $findings\nprintf -- '- [x] s\\n- [x] fixed\\n- [x] journey\\n' > $plan\n",
+    );
+    assert_eq!(e.review_run(6).status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert!(e.kinds("plan_rejected").is_empty());
+    assert!(e.op().view("r1").unwrap().complete);
+    assert_eq!(e.prompts(), 4);
+}
+
+#[test]
 fn reworded_rechecks_stop_the_run_until_the_operator_resumes() {
     for batch in [true, false] {
         let e = Env::new(if batch { "stall" } else { "stall-legacy" });
