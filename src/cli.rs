@@ -87,7 +87,7 @@ enum Cmd {
     Runner(RunnerArgs),
     /// Launch-registry projects.
     Project(ProjectArgs),
-    /// Internal detached runner invoked by `lmloop web` so runs survive web restarts.
+    /// Internal detached runner so a run outlives the web server or console that started it.
     #[command(hide = true, name = "_worker")]
     InternalWorker(InternalWorkerArgs),
 }
@@ -122,7 +122,7 @@ enum RunnerCmd {
 
 #[derive(Args)]
 struct InternalWorkerArgs {
-    /// Handshake token created by `lmloop web` under <state-root>/v1/handshakes/
+    /// Handshake token under <state-root>/v1/handshakes/
     token: String,
 }
 
@@ -337,7 +337,7 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
         Cmd::InternalWorker(a) => {
             let root = state::resolve_root(cli.state_root)?;
             match state::validate_run_id(&a.token) {
-                Ok(tok) => crate::web::run_worker(&root, &tok),
+                Ok(tok) => crate::worker::run(&root, &tok),
                 Err(m) => Ok(usage_error(&m)),
             }
         }

@@ -15,3 +15,4 @@ pub mod serial;
 pub mod state;
 pub mod tui;
 pub mod web;
+pub mod worker;
