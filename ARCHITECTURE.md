@@ -10,7 +10,7 @@ short goal → proposed checklist → operator approval
                        fresh session, first open item ←─────┐
                                      ↓                      │
                         predict a result and test it        │
-                        (last item: the whole journey)      │
+                        (last items: final checks)          │
                                      ↓                      │
                         gate and commit if changed          │
                                      ↓                      │
@@ -55,8 +55,8 @@ are not milestones.
 By default only the first open line can be ticked. With `loop.batch_related`,
 a session that changes code may tick several consecutive open lines after one
 passing gate, if it also updated the findings. Steps it split off count too.
-It can never tick the last line in a batch, or batch during a retry or context
-handoff. The first attempt at the last line does not get the earlier findings
+It can never tick a final check in a batch, or batch during a retry or context
+handoff. The first attempt at a final check does not get the earlier findings
 in its prompt, so it forms its own expectation.
 
 If a checklist update is refused, the next session is told why. With
@@ -79,14 +79,19 @@ A changed tree gets a gate and, only on success, a commit. On gate failure,
 keep the edits and retry the same item once if budget remains. On interruption,
 resume from a validated checkpoint. Never spend a failed attempt's tick.
 
-The last item checks the main user journey and every other requirement in the
-approved goal. A small fix adds a ticked line before it and a large gap adds
-an open step. Both leave the last item open, so a fresh session repeats the
-whole check after any code change. Prefer
-a fresh session. The last tick requires updated findings. Show the model's
-account separately from the Git receipt. Leave gaps open. If the check
-needs a fix, it goes through the same gate. A check that changes no code needs
-no empty commit or duplicate suite run.
+The plan ends with final checks: one `Final check, AREA:` line per area a user
+touches, each covering about 15 requirements at most. The last open line is
+always a final check, whatever its label. Together they cover every requirement
+in the approved goal and its specs. One check of everything does not work: a
+small model lists 60 requirements, tests some and ticks them all. The worker
+lists its area's requirements before testing, so nothing is skipped because an
+earlier step was ticked. A small fix adds a ticked line before the check and a
+large gap adds an open step. Both leave the check open, so a fresh session
+repeats that area after any code change. Areas already ticked are not repeated.
+Each tick of a final check requires updated findings. Show the model's account
+separately from the Git receipt. Leave gaps open. If the check needs a fix, it
+goes through the same gate. A check that changes no code needs no empty commit
+or duplicate suite run.
 
 A candidate needs a finished checklist and a clean tree at the last gated
 commit. A spent budget means stopped, not done. Publishing is a separate

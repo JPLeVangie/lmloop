@@ -23,7 +23,7 @@ pub(super) const FINDINGS_ARG: &str = "{findings_file}";
 pub(super) const FINDINGS_FILE: &str = "findings.md";
 /// Longest item label quoted in the focus block; the full item is in the plan block anyway.
 const FOCUS_LABEL_BYTES: usize = 300;
-pub(super) const FOCUS_RESERVE: usize = FOCUS_LABEL_BYTES + 1024;
+pub(super) const FOCUS_RESERVE: usize = FOCUS_LABEL_BYTES + 1280;
 /// ponytail: fixed; make it a loop setting if a real plan needs longer per item.
 pub(super) const STALL_SESSIONS: u32 = 8;
 pub const MAX_PLAN_NOTE_BYTES: usize = 2000;
@@ -192,7 +192,23 @@ pub fn next_item(plan: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The last open line is always a separate check, never part of a batch.
+/// Open lines before the first final check. Final checks are the lines labelled so, and always
+/// the last one; each gets its own session and fresh findings.
+fn work_before_checks(plan: &str) -> usize {
+    let open: Vec<_> = plan
+        .lines()
+        .filter_map(|l| l.strip_prefix("- [ ] "))
+        .collect();
+    open.iter()
+        .position(|l| l.trim_start().starts_with("Final check"))
+        .unwrap_or(open.len().saturating_sub(1))
+}
+
+/// Is the first open item a final check?
+pub(super) fn at_final_check(plan: &str) -> bool {
+    next_item(plan).is_some() && work_before_checks(plan) == 0
+}
+
 pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     let plan = accepted.unwrap_or_default();
     let Some(item) = next_item(plan) else {
@@ -200,10 +216,10 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     };
     // Not for the final journey: that one must really be performed.
     let equivalent = " If an item names an exact command that cannot work here, an equivalent check counts: record both in findings.md.";
-    let check = match plan.lines().filter(|l| l.starts_with("- [ ] ")).count() {
-        1 => "Last item: check the main user journey, then every other requirement in the goal and any spec it names, using real defaults. Predict independently before reading prior findings. Where the goal says every, all or fully, list the cases from the source and test each one. The goal and its spec outrank existing tests, code and notes: when a check fails, reread the exact sentence, and call the check wrong only if that sentence says so. Otherwise fix the code and any test that disagrees. Record one short expected vs observed line per requirement in findings.md. After small fixes, insert one ticked line naming them before this item; for a larger gap, insert an open step. Either way leave this item open so a fresh session repeats the whole check. Tick it only if you changed no code.".to_string(),
-        3.. if batch => format!(
-            "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the last item. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix.{equivalent}"
+    let check = match work_before_checks(plan) {
+        0 => "Final check: check every requirement this item covers, not only the main journey. If it names no area, it covers the whole goal. Before testing, rewrite findings.md as a list of every such requirement in the goal and its specs, in source order: a few words and `todo` each. Include finished items: goal and specs outrank ticks, tests, code and notes. Then go down the list through the real interface with real defaults. Choose each check so a missing or broken feature would give a different result. Replace each `todo` one at a time with the input and the value you saw, never just `pass`. When a check fails, reread the exact sentence; call the check wrong only if it says so. Otherwise fix the code and any test that disagrees. After small fixes, insert one ticked line naming them before this item; for a larger gap, insert an open step. Either way leave this item open so a fresh session repeats the whole check. Tick it only if no `todo` is left and you changed no code.".to_string(),
+        2.. if batch => format!(
+            "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the first final check. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix.{equivalent}"
         ),
         _ => format!(
             "Do only this item. Predict a result from the goal. Try to disprove it with a focused check through the real entry point or an edge case. Tick only the first verified step and stop.{equivalent}"
@@ -268,14 +284,15 @@ fn check_progress(
     if !in_order || (closed > 0 && new_open.len() > kept) || closed > added.max(fresh) {
         return Err("checklist_changed");
     }
-    // Never batch the final journey.
-    if closed.max(added) > 1 && (!batch || !fresh_findings || new_open.is_empty()) {
+    let checked = closed > work_before_checks(old);
+    // Never batch a final check.
+    if closed.max(added) > 1 && (!batch || !fresh_findings || checked) {
         return Err("batch_not_allowed");
     }
     if closed == 0 && added == 0 && new_open.len() == kept {
         return Err("no_progress");
     }
-    if new_open.is_empty() && !fresh_findings {
+    if checked && !fresh_findings {
         return Err("final_findings_missing");
     }
     Ok(())
@@ -500,7 +517,7 @@ pub(super) fn review_block(st: &RunState, planning: bool, review: Option<&PlanRe
             plan::MAX_REVIEW_BYTES
         );
         out.push_str(
-            "\nInspect only relevant entry points. Cover the whole goal in the fewest cohesive milestones, one unchecked line per observable behavior with its expected result. Keep related layers and design decisions together. Order by dependency. Do not make files, components, setup or routine gate commands separate milestones, and name results rather than exact commands. Split only when needed. Reserve the last line for a fresh check of the main user journey through real defaults, including a case that could disprove the result.",
+            "\nInspect only relevant entry points. Cover the whole goal in the fewest cohesive milestones, one unchecked line per observable behavior with its expected result. Keep related layers and design decisions together. Order by dependency. Do not make files, components, setup or routine gate commands separate milestones, and name results rather than exact commands. Split only when needed. End with the final checks, each starting `Final check, AREA:` and run in its own fresh session through real defaults. Give each area a user touches its own line, such as mouse and keyboard or data in and out, and name what it covers: at most about 15 requirements. The last one also covers the main user journey and everything no other line names. A small goal needs only that one.",
         );
         if let Some(fb) = review.and_then(|r| r.feedback.as_deref()) {
             out.push_str(&format!(

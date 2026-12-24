@@ -428,7 +428,7 @@ fn bad_findings_keep_last_good_and_no_progress_fails_then_resumes() {
     e.act(1, &format!("{PLAN}printf 'good notes' > $findings\n"));
     e.act(
         2,
-        "printf -- '- [x] step\\n' > $plan\nhead -c 5000 /dev/zero | tr '\\0' x > $findings\n",
+        "printf -- '- [x] step\\n' > $plan\nhead -c 9000 /dev/zero | tr '\\0' x > $findings\n",
     );
     e.act(
         3,
@@ -1049,11 +1049,11 @@ fn a_gap_found_in_the_final_check_is_fixed_then_checked_again_in_a_fresh_session
     assert_eq!(out.status.code(), Some(12));
     e.op().plan_decision("r1", true, 1, "").unwrap();
     e.op().resume("r1").unwrap();
-    assert!(e.prompt(2).contains("every other requirement in the goal"));
+    assert!(e.prompt(2).contains("every such requirement in the goal"));
     assert!(e.prompt(3).contains("first unchecked one): close gap"));
-    assert!(e.prompt(4).contains("every other requirement in the goal"));
-    assert!(e.prompt(4).contains("outrank existing tests"));
-    assert!(!e.prompt(3).contains("outrank existing tests"));
+    assert!(e.prompt(4).contains("every such requirement in the goal"));
+    assert!(e.prompt(4).contains("outrank ticks, tests"));
+    assert!(!e.prompt(3).contains("outrank ticks, tests"));
     assert!(e.op().view("r1").unwrap().complete);
 }
 
@@ -1138,11 +1138,11 @@ fn reviewed_plan_starts_open_and_can_split_in_place() {
     assert!(e.op().view("r1").unwrap().complete);
     assert!(e.prompt(3).contains("- [x] part"));
     // A fix made during the last check buys a fresh check, not a tick.
-    assert!(e.prompt(2).contains("Tick it only if you changed no code"));
     assert!(
-        e.prompt(3)
-            .contains("Last item: check the main user journey")
+        e.prompt(2)
+            .contains("Tick it only if no `todo` is left and you changed no code")
     );
+    assert!(e.prompt(3).contains("Final check: check every requirement"));
 }
 
 #[test]
@@ -1162,10 +1162,7 @@ fn approval_resumes_autonomous_work_and_all_checked_completes() {
     assert!(e.prompt(1).contains("Cover the whole goal"));
     assert!(!e.prompt(1).contains("use at most 1 item"));
     assert!(e.prompt(1).contains("observable behavior"));
-    assert!(
-        e.prompt(2)
-            .contains("Last item: check the main user journey")
-    );
+    assert!(e.prompt(2).contains("Final check: check every requirement"));
     assert!(e.prompt(2).contains("expected vs observed"));
     assert!(
         e.prompt(2)
@@ -1492,4 +1489,40 @@ fn loop_context_window_controls_handoff_threshold_event_window_and_resume() {
         logged[idx + 2].contains("continue the objective"),
         "expected prompt immediately after --context-window: {logged:?}"
     );
+}
+
+#[test]
+fn each_final_check_gets_its_own_session_and_fresh_findings() {
+    let e = Env::new("area-checks");
+    let tick = |n: &str| format!("sed -i 's/^- \\[ \\] {n}/- [x] {n}/' $plan\n");
+    let (keys, data) = (tick("Final check, keys"), tick("Final check, data"));
+    e.act(1, &format!("{RPLAN}printf -- '- [ ] two\\n- [ ] Final check, keys: a\\n- [ ] Final check, data: b\\n' >> $plan\n"));
+    // Work may be batched, but not together with a final check.
+    let work = tick("step") + &tick("two");
+    e.act(
+        2,
+        &format!("echo ok > src/a.txt\necho s2 > $findings\n{work}{keys}"),
+    );
+    e.act(
+        3,
+        &format!("echo ok3 > src/a.txt\necho s3 > $findings\nsed -i 's/^- .x. Final/- [ ] Final/' $plan\n{work}"),
+    );
+    e.act(4, &format!("echo s4 > $findings\n{keys}"));
+    e.act(5, &format!("echo s5 > $findings\n{data}"));
+    let m = e.manifest(12);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    v["loop"]["batch_related"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    assert!(e.prompt(2).contains("Stop before the first final check"));
+    assert!(e.prompt(4).contains("Final check: check every requirement"));
+    assert!(e.prompt(3).contains("\ns2"));
+    assert!(!e.prompt(4).contains("\ns3"), "a check forms its own view");
+    assert!(e.prompt(5).contains("Final check: check every requirement"));
+    assert_eq!(e.kinds("plan_rejected").len(), 1);
+    assert!(e.op().view("r1").unwrap().complete);
 }

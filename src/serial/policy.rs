@@ -19,10 +19,10 @@ pub(super) const MAX_HANDOFF_BYTES: usize = 4096;
 pub(super) const HANDOFF_HEADER: &str =
     "\n\nPrior committed tasks in this run (already on HEAD; do not redo them):\n";
 pub(super) const MAX_TIMEOUT_SECS: u64 = 3600;
-/// With a plan, the whole prompt may reach 34 KiB (32 KiB plus the one-item focus block and its
+/// With a plan, the whole prompt may reach 39 KiB (32 KiB plus larger findings, the one-item focus block and its
 /// planning guidance, so every template valid before them stays valid); headers, the path line, the maximum plan,
 /// and the retry suffix are reserved before the task prompt, objective and handoff are counted.
-const MAX_PLAN_PROMPT_BYTES: usize = 34 * 1024;
+const MAX_PLAN_PROMPT_BYTES: usize = 39 * 1024;
 pub(super) const RETRY_NOTE: &str = "\n\nRetry: uncommitted partial edits are preserved. Inspect and continue that work; do not reset, clean, or discard it. Verify this item even if the working checklist already shows a tick.\n";
 /// Upper bound on `loop.max_sessions`: sessions in a row without a commit.
 pub const MAX_LOOP_SESSIONS: u32 = 32;
@@ -31,7 +31,7 @@ pub const MAX_LOOP_SESSIONS: u32 = 32;
 pub const MAX_LOOP_TOTAL_SESSIONS: u32 = 1024;
 pub(super) const MAX_OBSERVED_SESSION_IDS: usize = MAX_LOOP_TOTAL_SESSIONS as usize;
 /// Objective loop: every session prompt carries task prompt + objective + plan block + findings
-/// block + trusted receipt, all capped at 32 KiB. Everything but the loop prompt and objective is
+/// block + trusted receipt, all capped at `MAX_PLAN_PROMPT_BYTES`. Everything but the loop prompt and objective is
 /// reserved here (plan, findings, paths, retry note, receipt), so with the 4 KiB objective cap the
 /// loop prompt itself may use at most `MAX_PLAN_PROMPT_BYTES - LOOP_RESERVE - objective` bytes.
 pub(super) const LOOP_RECEIPT_HEADER: &str =

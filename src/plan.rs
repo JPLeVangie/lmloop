@@ -53,9 +53,9 @@ pub fn read_in(dir: &Path, name: &str, private: bool) -> Result<Option<Vec<u8>>,
     read_in_cap(dir, name, private, MAX_PLAN_BYTES)
 }
 
-pub const MAX_FINDINGS_BYTES: usize = 4096;
+pub const MAX_FINDINGS_BYTES: usize = 8192;
 
-/// Retained loop findings: UTF-8, non-empty after trimming, at most 4 KiB raw, no controls but
+/// Retained loop findings: UTF-8, non-empty after trimming, at most 8 KiB raw, no controls but
 /// tab/newline. Returns the trimmed text; the whole file is rejected otherwise.
 pub fn parse_findings(bytes: &[u8]) -> Result<&str, &'static str> {
     if bytes.len() > MAX_FINDINGS_BYTES {

@@ -1041,15 +1041,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         Err(e) => return c.fail(id, "findings_invalid", &e.message),
     };
     let batch = !planning && notes::batching(&c.st);
-    // Let the final session form its own expectation, without injecting the
+    // Let a final check form its own expectation, without injecting the
     // implementer's verdict. Keep the notes on disk and include them on retries.
-    let final_check = batch
-        && accepted.as_deref().is_some_and(|plan| {
-            plan.lines()
-                .filter(|line| line.starts_with("- [ ] "))
-                .count()
-                == 1
-        });
+    let final_check = batch && accepted.as_deref().is_some_and(notes::at_final_check);
     let task_prompt = format!(
         "{}{}{}{}{}",
         t.prompt,

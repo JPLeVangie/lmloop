@@ -13,15 +13,15 @@ steps and holds the model to them.
    time tracker with a big round start/stop button".
 2. **The first session plans and does nothing else.** Each checklist item names
    one behaviour and the result a user should see. Split independent changes
-   before coding. Leave room for retries and a final check of the main user
-   journey with the real defaults. No code changes in this session.
+   before coding. Leave room for retries and final checks, one per area a
+   user touches, with the real defaults. No code changes in this session.
 3. **A person approves the plan.** Or sends it back with a note. This is the
    only place a human has to steer, so the plan is kept short enough to read on
    a phone.
 4. **Each later session starts at the first open item.** With
    `loop.batch_related` on, it may finish the related items that follow in the
    same session, as one gated change. Without it, a session does one item and
-   stops. The last item always gets its own fresh session.
+   stops. Each final check gets its own fresh session.
 5. **The model checks the behaviour. The gate protects the commit.** Predict
    the result from the goal and try a case that could prove it wrong. Record
    what happened. The project gate checks the exact candidate tree. A failed
