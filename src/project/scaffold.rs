@@ -403,6 +403,8 @@ pub fn run(a: NewArgs) -> Result<u8> {
             0o600,
         )?;
         git(&site, &["init", "-q", "-b", "main"])?;
+        let dot = site.join(".git");
+        fs::set_permissions(&dot, Permissions::from_mode(0o700)).map_err(io(&dot))?;
         git(&site, &["add", "-A"])?;
         git(&site, &["commit", "-qm", "Empty baseline"])?;
     }

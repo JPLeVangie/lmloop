@@ -400,3 +400,21 @@ fn scaffolds_pi_and_opencode_projects_the_launcher_accepts() {
     }
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// The launcher refuses a `.git` others can read, so an ordinary shell umask must not leak into it.
+#[test]
+fn a_blank_project_is_private_under_a_loose_umask() {
+    let home = scratch_dir("project", "umask");
+    configure(&home);
+    let root = home.join("projects");
+    let out = Command::new("sh")
+        .env("HOME", &home)
+        .args(["-c", "umask 002; exec \"$@\"", "sh", BIN])
+        .args(["project", "new", "blank", "Blank", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let mode = fs::metadata(root.join("blank/site/.git")).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o077, 0);
+}
