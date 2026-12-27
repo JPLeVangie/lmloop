@@ -218,7 +218,7 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     // Not for the final journey: that one must really be performed.
     let equivalent = " If an item names an exact command that cannot work here, an equivalent check counts: record both in findings.md.";
     let check = match work_before_checks(plan) {
-        0 => "Final check: check every requirement this item covers, not only the main journey. If it names no area, it covers the whole goal. Before testing, rewrite findings.md as a list of every such requirement in the goal and its specs, in source order: a few words and `todo` each. Include finished items: goal and specs outrank ticks, tests, code and notes. Then go down the list through the real interface with real defaults. Choose each check so a missing or broken feature would give a different result. Replace each `todo` one at a time with the input and the value you saw, never just `pass`. When a check fails, reread the exact sentence; call the check wrong only if it says so. Otherwise fix the code and any test that disagrees. After small fixes, insert one ticked line naming them before this item; for a larger gap, insert an open step. Either way leave this item open so a fresh session repeats the whole check. Tick it only if no `todo` is left and you changed no code.".to_string(),
+        0 => "Final check: check every requirement this item covers, not only the main journey. If it names no area, it covers the whole goal. Before testing, rewrite findings.md as a list of every such requirement in the goal and its specs, in source order: a few words and `todo` each. Include finished items: goal and specs outrank ticks, tests, code and notes. Then go down the list through the real interface with real defaults. Choose each check so a missing or broken feature would give a different result. Replace each `todo` one at a time with the input and the value you saw, never just `pass`. When a check fails, reread the exact sentence; call the check wrong only if it says so. Otherwise fix the code and any test that disagrees. If you changed code: after small fixes insert one ticked line naming them before this item, or for a larger gap insert an open step, and leave this item open so a fresh session repeats the whole check. If no `todo` is left and you changed no code, tick this item `- [x]` in plan.md now (leaving it open with no code changes fails the run as no_progress).".to_string(),
         2.. if batch => format!(
             "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the first final check. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix.{equivalent}"
         ),
@@ -259,6 +259,7 @@ pub(super) fn check_progress(
     new: &str,
     fresh_findings: bool,
     batch: bool,
+    no_final_on_change: bool,
 ) -> std::result::Result<(), String> {
     // Finished lines are the worker's notes: only open lines are held to the old text.
     fn split(text: &str) -> (Vec<&str>, Vec<&str>) {
@@ -307,6 +308,12 @@ pub(super) fn check_progress(
         });
     }
     let checked = closed > work_before_checks(old);
+    if checked && no_final_on_change {
+        return Err(
+            "final_check_changed_code: repeat this final check in a fresh session without code changes"
+                .into(),
+        );
+    }
     // Never batch a final check.
     if closed.max(added) > 1 && (!batch || !fresh_findings || checked) {
         return Err("batch_not_allowed".into());
@@ -342,6 +349,7 @@ pub(super) fn ingest_plan(
             .loop_
             .as_ref()
             .is_some_and(|l| l.require_plan_approval);
+    let batch_related = c.st.policy.loop_.as_ref().is_some_and(|l| l.batch_related);
     let approved =
         c.st.loop_state
             .as_ref()
@@ -355,7 +363,10 @@ pub(super) fn ingest_plan(
             && let Some(old) = current.as_deref()
             && old != text
         {
-            check_progress(old, &text, fresh_findings, batch)?;
+            // Only changed trees reach Gate. Retries and handoffs disable batching,
+            // not the project's requirement for a clean verification session.
+            let repeat = batch_related && c.st.phase == RunPhase::Gate;
+            check_progress(old, &text, fresh_findings, batch, repeat)?;
         }
         Ok(text)
     });

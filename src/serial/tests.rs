@@ -15,7 +15,7 @@ fn tmp(name: &str) -> PathBuf {
 #[test]
 fn a_refused_checklist_names_the_line_at_fault() {
     let old = "- [ ] build\n- [ ] Final check, keys\n";
-    let why = |new: &str| check_progress(old, new, true, false).unwrap_err();
+    let why = |new: &str| check_progress(old, new, true, false, false).unwrap_err();
     let e = why("- [x] build\n- [ ] Final check of keys\n");
     assert!(
         e.contains("`- [ ] Final check, keys`, found `- [ ] Final check of keys`"),
@@ -25,7 +25,10 @@ fn a_refused_checklist_names_the_line_at_fault() {
     assert!(e.contains("without a tick: `- [ ] build`"), "{e}");
     let e = why("- [ ] build\n- [x] Final check, keys\n");
     assert!(e.contains("a ticked line comes after an open one"), "{e}");
-    assert!(check_progress(old, "- [x] build\n- [ ] Final check, keys\n", true, false).is_ok());
+    let at_final = "- [x] build\n- [ ] Final check, keys\n";
+    assert!(check_progress(old, at_final, true, false, false).is_ok());
+    let fixed = "- [x] build\n- [x] fixed bug\n- [ ] Final check, keys\n";
+    assert!(check_progress(at_final, fixed, true, false, true).is_ok());
 }
 
 #[test]

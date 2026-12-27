@@ -1137,11 +1137,10 @@ fn reviewed_plan_starts_open_and_can_split_in_place() {
     e.op().resume("r1").unwrap();
     assert!(e.op().view("r1").unwrap().complete);
     assert!(e.prompt(3).contains("- [x] part"));
-    // A fix made during the last check buys a fresh check, not a tick.
-    assert!(
-        e.prompt(2)
-            .contains("Tick it only if no `todo` is left and you changed no code")
-    );
+    // A fix made during the last check buys a fresh check, not a tick; a clean check ticks it.
+    assert!(e.prompt(2).contains(
+        "If no `todo` is left and you changed no code, tick this item `- [x]` in plan.md now"
+    ));
     assert!(e.prompt(3).contains("Final check: check every requirement"));
 }
 
@@ -1525,4 +1524,91 @@ fn each_final_check_gets_its_own_session_and_fresh_findings() {
     assert!(e.prompt(5).contains("Final check: check every requirement"));
     assert_eq!(e.kinds("plan_rejected").len(), 1);
     assert!(e.op().view("r1").unwrap().complete);
+}
+
+#[test]
+fn batch_related_final_check_cannot_close_in_a_code_changing_session() {
+    let e = Env::new("final-code-change");
+    let data = "- [x] step\\n- [x] Final check, data: check data\\n- [ ] journey\\n";
+    let done = data.replace("[ ] journey", "[x] journey");
+    e.act(
+        1,
+        &format!(
+            "{RPLAN}printf -- '- [ ] Final check, data: check data\\n- [ ] journey\\n' >> $plan\n"
+        ),
+    );
+    e.act(2, "echo v1 > src/a.txt\nsed -i '1s/\\[ \\]/[x]/' $plan\n");
+    // Handoff, gate retry and ordinary sessions must all leave the check open after a fix.
+    e.act(3, &format!("echo partial > src/a.txt\n{OC_FULL}"));
+    e.act(
+        4,
+        &format!("echo fix1 > src/a.txt\necho s4 > $findings\nprintf -- '{data}' > $plan\n"),
+    );
+    e.act(
+        5,
+        &format!("echo s5 > $findings\nprintf -- '{data}' > $plan\n"),
+    );
+    for (n, value) in [(6, "FAIL"), (7, "fix2"), (8, "fix3")] {
+        e.act(
+            n,
+            &format!(
+                "echo {value} > src/a.txt\necho s{n} > $findings\nprintf -- '{done}' > $plan\n"
+            ),
+        );
+    }
+    e.act(
+        9,
+        &format!("echo s9 > $findings\nprintf -- '{done}' > $plan\n"),
+    );
+    let m = e.manifest(12);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    v["loop"]["batch_related"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(12));
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(e.prompts(), 9, "no spurious retry on valid clean ticks");
+    assert_eq!(e.kinds("context_handoff").len(), 1);
+    assert_eq!(e.kinds("task_retry").len(), 1);
+    assert_eq!(
+        st["done"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["task"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["s2", "s4", "s7", "s8"],
+        "gated commits must be preserved even when premature final-check ticks are refused"
+    );
+    let rejected = e.kinds("plan_rejected");
+    assert_eq!(
+        rejected.len(),
+        3,
+        "s4, s7, and s8 must be refused: {rejected:?}"
+    );
+    for (ev, task) in rejected.iter().zip(["s4", "s7", "s8"]) {
+        assert_eq!(ev["task"], task);
+        let reason = ev["data"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("fresh session"),
+            "refusal should explain fresh-session requirement: {reason}"
+        );
+    }
+    assert!(
+        e.prompt(5)
+            .contains("first unchecked one): Final check, data: check data")
+    );
+    assert!(e.prompt(5).contains("update was refused"));
+    assert!(e.prompt(5).contains("fresh session"));
+    assert!(e.prompt(6).contains("first unchecked one): journey"));
+    assert!(!e.prompt(6).contains("update was refused"));
+    assert!(e.prompt(8).contains("first unchecked one): journey"));
+    assert!(e.prompt(8).contains("update was refused"));
+    assert!(e.prompt(9).contains("first unchecked one): journey"));
+    assert!(e.prompt(9).contains("update was refused"));
 }
