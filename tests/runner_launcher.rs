@@ -1314,7 +1314,8 @@ fn critic_and_compare_peer_reject_invalid_configurations() {
     );
     assert_eq!(out.status.code(), Some(76));
 
-    // 7. OpenCode harness rejects both --critic-model and --compare-peer -> 76.
+    // 7. OpenCode harness rejects --critic-model / --local-only with non-local model (agent-local)
+    //    and rejects invalid --compare-peer paths, while accepting valid --compare-peer.
     let oc_cfg_path = fx.proj_dir.join("opencode.jsonc");
     write_mode(&oc_cfg_path, OPENCODE_POLICY.as_bytes(), 0o600);
     let mock_oc = fx._tmp.path().join("opencode");
@@ -1339,7 +1340,7 @@ fn critic_and_compare_peer_reject_invalid_configurations() {
     assert_eq!(out.status.code(), Some(76));
     let out = fx.launch(&fx.repo, &["--local-only"], "hi");
     assert_eq!(out.status.code(), Some(76));
-    let out = fx.launch(&fx.repo, &["--compare-peer", peer.to_str().unwrap()], "hi");
+    let out = fx.launch(&fx.repo, &["--compare-peer", rogue.to_str().unwrap()], "hi");
     assert_eq!(out.status.code(), Some(76));
 }
 
@@ -1638,4 +1639,142 @@ assert(!fs.existsSync(cfg.host_peer), 'host peer path leaked');
     );
     upstream.assert_clean();
     assert_eq!(upstream.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn opencode_local_review_and_compare_peer_enforce_ro_and_model_pin() {
+    let fx = SandboxFixture::new("lmloop-oc-critic");
+    write_mode(&fx.repo.join("marker.txt"), b"PRIMARY\n", 0o600);
+    let peer = fx.add_worktree("run2", "PEER\n");
+
+    let oc_cfg_path = fx.proj_dir.join("opencode.jsonc");
+    write_mode(&oc_cfg_path, OPENCODE_POLICY.as_bytes(), 0o600);
+
+    let mock_oc = fx._tmp.path().join("opencode");
+    let oc_script = r#"#!/bin/sh
+exec /opt/node-bin/node -e '
+const fs = require("fs");
+const assert = require("assert");
+const argv = process.argv.slice(1);
+const mi = argv.indexOf("--model");
+assert(mi >= 0, "missing --model");
+const cliModel = argv[mi + 1];
+const cfg = JSON.parse(argv[argv.length - 1]);
+assert.strictEqual(cliModel, "9router/" + cfg.want_model);
+const oc = JSON.parse(fs.readFileSync("/sbhome/.config/opencode/opencode.jsonc", "utf8"));
+assert.strictEqual(oc.model, "9router/" + cfg.want_model);
+const entry = oc.providers["9router"].models[cfg.want_model];
+assert(entry, "missing model entry in opencode.jsonc");
+assert.strictEqual(entry.limit.context, cfg.want_ctx);
+if (cfg.want_image) {
+  assert.deepStrictEqual(entry.modalities.input, ["text", "image"]);
+}
+if (cfg.expect_ro) {
+  assert.throws(() => fs.writeFileSync("/work/site/pwn", "x"), "/work/site must be read-only");
+} else {
+  fs.writeFileSync("/work/site/builder-ok.txt", "ok\n");
+}
+if (cfg.want_other) {
+  assert.strictEqual(fs.readFileSync("/work/site/marker.txt", "utf8"), cfg.want_site);
+  assert.strictEqual(fs.readFileSync("/work/other/marker.txt", "utf8"), cfg.want_other);
+  assert.throws(() => fs.writeFileSync("/work/other/pwn", "x"), "/work/other must be read-only");
+}
+console.log(JSON.stringify({ type: "step_start", sessionID: "oc-critic-1" }));
+console.log(JSON.stringify({ type: "step_finish", sessionID: "oc-critic-1", part: { reason: "stop" } }));
+' "$@"
+"#;
+    write_mode(&mock_oc, oc_script.as_bytes(), 0o700);
+
+    let cfg = json!({
+        "harness": "opencode",
+        "opencode": mock_oc,
+        "node": fx.node,
+        "upstream": "https://9router.levangie.dev/v1/chat/completions",
+        "model": "pc-llama-swap/builder-1",
+        "vault_env": fx.vault_env,
+        "vault_profile": "default",
+        "sha256": {
+            "opencode": hash_file(&mock_oc).unwrap(),
+            "node": hash_file(&fx.node).unwrap(),
+            "vault_env": hash_file(&fx.vault_env).unwrap(),
+            "opencode_config": hash_file(&oc_cfg_path).unwrap(),
+        }
+    });
+    write_mode(&fx.config_path, cfg.to_string().as_bytes(), 0o600);
+
+    // 1. Critic session: read-only /work/site, critic model pinned, context clamped to 98304.
+    let p1 = json!({
+        "want_model": "pc-llama-swap/critic-2",
+        "want_ctx": 98_304,
+        "want_image": true,
+        "expect_ro": true,
+    })
+    .to_string();
+    let o1 = fx.launch(
+        &fx.repo,
+        &[
+            "--context-window",
+            "1048576",
+            "--local-only",
+            "--critic-model",
+            "pc-llama-swap/critic-2",
+            "--critic-image",
+        ],
+        &p1,
+    );
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&o1.stderr),
+        String::from_utf8_lossy(&o1.stdout)
+    );
+
+    // 2. Compare-peer session with swap: both trees RO and swapped.
+    let p2 = json!({
+        "want_model": "pc-llama-swap/critic-2",
+        "want_ctx": 98_304,
+        "want_image": false,
+        "expect_ro": true,
+        "want_site": "PEER\n",
+        "want_other": "PRIMARY\n",
+    })
+    .to_string();
+    let o2 = fx.launch(
+        &fx.repo,
+        &[
+            "--local-only",
+            "--critic-model",
+            "pc-llama-swap/critic-2",
+            "--compare-peer",
+            peer.to_str().unwrap(),
+            "--swap-pair",
+        ],
+        &p2,
+    );
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&o2.stderr),
+        String::from_utf8_lossy(&o2.stdout)
+    );
+
+    // 3. Builder session with --local-only: /work/site writable, builder model active.
+    let p3 = json!({
+        "want_model": "pc-llama-swap/builder-1",
+        "want_ctx": 98_304,
+        "want_image": false,
+        "expect_ro": false,
+    })
+    .to_string();
+    let o3 = fx.launch(&fx.repo, &["--local-only"], &p3);
+    assert_eq!(
+        o3.status.code(),
+        Some(0),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&o3.stderr),
+        String::from_utf8_lossy(&o3.stdout)
+    );
+    assert_eq!(fs::read_to_string(fx.repo.join("builder-ok.txt")).unwrap(), "ok\n");
 }

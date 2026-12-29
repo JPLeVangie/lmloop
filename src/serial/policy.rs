@@ -362,7 +362,7 @@ pub(super) fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), Strin
                     || p.worker.argv.get(3).map(String::as_str) != Some("--config")
                     || p.worker.argv.len() < 5)
             {
-                return Err("local_review requires the pinned Pi runner".into());
+                return Err("local_review requires the pinned runner".into());
             }
             if p.objective.as_ref().is_some_and(|s| s.len() > 48 * 1024) {
                 return Err(

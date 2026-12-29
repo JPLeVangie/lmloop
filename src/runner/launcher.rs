@@ -881,6 +881,57 @@ pub fn sandbox_pi_critic_models(
     serde_json::to_vec(&val).map_err(|e| e.to_string())
 }
 
+/// Derive a sandbox OpenCode `opencode.jsonc` from the verified pinned policy bytes:
+/// sets the active model (builder `cfg.model` or explicit local critic), clamps `context`
+/// (`<= 98304` for critic sessions), sets input modalities for `--critic-image`, and keeps
+/// `output <= 16384`. Preserves all pinned permissions, provider baseURL, and agent blocks.
+/// ponytail: rewrites `providers.9router.models` to a single active entry; extend only if
+/// OpenCode ever needs multiple models visible in one sandbox session.
+pub fn sandbox_opencode_config(
+    validated: &[u8],
+    active_model: &str,
+    critic_mode: bool,
+    critic_image: bool,
+    context_window: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    if critic_mode && !is_valid_local_critic_model(active_model) {
+        return Err(
+            "critic_model must be an explicit pc-llama-swap/<safe_single_id> local model".into(),
+        );
+    }
+    if let Some(w) = context_window
+        && !crate::protocol::CONTEXT_WINDOW_RANGE.contains(&w)
+    {
+        return Err(format!(
+            "context_window must be {}-{}",
+            crate::protocol::MIN_CONTEXT_WINDOW,
+            crate::protocol::MAX_CONTEXT_WINDOW
+        ));
+    }
+    let expected: Value = serde_json::from_str(include_str!("opencode_policy.json"))
+        .map_err(|_| "invalid embedded opencode_policy.json".to_string())?;
+    let mut worker_cfg = deserialize_strict_json(validated)
+        .map_err(|_| "OpenCode config must be strict JSON".to_string())?;
+    if worker_cfg != expected {
+        return Err("OpenCode config must match the reviewed bridge-only policy".into());
+    }
+    let effective_window = match context_window {
+        Some(w) if critic_mode => w.min(crate::protocol::CONTEXT_WINDOW),
+        Some(w) => w,
+        None => crate::protocol::CONTEXT_WINDOW,
+    };
+    let mut model_entry = json!({
+        "name": active_model,
+        "limit": { "context": effective_window, "output": MAX_TOKENS }
+    });
+    if critic_image {
+        model_entry["modalities"] = json!({ "input": ["text", "image"], "output": ["text"] });
+    }
+    worker_cfg["model"] = json!(format!("9router/{active_model}"));
+    worker_cfg["providers"]["9router"]["models"] = json!({ active_model: model_entry });
+    serde_json::to_vec(&worker_cfg).map_err(|e| e.to_string())
+}
+
 fn validate_plan_dir(
     plan_file: Option<&Path>,
     findings_file: Option<&Path>,
@@ -1220,9 +1271,6 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
         } else {
             "--local-only"
         };
-        if !matches!(cfg.harness, Harness::Pi { .. }) {
-            return fail76(format!("{flag} is supported only for the Pi harness"));
-        }
         if !is_valid_local_critic_model(&cfg.model) {
             return fail76(format!(
                 "{flag} requires a pinned pc-llama-swap/<safe_single_id> builder model"
@@ -1265,20 +1313,20 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             if !ct_eq(&hash_bytes(&bytes), opencode_config_sha) {
                 return fail76("sha256 mismatch for opencode config");
             }
-            let expected: Value = serde_json::from_str(include_str!("opencode_policy.json"))
-                .map_err(|_| (76, "invalid embedded opencode_policy.json".to_string()))?;
-            let mut worker_cfg = deserialize_strict_json(&bytes)
-                .map_err(|_| (76, "OpenCode config must be strict JSON".to_string()))?;
-            if worker_cfg != expected || cfg.model != "agent-local" {
-                return fail76("OpenCode config must match the reviewed bridge-only policy");
+            if cfg.model != "agent-local" && !is_valid_local_critic_model(&cfg.model) {
+                return fail76(
+                    "OpenCode config requires model agent-local or pc-llama-swap/<safe_single_id>",
+                );
             }
-            // Preserve pinned host bytes. Apply the local limit only to the sandbox copy.
-            let effective_window = args
-                .context_window
-                .unwrap_or(crate::protocol::CONTEXT_WINDOW);
-            worker_cfg["providers"]["9router"]["models"]["agent-local"]["limit"]["context"] =
-                json!(effective_window);
-            (p, worker_cfg.to_string().into_bytes())
+            let derived = sandbox_opencode_config(
+                &bytes,
+                active_model,
+                critic_model.is_some(),
+                args.critic_image,
+                args.context_window,
+            )
+            .map_err(|e| (76, e))?;
+            (p, derived)
         }
     };
 
@@ -1294,9 +1342,6 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
     let compare_peer = match args.compare_peer.as_deref() {
         None => None,
         Some(raw_peer) => {
-            if !matches!(cfg.harness, Harness::Pi { .. }) {
-                return fail76("--compare-peer is supported only for the Pi harness");
-            }
             let peer = check_private_dir(raw_peer, "compare peer")?;
             if let Err(msg) = crate::runner::guard::check(&approved_base, &approved_wt_root, &peer)
             {
@@ -1746,7 +1791,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                     "json",
                     "--archived",
                     "--model",
-                    &format!("9router/{}", cfg.model),
+                    &format!("9router/{active_model}"),
                     "--log-level",
                     "info",
                     "--",
@@ -2147,6 +2192,54 @@ mod tests {
         assert!(sandbox_pi_critic_models(raw.as_bytes(), "agent-local", false, None).is_err());
         assert!(
             sandbox_pi_critic_models(raw.as_bytes(), "pc-llama-swap/c1", false, Some(16_384))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sandbox_opencode_config_derives_builder_and_critic_safely() {
+        let policy = include_bytes!("opencode_policy.json");
+
+        // Builder with local pc-llama-swap model preserves explicit context window.
+        let builder = sandbox_opencode_config(
+            policy,
+            "pc-llama-swap/Muse-Glimmer-1.5-30B-1M",
+            false,
+            false,
+            Some(131_072),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&builder).unwrap();
+        assert_eq!(v["model"], "9router/pc-llama-swap/Muse-Glimmer-1.5-30B-1M");
+        let models = v["providers"]["9router"]["models"].as_object().unwrap();
+        assert_eq!(models.len(), 1);
+        let m = &models["pc-llama-swap/Muse-Glimmer-1.5-30B-1M"];
+        assert_eq!(m["limit"]["context"], 131_072);
+        assert_eq!(m["limit"]["output"], 16_384);
+        assert!(m.get("modalities").is_none());
+
+        // Critic clamps context to <= 98304 and honors critic_image modalities.
+        let critic = sandbox_opencode_config(
+            policy,
+            "pc-llama-swap/Qwen4-35B-A3B",
+            true,
+            true,
+            Some(1_048_576),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&critic).unwrap();
+        assert_eq!(v["model"], "9router/pc-llama-swap/Qwen4-35B-A3B");
+        let m = &v["providers"]["9router"]["models"]["pc-llama-swap/Qwen4-35B-A3B"];
+        assert_eq!(m["limit"]["context"], 98_304);
+        assert_eq!(m["limit"]["output"], 16_384);
+        assert_eq!(m["modalities"]["input"], json!(["text", "image"]));
+
+        // Critic rejects non-local model; tampered policy is rejected.
+        assert!(sandbox_opencode_config(policy, "agent-local", true, false, None).is_err());
+        let mut bad: Value = serde_json::from_slice(policy).unwrap();
+        bad["snapshots"] = Value::Bool(true);
+        assert!(
+            sandbox_opencode_config(bad.to_string().as_bytes(), "agent-local", false, false, None)
                 .is_err()
         );
     }
