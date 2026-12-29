@@ -1,6 +1,8 @@
 # ETHOS
 
-lmloop exists so a small local model can finish long-horizon work.
+lmloop exists to turn additional inference time into better software, allowing
+small, entirely local models to accomplish work beyond their single-session
+capabilities.
 
 Small models fail at big tasks. They lose the thread, they wander, they rewrite
 what already worked, and they say "done" when it isn't. They are fine at one
@@ -32,9 +34,15 @@ steps and holds the model to them.
 
 ## Rules this implies
 
+- **100% offline on a private network is non-negotiable.** lmloop must work
+  with no frontier-model dependencies. On a single GPU, local models run
+  through sequential swaps rather than concurrent hosting.
 - **Keep related work together.** A fresh session costs the model everything it
   just learned. Plan the fewest milestones that can each be checked, and split
   one when a session shows it is too big.
+- **A green checklist alone is not enough when quality matters.** Opt-in local
+  refinement is intended to spend extra inference time on independent review,
+  repair, and blind comparison while leaving legacy runs unchanged.
 - **State lives in files the engine owns:** the accepted checklist, the
   findings notes and git. Never the model's memory, never its summary.
 - **Git is the only witness.** Claims of progress count for nothing; commits

@@ -146,6 +146,18 @@ pub fn create_worktree(
     run_id: &str,
     branch_prefix: &str,
 ) -> Result<WorktreeCreated> {
+    let base = Repo::open(base_repo)?;
+    create_worktree_at(base_repo, worktree_root, run_id, branch_prefix, &base.head)
+}
+
+/// Create a linked worktree rooted at `base_repo` checked out at `commit`.
+pub fn create_worktree_at(
+    base_repo: &Path,
+    worktree_root: &Path,
+    run_id: &str,
+    branch_prefix: &str,
+    commit: &str,
+) -> Result<WorktreeCreated> {
     let (root, branch) = precheck_worktree(base_repo, worktree_root, run_id, branch_prefix)?;
     if root != worktree_root {
         return Err(err("worktree", "worktree root changed during validation"));
@@ -167,6 +179,14 @@ pub fn create_worktree(
     }
     let (rdev, rino) = (rmeta.dev(), rmeta.ino());
     let base = Repo::open(base_repo)?;
+    let start_head = utf8(&ok(
+        &base.root,
+        None,
+        &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
+        None,
+    )?)?
+    .trim()
+    .to_string();
     let dest = root.join(run_id);
     let dest_str = dest
         .to_str()
@@ -194,7 +214,7 @@ pub fn create_worktree(
         branch.as_str(),
         "--",
         dest_str,
-        base.head.as_str(),
+        start_head.as_str(),
     ];
     if let Err(e) = ok(&base.root, None, &args, None) {
         // SAFETY: remove only the empty dir we created if git worktree add failed.
@@ -221,7 +241,7 @@ pub fn create_worktree(
         path,
         branch,
         base_ref: base.ref_name,
-        base_head: base.head,
+        base_head: start_head,
     })
 }
 

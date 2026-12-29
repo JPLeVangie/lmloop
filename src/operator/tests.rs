@@ -343,8 +343,11 @@ fn multi_task_pilot_allows_boundary_stop_while_single_task_does_not() {
             require_plan_approval: true,
             batch_related: false,
             context_window: None,
+            local_review: None,
         });
         st.loop_state = Some(serial::LoopState {
+            quality: None,
+            pair: None,
             sessions_started: 1,
             start_head: Some("a".repeat(40)),
             seen_session_ids: vec!["s1".into()],

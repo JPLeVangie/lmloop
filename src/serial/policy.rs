@@ -148,6 +148,22 @@ pub struct LoopConfig {
     /// Optional per-project context window in tokens (32768..=1048576); defaults to legacy 98304.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_review: Option<LocalReview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalReview {
+    pub reviewer: String,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub refinement_rounds: u8,
+}
+
+pub(super) fn local_route(id: &str) -> bool {
+    crate::runner::launcher::is_valid_local_critic_model(id)
 }
 
 impl LoopConfig {
@@ -316,7 +332,45 @@ pub(super) fn validate(p: &Policy, pilot: bool) -> std::result::Result<(), Strin
             "worker.argv must not pass --context-window; set loop.context_window instead".into(),
         );
     }
+    if p.worker.argv.iter().any(|a| {
+        matches!(
+            a.split('=').next(),
+            Some(
+                "--local-only"
+                    | "--critic-model"
+                    | "--critic-image"
+                    | "--compare-peer"
+                    | "--swap-pair"
+            )
+        )
+    }) {
+        return Err("review flags belong to the engine".into());
+    }
     if let Some(l) = &p.loop_ {
+        if let Some(r) = &l.local_review {
+            if !l.require_plan_approval
+                || l.batch_related
+                || p.worktree.is_none()
+                || l.max_sessions < 4
+                || r.refinement_rounds > 3
+                || !local_route(&r.reviewer)
+            {
+                return Err("local_review requires plan approval, one milestone per session, a worktree, >=4 sessions, a pc-llama-swap reviewer and 0-3 refinement rounds".into());
+            }
+            if pilot
+                && (!is_runner_launch(&p.worker.argv)
+                    || p.worker.argv.get(3).map(String::as_str) != Some("--config")
+                    || p.worker.argv.len() < 5)
+            {
+                return Err("local_review requires the pinned Pi runner".into());
+            }
+            if p.objective.as_ref().is_some_and(|s| s.len() > 48 * 1024) {
+                return Err(
+                    "local_review reserves prompt space for evidence; objective exceeds 48 KiB"
+                        .into(),
+                );
+            }
+        }
         if !p.tasks.is_empty() {
             return Err("loop and tasks are mutually exclusive".into());
         }

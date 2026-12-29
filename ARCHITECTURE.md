@@ -97,6 +97,41 @@ A candidate needs a finished checklist and a clean tree at the last gated
 commit. A spent budget means stopped, not done. Publishing is a separate
 operator decision. Keep the run branch and worktree until then.
 
+## Opt-in local refinement (target design)
+
+This section describes intended behavior for opt-in local refinement. Legacy
+runs without `loop.local_review` remain unchanged.
+
+A run opts in with `loop.local_review`:
+
+```json
+"loop": {
+  "local_review": {
+    "reviewer": "pc-llama-swap/Qwen4-35B-A3B",
+    "vision": false,
+    "refinement_rounds": 2
+  }
+}
+```
+
+- **Local routing and isolation:** Pin an explicit `pc-llama-swap` builder
+  through `9router` with no fallback. Using the same model as builder and
+  reviewer is allowed as a control. Models swap sequentially on a single GPU so
+  100% offline operation stays possible on a private network with no frontier
+  dependencies. Runs stay in their worktree with `require_plan_approval = true`
+  and `batch_related = false`.
+- **Plan and contracts:** Draft the plan and a bounded `CONTRACTS.md`, run an
+  independent critique, revise, and wait for operator approval.
+- **Build and review:** Complete one cohesive item per session as gated
+  changes. Run an isolated read-only review without prior findings, then
+  reproduce, repair, and recheck defects before integration.
+- **Refinement and blind comparison:** A green checklist alone is not enough.
+  Run up to 3 refinement rounds (`refinement_rounds`) of ranked improvement and
+  blind read-only A/B comparison. Retain both candidates; ties keep the old
+  candidate.
+- **Vision prerequisite:** Keep `vision = false` unless a real PNG capability
+  check passes first.
+
 ## Where to change it
 
 `src/serial/` drives the loop and builds prompts. `src/plan.rs` reads bounded

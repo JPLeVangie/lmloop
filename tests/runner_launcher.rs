@@ -437,14 +437,43 @@ impl SandboxFixture {
         }
     }
 
-    fn write_pi_models(&self) -> String {
+    fn add_worktree(&self, name: &str, marker: &str) -> PathBuf {
+        let base = self._tmp.path().join("base");
+        let wt = self._tmp.path().join("wt_root").join(name);
+        let wt_out = Command::new("git")
+            .args(["worktree", "add", "-q"])
+            .arg(&wt)
+            .args(["-b", name])
+            .current_dir(&base)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            wt_out.status.success(),
+            "git worktree add {name} failed: {}",
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+        fs::set_permissions(&wt, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(wt.join(".git"), fs::Permissions::from_mode(0o600)).unwrap();
+        write_mode(&wt.join("marker.txt"), marker.as_bytes(), 0o600);
+        let chmod_base = Command::new("chmod")
+            .args(["-R", "go-rwx"])
+            .arg(base.join(".git"))
+            .status()
+            .unwrap();
+        assert!(chmod_base.success());
+        wt
+    }
+
+    fn write_pi_models_for(&self, model: &str) -> String {
         let models = json!({
             "providers": {
                 "9router": {
                     "baseUrl": "http://127.0.0.1:18080/v1",
                     "api": "openai-completions",
                     "apiKey": "synthetic",
-                    "models": [{"id": "agent-local", "input": ["text"]}]
+                    "models": [{"id": model, "input": ["text"]}]
                 }
             }
         });
@@ -453,12 +482,18 @@ impl SandboxFixture {
         hash_file(&p).unwrap()
     }
 
-    fn write_pi_config(&self, upstream_url: &str, pi_bundle: &Path, pi_package_json: &Path) {
-        let pi_models_sha = self.write_pi_models();
+    fn write_pi_config_for(
+        &self,
+        upstream_url: &str,
+        model: &str,
+        pi_bundle: &Path,
+        pi_package_json: &Path,
+    ) {
+        let pi_models_sha = self.write_pi_models_for(model);
         let cfg = json!({
             "node": self.node,
             "upstream": upstream_url,
-            "model": "agent-local",
+            "model": model,
             "vault_env": self.vault_env,
             "vault_profile": "default",
             "pi_bundle": pi_bundle,
@@ -472,6 +507,10 @@ impl SandboxFixture {
             }
         });
         write_mode(&self.config_path, cfg.to_string().as_bytes(), 0o600);
+    }
+
+    fn write_pi_config(&self, upstream_url: &str, pi_bundle: &Path, pi_package_json: &Path) {
+        self.write_pi_config_for(upstream_url, "agent-local", pi_bundle, pi_package_json);
     }
 
     fn launch(&self, cwd: &Path, extra_args: &[&str], prompt: &str) -> Output {
@@ -1162,4 +1201,441 @@ fn optional_browser_is_pinned_and_read_only() {
     assert_eq!(launch(None).status.code(), Some(76), "unpinned");
     write_mode(&browser.join("cli.js"), b"2;\n", 0o644);
     assert_eq!(launch(Some(pin)).status.code(), Some(76), "tampered");
+}
+
+#[test]
+fn critic_and_compare_peer_reject_invalid_configurations() {
+    let fx = SandboxFixture::new("lmloop-critic-reject");
+    let peer = fx.add_worktree("run2", "peer\n");
+    let bundle = fx._tmp.path().join("pi_bundle");
+    mkdir_700(&bundle);
+    write_mode(&bundle.join("cli.js"), b"process.exit(0);\n", 0o644);
+    let pkg = fx._tmp.path().join("package.json");
+    write_mode(&pkg, b"{\"name\":\"mock-pi\"}\n", 0o600);
+
+    let critic_upstream = "https://9router.levangie.dev/v1/chat/completions";
+    fx.write_pi_config_for(critic_upstream, "pc-llama-swap/builder-a", &bundle, &pkg);
+
+    // 1. --critic-image without --critic-model -> 76.
+    let out = fx.launch(&fx.repo, &["--critic-image"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--critic-image requires --critic-model")
+    );
+
+    // 2. --swap-pair without --compare-peer -> 76.
+    let out = fx.launch(&fx.repo, &["--swap-pair"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--swap-pair requires --compare-peer"));
+
+    // 3. Invalid / cloud critic model IDs -> 76.
+    for bad in [
+        "agent-local",
+        "openai/gpt-5",
+        "pc-llama-swap/",
+        "pc-llama-swap/a/b",
+        "pc-llama-swap/..",
+        "pc-llama-swap/bad space",
+    ] {
+        let out = fx.launch(&fx.repo, &["--critic-model", bad], "hi");
+        assert_eq!(out.status.code(), Some(76), "bad critic model {bad}");
+    }
+
+    // 4. Non-pc-llama-swap builder model rejected with --critic-model and --local-only -> 76.
+    fx.write_pi_config_for(critic_upstream, "agent-local", &bundle, &pkg);
+    let out = fx.launch(
+        &fx.repo,
+        &["--critic-model", "pc-llama-swap/critic-1"],
+        "hi",
+    );
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pinned pc-llama-swap"));
+    let out = fx.launch(&fx.repo, &["--local-only"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pinned pc-llama-swap"));
+
+    // 5. Non-9router.levangie.dev upstream rejected with --critic-model and --local-only -> 76.
+    fx.write_pi_config_for(
+        "http://127.0.0.1:18080/v1/chat/completions",
+        "pc-llama-swap/builder-a",
+        &bundle,
+        &pkg,
+    );
+    let out = fx.launch(
+        &fx.repo,
+        &["--critic-model", "pc-llama-swap/critic-1"],
+        "hi",
+    );
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires upstream"));
+    let out = fx.launch(&fx.repo, &["--local-only"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires upstream"));
+
+    // 6. Compare peer validation: same worktree, unapproved repo, non-private dir, relative path, plan inside peer.
+    fx.write_pi_config_for(
+        "http://127.0.0.1:18080/v1/chat/completions",
+        "pc-llama-swap/builder-a",
+        &bundle,
+        &pkg,
+    );
+    let out = fx.launch(
+        &fx.repo,
+        &["--compare-peer", fx.repo.to_str().unwrap()],
+        "hi",
+    );
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("distinct non-overlapping"));
+
+    let rogue = fx._tmp.path().join("rogue");
+    init_git_repo(&rogue);
+    let out = fx.launch(&fx.repo, &["--compare-peer", rogue.to_str().unwrap()], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("compare peer checkout guard rejected"));
+
+    let out = fx.launch(&fx.repo, &["--compare-peer", "relative/path"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = fx.launch(&fx.repo, &["--compare-peer", peer.to_str().unwrap()], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let bad_plan = peer.join("plan.md");
+    let out = fx.launch(
+        &fx.repo,
+        &[
+            "--compare-peer",
+            peer.to_str().unwrap(),
+            "--plan-file",
+            bad_plan.to_str().unwrap(),
+        ],
+        "hi",
+    );
+    assert_eq!(out.status.code(), Some(76));
+
+    // 7. OpenCode harness rejects both --critic-model and --compare-peer -> 76.
+    let oc_cfg_path = fx.proj_dir.join("opencode.jsonc");
+    write_mode(&oc_cfg_path, OPENCODE_POLICY.as_bytes(), 0o600);
+    let mock_oc = fx._tmp.path().join("opencode");
+    write_mode(&mock_oc, b"#!/bin/sh\nexit 0\n", 0o700);
+    let oc_cfg = json!({
+        "harness": "opencode",
+        "opencode": mock_oc,
+        "node": fx.node,
+        "upstream": critic_upstream,
+        "model": "agent-local",
+        "vault_env": fx.vault_env,
+        "vault_profile": "default",
+        "sha256": {
+            "opencode": hash_file(&mock_oc).unwrap(),
+            "node": hash_file(&fx.node).unwrap(),
+            "vault_env": hash_file(&fx.vault_env).unwrap(),
+            "opencode_config": hash_file(&oc_cfg_path).unwrap(),
+        }
+    });
+    write_mode(&fx.config_path, oc_cfg.to_string().as_bytes(), 0o600);
+    let out = fx.launch(&fx.repo, &["--critic-model", "pc-llama-swap/c1"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    let out = fx.launch(&fx.repo, &["--local-only"], "hi");
+    assert_eq!(out.status.code(), Some(76));
+    let out = fx.launch(&fx.repo, &["--compare-peer", peer.to_str().unwrap()], "hi");
+    assert_eq!(out.status.code(), Some(76));
+}
+
+#[test]
+fn critic_mode_mounts_read_only_routes_derived_model_and_allows_plan_dir() {
+    let fx = SandboxFixture::new("lmloop-critic-sbx");
+    let bundle = fx._tmp.path().join("critic_bundle");
+    mkdir_700(&bundle);
+    let cli_js = r#"
+const fs = require('fs');
+const assert = require('assert');
+const args = process.argv.slice(2);
+const cfg = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+// Verify Pi --model flag matches the derived critic model.
+const modelIdx = args.indexOf('--model');
+assert(modelIdx >= 0, 'missing --model');
+assert.strictEqual(args[modelIdx + 1], '9router/' + cfg.want_model);
+
+// Verify derived sandbox models.json has exactly one critic entry with expected input & clamped window.
+const models = JSON.parse(fs.readFileSync('/sbcfg/pi-agent/models.json', 'utf8'));
+const list = models.providers['9router'].models;
+assert.strictEqual(list.length, 1);
+assert.strictEqual(list[0].id, cfg.want_model);
+if (cfg.want_name !== undefined) {
+  assert.strictEqual(list[0].name, cfg.want_name);
+}
+assert.deepStrictEqual(list[0].input, cfg.want_input);
+assert.strictEqual(list[0].contextWindow, cfg.want_ctx);
+assert.strictEqual(list[0].maxTokens, 16384);
+
+// Source worktree and .git must both be read-only; /work/other must not exist.
+if (cfg.expect_writable) {
+  fs.writeFileSync('/work/site/builder-local-ok.txt', 'ok\n');
+} else {
+  assert.throws(() => fs.writeFileSync('/work/site/pwn.txt', 'x'), '/work/site must be read-only');
+}
+assert.throws(() => fs.writeFileSync('/work/site/.git/pwn', 'x'), '/work/site/.git must be read-only');
+assert(!fs.existsSync('/work/other'), '/work/other must not be mounted without --compare-peer');
+
+// Plan dir stays writable (serial passes a separate empty report dir).
+fs.writeFileSync(cfg.plan_file, 'critic-report-ok\n');
+
+console.log(JSON.stringify({ type: 'session', id: 'critic-sbx-1' }));
+console.log(JSON.stringify({ type: 'turn_start' }));
+console.log(JSON.stringify({ type: 'turn_end', message: { stopReason: 'stop' } }));
+console.log(JSON.stringify({ type: 'agent_end', willRetry: false }));
+console.log(JSON.stringify({ type: 'agent_settled', aborted: false }));
+"#;
+    write_mode(&bundle.join("cli.js"), cli_js.as_bytes(), 0o644);
+    let pkg = fx._tmp.path().join("package.json");
+    write_mode(&pkg, b"{\"name\":\"mock-pi\"}\n", 0o600);
+
+    // Pinned builder config uses https://9router.levangie.dev/v1/chat/completions and a 262k declared window;
+    // the mock Pi CLI does not make live network requests.
+    let models = json!({
+        "providers": {
+            "9router": {
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                "api": "openai-completions",
+                "apiKey": "synthetic",
+                "models": [{
+                    "id": "pc-llama-swap/builder-1",
+                    "input": ["text"],
+                    "contextWindow": 262_144,
+                    "maxTokens": 32_768
+                }]
+            }
+        }
+    });
+    let models_path = fx.proj_dir.join("pi-models.json");
+    write_mode(&models_path, models.to_string().as_bytes(), 0o600);
+    let cfg = json!({
+        "node": fx.node,
+        "upstream": "https://9router.levangie.dev/v1/chat/completions",
+        "model": "pc-llama-swap/builder-1",
+        "vault_env": fx.vault_env,
+        "vault_profile": "default",
+        "pi_bundle": bundle,
+        "pi_package_json": pkg,
+        "sha256": {
+            "node": hash_file(&fx.node).unwrap(),
+            "vault_env": hash_file(&fx.vault_env).unwrap(),
+            "pi_bundle": hash_dir_tree(&bundle).unwrap(),
+            "pi_package_json": hash_file(&pkg).unwrap(),
+            "pi_models": hash_file(&models_path).unwrap(),
+        }
+    });
+    write_mode(&fx.config_path, cfg.to_string().as_bytes(), 0o600);
+
+    let plan_file = fx.plan_dir.join("plan.md");
+    let plan_s = plan_file.to_str().unwrap();
+
+    // Case 1: distinct critic model, text-only, 1M context override clamped to 98304.
+    let prompt1 = json!({
+        "plan_file": plan_s,
+        "want_model": "pc-llama-swap/critic-2",
+        "want_name": "pc-llama-swap/critic-2",
+        "want_input": ["text"],
+        "want_ctx": 98_304,
+    })
+    .to_string();
+    let out1 = fx.launch(
+        &fx.repo,
+        &[
+            "--plan-file",
+            plan_s,
+            "--context-window",
+            "1048576",
+            "--critic-model",
+            "pc-llama-swap/critic-2",
+        ],
+        &prompt1,
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&out1.stderr),
+        String::from_utf8_lossy(&out1.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&plan_file).unwrap(),
+        "critic-report-ok\n"
+    );
+    assert!(!fx.repo.join("pwn.txt").exists());
+
+    // Case 2: same ID as builder + --critic-image + smaller 65536 window preserved.
+    let prompt2 = json!({
+        "plan_file": plan_s,
+        "want_model": "pc-llama-swap/builder-1",
+        "want_name": "pc-llama-swap/builder-1",
+        "want_input": ["text", "image"],
+        "want_ctx": 65_536,
+    })
+    .to_string();
+    let out2 = fx.launch(
+        &fx.repo,
+        &[
+            "--plan-file",
+            plan_s,
+            "--context-window",
+            "65536",
+            "--local-only",
+            "--critic-model",
+            "pc-llama-swap/builder-1",
+            "--critic-image",
+        ],
+        &prompt2,
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&out2.stderr),
+        String::from_utf8_lossy(&out2.stdout)
+    );
+
+    // Case 3: builder session with --local-only alone keeps /work/site writable and uses builder model.
+    let prompt3 = json!({
+        "plan_file": plan_s,
+        "want_model": "pc-llama-swap/builder-1",
+        "want_input": ["text"],
+        "want_ctx": 98_304,
+        "expect_writable": true,
+    })
+    .to_string();
+    let out3 = fx.launch(&fx.repo, &["--plan-file", plan_s, "--local-only"], &prompt3);
+    assert_eq!(
+        out3.status.code(),
+        Some(0),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&out3.stderr),
+        String::from_utf8_lossy(&out3.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(fx.repo.join("builder-local-ok.txt")).unwrap(),
+        "ok\n"
+    );
+
+    // Original pinned host files stay untouched.
+    let on_disk: Value = serde_json::from_slice(&fs::read(&models_path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["providers"]["9router"]["models"][0]["id"],
+        "pc-llama-swap/builder-1"
+    );
+    assert_eq!(
+        on_disk["providers"]["9router"]["models"][0]["input"],
+        json!(["text"])
+    );
+}
+
+#[test]
+fn compare_peer_mounts_both_read_only_anonymized_and_swaps_cleanly() {
+    let fx = SandboxFixture::new("lmloop-compare-sbx");
+    write_mode(&fx.repo.join("marker.txt"), b"TREE_PRIMARY\n", 0o600);
+    let peer = fx.add_worktree("run2", "TREE_PEER\n");
+
+    let upstream = MockUpstream::start(Arc::new(|_, _| sse_text_response("ok")));
+    let bundle = fx._tmp.path().join("cmp_bundle");
+    mkdir_700(&bundle);
+    let cli_js = r#"
+const fs = require('fs');
+const assert = require('assert');
+const cfg = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+assert.strictEqual(process.cwd(), '/work/site');
+assert.strictEqual(fs.readFileSync('/work/site/marker.txt', 'utf8'), cfg.want_site);
+assert.strictEqual(fs.readFileSync('/work/other/marker.txt', 'utf8'), cfg.want_other);
+
+// Both trees must be read-only.
+assert.throws(() => fs.writeFileSync('/work/site/pwn', 'x'), '/work/site must be read-only');
+assert.throws(() => fs.writeFileSync('/work/other/pwn', 'x'), '/work/other must be read-only');
+
+// Both .git pointers must be masked identically and leak neither worktree name.
+const gitSite = fs.readFileSync('/work/site/.git', 'utf8');
+const gitOther = fs.readFileSync('/work/other/.git', 'utf8');
+assert.strictEqual(gitSite, '', '/work/site/.git must be masked empty');
+assert.strictEqual(gitOther, '', '/work/other/.git must be masked empty');
+assert.throws(() => fs.writeFileSync('/work/site/.git', 'x'));
+assert.throws(() => fs.writeFileSync('/work/other/.git', 'x'));
+
+// Only /work/site and /work/other exist under /work.
+assert.deepStrictEqual(fs.readdirSync('/work').sort(), ['other', 'site']);
+
+// Host worktree paths are not visible.
+assert(!fs.existsSync(cfg.host_repo), 'host repo path leaked');
+assert(!fs.existsSync(cfg.host_peer), 'host peer path leaked');
+
+// Bridge still works with pinned model.
+(async () => {
+  const resp = await fetch('http://127.0.0.1:18080/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'agent-local',
+      tools: [{ name: 'read' }],
+      messages: [{ role: 'user', content: 'compare' }],
+      stream: true
+    })
+  });
+  assert.strictEqual(resp.status, 200);
+  await resp.text();
+  console.log(JSON.stringify({ type: 'session', id: 'cmp-sbx-1' }));
+  console.log(JSON.stringify({ type: 'turn_start' }));
+  console.log(JSON.stringify({ type: 'turn_end', message: { stopReason: 'stop' } }));
+  console.log(JSON.stringify({ type: 'agent_end', willRetry: false }));
+  console.log(JSON.stringify({ type: 'agent_settled', aborted: false }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+    write_mode(&bundle.join("cli.js"), cli_js.as_bytes(), 0o644);
+    let pkg = fx._tmp.path().join("package.json");
+    write_mode(&pkg, b"{\"name\":\"mock-pi\"}\n", 0o600);
+    fx.write_pi_config(&upstream.url(), &bundle, &pkg);
+
+    // Unswapped: /work/site = repo, /work/other = peer.
+    let prompt_a = json!({
+        "want_site": "TREE_PRIMARY\n",
+        "want_other": "TREE_PEER\n",
+        "host_repo": fx.repo,
+        "host_peer": peer,
+    })
+    .to_string();
+    let out_a = fx.launch(
+        &fx.repo,
+        &["--compare-peer", peer.to_str().unwrap()],
+        &prompt_a,
+    );
+    assert_eq!(
+        out_a.status.code(),
+        Some(0),
+        "unswapped stderr={}\nstdout={}",
+        String::from_utf8_lossy(&out_a.stderr),
+        String::from_utf8_lossy(&out_a.stdout)
+    );
+
+    // Swapped: /work/site = peer, /work/other = repo.
+    let prompt_b = json!({
+        "want_site": "TREE_PEER\n",
+        "want_other": "TREE_PRIMARY\n",
+        "host_repo": fx.repo,
+        "host_peer": peer,
+    })
+    .to_string();
+    let out_b = fx.launch(
+        &fx.repo,
+        &["--compare-peer", peer.to_str().unwrap(), "--swap-pair"],
+        &prompt_b,
+    );
+    assert_eq!(
+        out_b.status.code(),
+        Some(0),
+        "swapped stderr={}\nstdout={}",
+        String::from_utf8_lossy(&out_b.stderr),
+        String::from_utf8_lossy(&out_b.stdout)
+    );
+    upstream.assert_clean();
+    assert_eq!(upstream.requests.lock().unwrap().len(), 2);
 }

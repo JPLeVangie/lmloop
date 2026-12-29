@@ -37,14 +37,17 @@
 //! `MAX_EXPORT_BYTES` bytes; the gate is operator-trusted, so a deliberate
 //! collision is out of scope. Upgrade to a real digest if that ever matters.
 
+mod candidate;
 mod notes;
 mod policy;
+mod quality;
+use quality::Stage;
 mod watchdog;
 
 pub(crate) use notes::findings_at;
 pub use notes::{MAX_PLAN_NOTE_BYTES, next_item, plan_at, record_plan_decision};
 pub use policy::{
-    Cmd, LoopConfig, MANIFEST_VERSION, MAX_LOOP_SESSIONS, MAX_LOOP_TOTAL_SESSIONS,
+    Cmd, LocalReview, LoopConfig, MANIFEST_VERSION, MAX_LOOP_SESSIONS, MAX_LOOP_TOTAL_SESSIONS,
     MAX_OBJECTIVE_BYTES, MAX_PILOT_TASKS, PlanConfig, PlanReview, Policy, Task, Watchdog,
     WorktreeConfig, load_manifest, load_pilot_manifest, load_private_pilot_manifest,
     validate_objective, with_objective,
@@ -166,6 +169,10 @@ pub struct LoopState {
     /// Last review revision issued; reviews only ever count up.
     #[serde(default)]
     pub review_gen: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quality: Option<quality::Quality>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pair: Option<candidate::Pair>,
 }
 
 /// Engine state for a run's plan: the derived per-run directory and last accepted version.
@@ -524,7 +531,8 @@ pub fn read_state(dir: &Path, run_id: &str) -> Result<Option<RunState>> {
                 ok
             });
             ordered
-                && st.loop_misses() <= l.max_sessions
+                && (st.loop_misses() <= l.max_sessions
+                    || quality::stage(&st) == Some(Stage::Accepted))
                 && ls.sessions_started <= MAX_LOOP_TOTAL_SESSIONS
                 && seen.len() <= MAX_OBSERVED_SESSION_IDS
                 && !ls.session_id_overflow
@@ -532,6 +540,12 @@ pub fn read_state(dir: &Path, run_id: &str) -> Result<Option<RunState>> {
                 && st.next_task == st.done.len()
                 && ls.start_head.is_some() == (ls.sessions_started > 0)
                 && review_consistent(&st, l, ls)
+                && quality::valid(l, ls)
+                && match quality::stage(&st) {
+                    Some(Stage::Compare) => ls.pair.is_some(),
+                    Some(Stage::Improve) => true,
+                    _ => ls.pair.is_none(),
+                }
         }
         _ => false,
     };
@@ -941,16 +955,29 @@ fn context_handoff(
         snapshot,
         gate_log: prior.and_then(|p| p.gate_log.clone()),
     });
+    record_handoff(c, id, tokens, rec)
+}
+
+fn record_handoff(c: &mut Ctx, id: &str, tokens: u64, rec: &GateRecord) -> Result<Option<Finish>> {
     c.st.loop_state.as_mut().unwrap().context_tokens = Some(tokens);
     c.st.phase = RunPhase::Idle;
     c.save()?;
-    let window =
-        c.st.policy
-            .loop_
-            .as_ref()
-            .map_or(protocol::CONTEXT_WINDOW, LoopConfig::context_window);
+    let window = session_window(&c.st);
     c.emit("context_handoff", Some(id), json!({"tokens": tokens, "window": window, "log": rec.log, "tree": c.st.partial_retry.as_ref().map(|p| &p.snapshot.tree)}))?;
     Ok(None)
+}
+
+fn session_window(st: &RunState) -> u64 {
+    let window = st
+        .policy
+        .loop_
+        .as_ref()
+        .map_or(protocol::CONTEXT_WINDOW, LoopConfig::context_window);
+    if quality::stage(st).is_some_and(Stage::critic) {
+        window.min(protocol::CONTEXT_WINDOW)
+    } else {
+        window
+    }
 }
 
 fn task(c: &mut Ctx) -> Result<Option<Finish>> {
@@ -979,6 +1006,23 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         .is_some_and(|l| l.require_plan_approval)
         && !review_state.as_ref().is_some_and(|r| r.approved);
     let id = t.id.as_str();
+    let stage = quality::stage(&c.st);
+    let critic = stage.is_some_and(Stage::critic);
+    let report = if critic {
+        let path =
+            c.st.plan
+                .as_ref()
+                .unwrap()
+                .dir
+                .with_file_name(format!("{}.review-{id}", c.st.run_id));
+        if fs::symlink_metadata(&path).is_ok() {
+            return c.fail(id, "report_exists", "review directory already exists");
+        }
+        state::ensure_private_dir(&path, false)?;
+        Some(path)
+    } else {
+        None
+    };
     let active_repo = c.st.active_repo().to_path_buf();
     let opened = if let Some(retry) = &c.st.partial_retry {
         retry_repo(&c.st, c.dir, retry)
@@ -1041,9 +1085,17 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         Err(e) => return c.fail(id, "findings_invalid", &e.message),
     };
     let batch = !planning && notes::batching(&c.st);
+    let at_final = !planning
+        && c.st
+            .policy
+            .loop_
+            .as_ref()
+            .is_some_and(|l| l.require_plan_approval && l.batch_related)
+        && accepted.as_deref().is_some_and(notes::at_final_check);
     // Let a final check form its own expectation, without injecting the
     // implementer's verdict. Keep the notes on disk and include them on retries.
-    let final_check = batch && accepted.as_deref().is_some_and(notes::at_final_check);
+    let final_check = batch && at_final;
+    let context_cutoff = c.st.loop_state.as_ref().and_then(|ls| ls.context_tokens);
     let task_prompt = format!(
         "{}{}{}{}{}",
         t.prompt,
@@ -1087,16 +1139,36 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             render_handoff(&c.st.done, &repo.head, &t.scopes)
         )
     };
+    if let Some(role) = stage {
+        c.emit(
+            "local_session",
+            Some(id),
+            json!({"stage":role,"critic":critic}),
+        )?;
+        prompt = match quality::prompt(c, prompt, report.as_deref()) {
+            Ok(s) => s,
+            Err(e) => return c.fail(id, e.kind, &e.message),
+        };
+    }
     if let Some(retry) = &c.st.partial_retry {
         prompt.push_str(RETRY_NOTE);
         if let Some(log) = &retry.gate_log {
             prompt.push_str(&gate_failure_block(&c.dir.join(log)));
         }
     }
-    if let Some(tokens) = c.st.loop_state.as_ref().and_then(|ls| ls.context_tokens) {
-        prompt.push_str(&format!("\nPrevious session ran out of room at {tokens} tokens. Continue the same item in smaller steps. Write a small working piece to disk first instead of designing it all up front. Verify retained work before ticking.\n"));
+    if let Some(tokens) = context_cutoff {
+        if critic {
+            prompt.push_str(&format!("\nFocused retry after cutoff at {tokens} tokens. Stay read-only. Use targeted excerpts, short test output and one compact probe instead of broad exploration. Aim for at most 10 tool calls. Write a fresh verdict.json as soon as you have evidence, then stop. Do not pass a check you could not verify.\n"));
+        } else if at_final && c.st.partial_retry.is_none() {
+            prompt.push_str(&format!("\nPrevious final-check session ran out of room at {tokens} tokens. Reuse the harness notes in findings, run one compact verification script, update findings and tick the item if every check passes (or fix a real defect in the repo) before running out of room.\n"));
+        } else {
+            prompt.push_str(&format!("\nPrevious session ran out of room at {tokens} tokens. Continue the same item in smaller steps. Write a small working piece to disk first instead of designing it all up front. Verify retained work before ticking.\n"));
+        }
     }
-    if planning && let Some(ps) = &c.st.plan {
+    if planning
+        && !critic
+        && let Some(ps) = &c.st.plan
+    {
         // A stale summary must never be re-read as this session's: the worker rewrites it.
         match fs::remove_file(ps.dir.join(REVIEW_FILE)) {
             Ok(()) => {}
@@ -1107,12 +1179,22 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     let mut argv = policy.worker.argv.clone();
     if let Some(ps) = &c.st.plan {
         for arg in argv.iter_mut().filter(|a| *a == PLAN_ARG) {
-            *arg = ps.dir.join(PLAN_FILE).to_string_lossy().into_owned();
+            *arg = report
+                .as_ref()
+                .unwrap_or(&ps.dir)
+                .join(PLAN_FILE)
+                .to_string_lossy()
+                .into_owned();
         }
     }
     if let Some(ps) = c.st.plan.as_ref().filter(|_| looped) {
         for arg in argv.iter_mut().filter(|a| *a == FINDINGS_ARG) {
-            *arg = ps.dir.join(FINDINGS_FILE).to_string_lossy().into_owned();
+            *arg = report
+                .as_ref()
+                .unwrap_or(&ps.dir)
+                .join(FINDINGS_FILE)
+                .to_string_lossy()
+                .into_owned();
         }
     }
     if let Some(w) = &policy.worker.watchdog {
@@ -1128,11 +1210,24 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         argv.push("--context-window".into());
         argv.push(window.to_string());
     }
+    let context_window = session_window(&c.st);
+    if let Some(r) = policy.loop_.as_ref().and_then(|l| l.local_review.as_ref())
+        && is_runner_launch(&argv)
+    {
+        argv.push("--local-only".into());
+        if critic {
+            argv.extend(["--critic-model".into(), r.reviewer.clone()]);
+            if r.vision {
+                argv.push("--critic-image".into());
+            }
+            if stage == Some(Stage::Compare)
+                && let Err(e) = candidate::flags(&c.st, &mut argv)
+            {
+                return c.fail(id, e.kind, &e.message);
+            }
+        }
+    }
     argv.push(prompt);
-    let context_window = policy
-        .loop_
-        .as_ref()
-        .map_or(protocol::CONTEXT_WINDOW, LoopConfig::context_window);
     let watched = dog.is_some() || looped;
     // The monitor receives disjoint chunks of bounded stdout, including a final drain.
     let mut line = Vec::new();
@@ -1199,7 +1294,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         return Ok(Some(f));
     }
     let previous = c.st.loop_state.as_ref().map(|ls| ls.findings_version);
-    if let Some(f) = ingest_findings(c, id)? {
+    if !critic && let Some(f) = ingest_findings(c, id)? {
         return Ok(Some(f));
     }
     let fresh_findings = previous != c.st.loop_state.as_ref().map(|ls| ls.findings_version);
@@ -1208,6 +1303,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     }
     if let Some(why) = tripped {
         return c.fail(id, "worker_watchdog", &why);
+    }
+    if critic && let Some(f) = quality::check_critic(c, id, &repo)? {
+        return Ok(Some(f));
     }
     if let Some(tokens) =
         boundary.or_else(|| looped.then(|| protocol::reply_cut_off(&stdout)).flatten())
@@ -1224,6 +1322,18 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
                 "worker_rejected",
                 "context handoff requires one fresh session ID",
             );
+        }
+        if critic {
+            // Discard any incomplete report. A fresh session gets its own report directory.
+            if !c.st.loop_exhausted() && c.st.loop_state.as_ref().unwrap().context_tokens.is_some()
+            {
+                return c.fail(
+                    id,
+                    "critic_context_limit",
+                    "focused review also hit the context limit; narrow the review before resuming",
+                );
+            }
+            return record_handoff(c, id, tokens, &rec);
         }
         return context_handoff(c, &repo, &t, planning, tokens, &rec);
     }
@@ -1243,18 +1353,25 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         "session_id": summary.session_id, "events": summary.events, "tools": summary.tools, "log": rec.log,
     }))?;
 
+    if let Some(dir) = report {
+        return quality::verdict(c, id, &dir);
+    }
     if planning {
         if let Some(f) = ingest_plan(c, id, false, false)? {
             return Ok(Some(f));
         }
+        if stage.is_some() {
+            return quality::after_plan(c, id, &repo.head);
+        }
         return park_for_review(c, id, &repo.head);
     }
+    let must_change = matches!(stage, Some(Stage::Repair | Stage::Improve));
     let scopes: Vec<&str> = t.scopes.iter().map(String::as_str).collect();
     let scratch = c.dir.join("scratch");
     state::ensure_private_dir(&scratch, false)?;
     let snap = match repo.capture(&scopes, &scratch) {
         Ok(s) => s,
-        Err(e) if looped && e.kind == "no_changes" => {
+        Err(e) if looped && !must_change && e.kind == "no_changes" => {
             return no_diff(c, &active_repo, &repo.head, id, plan_before, fresh_findings);
         }
         Err(e) => return c.fail(id, e.kind, &e.message),
@@ -1338,8 +1455,16 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         Ok(o) => o,
         Err(e) => return c.fail(id, e.kind, &e.message),
     };
-    if looped && let Some(f) = ingest_plan(c, id, fresh_findings, batch)? {
+    if looped
+        && !must_change
+        && let Some(f) = ingest_plan(c, id, fresh_findings, batch)?
+    {
         return Ok(Some(f));
+    }
+    if stage.is_some()
+        && let Err(e) = quality::after_work(c, accepted.as_deref().unwrap_or_default(), true)
+    {
+        return c.fail(id, e.kind, &e.message);
     }
     c.st.intent = Some(Intent {
         task: id.into(),
@@ -1382,7 +1507,9 @@ fn auto_complete(c: &mut Ctx) -> Result<bool> {
             .as_ref()
             .and_then(|s| s.review.as_ref())
             .is_some_and(|r| r.approved);
-    if l.require_plan_approval && !approved {
+    if (l.require_plan_approval && !approved)
+        || (l.local_review.is_some() && quality::stage(&c.st) != Some(Stage::Accepted))
+    {
         return Ok(false);
     }
     let Ok(Some(text)) = accepted_plan(c) else {
@@ -1435,6 +1562,12 @@ fn no_diff(
     let version = c.st.plan.as_ref().map_or(0, |p| p.version);
     if version <= plan_before {
         return c.fail(id, "no_progress", "no changes and no new plan version");
+    }
+    if quality::stage(&c.st).is_some() {
+        let prior = plan_at(c.dir, plan_before)?.unwrap_or_default();
+        if let Err(e) = quality::after_work(c, &prior, false) {
+            return c.fail(id, e.kind, &e.message);
+        }
     }
     c.st.partial_retry = None;
     c.st.phase = RunPhase::Idle;
@@ -1524,6 +1657,7 @@ fn finish_commit(c: &mut Ctx) -> Result<()> {
 }
 
 fn drive(c: &mut Ctx) -> Result<Finish> {
+    let mut guards = Vec::new();
     loop {
         if auto_complete(c)? {
             return Ok(Finish::Complete);
@@ -1537,6 +1671,14 @@ fn drive(c: &mut Ctx) -> Result<Finish> {
         }
         if c.ctl("PAUSE") {
             return c.halt(RunPhase::Paused, None);
+        }
+        if quality::stage(&c.st) == Some(Stage::Improve) {
+            candidate::begin(c, &mut guards)?;
+        }
+        if quality::stage(&c.st) == Some(Stage::Accepted) {
+            return Ok(Finish::NeedsReconciliation(
+                "accepted candidate no longer matches its gate".into(),
+            ));
         }
         if let Some(f) = task(c)? {
             return Ok(f);
@@ -1862,7 +2004,9 @@ fn begin(
             pilot,
             worktree: worktree_state,
             plan: plan_state,
-            loop_state: policy.loop_.as_ref().map(|_| LoopState {
+            loop_state: policy.loop_.as_ref().map(|l| LoopState {
+                quality: l.local_review.as_ref().map(|_| quality::Quality::default()),
+                pair: None,
                 sessions_started: 0,
                 start_head: None,
                 seen_session_ids: Vec::new(),
@@ -2240,6 +2384,9 @@ pub fn resume_with_options(
                 retry["idle_secs"].as_u64(),
             ) {
                 w.idle_secs = idle;
+            }
+            if let Some(ls) = c.st.loop_state.as_mut() {
+                ls.context_tokens = None;
             }
             c.st.phase = RunPhase::Idle;
             c.st.failure = None;

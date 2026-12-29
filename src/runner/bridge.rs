@@ -105,6 +105,9 @@ pub struct BridgeArgs {
     /// Opt in to shared 0620 progress file: its dedicated writer gid
     #[arg(long, requires = "owner_uid")]
     pub writer_gid: Option<u32>,
+    /// Refuse upstream responses whose reported `model` does not match `--model` (or its local suffix)
+    #[arg(long)]
+    pub enforce_upstream_model: bool,
 }
 
 struct LogSink {
@@ -144,6 +147,7 @@ struct State {
     counters: StdMutex<Counters>,
     log: Option<StdMutex<LogSink>>,
     progress: Option<Arc<ProgressSink>>,
+    enforce_upstream_model: bool,
 }
 
 impl State {
@@ -285,23 +289,23 @@ impl Deny {
     }
 }
 
-fn reply_json(status: u16, msg: &str) -> Response<BoxBody<Bytes, Infallible>> {
+fn reply_json(status: u16, msg: &str) -> Response<BoxBody<Bytes, io::Error>> {
     let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
         .header("Content-Type", "application/json")
         .header("Content-Length", body.len().to_string())
-        .body(Full::new(Bytes::from(body)).boxed())
+        .body(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed())
         .unwrap()
 }
 
 struct ChannelBody {
-    rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
+    rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
 }
 
 impl Body for ChannelBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -390,7 +394,7 @@ async fn handle_request(
     state: Arc<State>,
     read_active: Arc<AtomicBool>,
     read_timed_out: Arc<AtomicBool>,
-) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
+) -> Result<Response<BoxBody<Bytes, io::Error>>, Infallible> {
     let t0 = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path_and_query().map_or_else(
@@ -426,7 +430,7 @@ async fn forward(
     read_active: &Arc<AtomicBool>,
     t0: Instant,
     r: &mut Map<String, Value>,
-) -> Result<Response<BoxBody<Bytes, Infallible>>, Deny> {
+) -> Result<Response<BoxBody<Bytes, io::Error>>, Deny> {
     if req.method() != Method::POST {
         return Err(Deny::new(405, "method not allowed"));
     }
@@ -564,10 +568,11 @@ async fn forward(
         .unwrap_or("application/json")
         .to_string();
 
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(4);
 
     let state_pump = Arc::clone(state);
     let mut r_pump = r.clone();
+    let ct_pump = content_type.clone();
 
     tokio::spawn(async move {
         let _guard = active_guard;
@@ -575,7 +580,11 @@ async fn forward(
             .progress
             .as_ref()
             .map(|s| SseDecoder::new(Arc::clone(s)));
+        let mut model_guard = state_pump
+            .enforce_upstream_model
+            .then(|| ModelGuard::new(state_pump.model.clone(), &ct_pump));
         let mut out_bytes: usize = 0;
+        let mut saw_mismatch = false;
 
         loop {
             let total_out = state_pump.counters.lock().unwrap().tout;
@@ -606,6 +615,15 @@ async fn forward(
                         r_pump.insert("err".into(), json!("deadline"));
                         break;
                     };
+                    if let Some(ref mut mg) = model_guard
+                        && let Err(reported) = mg.feed(&chunk)
+                    {
+                        state_pump.counters.lock().unwrap().timed_out = true;
+                        r_pump.insert("err".into(), json!("upstream_model_mismatch"));
+                        r_pump.insert("upstream_model".into(), json!(reported));
+                        saw_mismatch = true;
+                        break;
+                    }
                     if let Some(ref mut dec) = decoder {
                         dec.feed(&chunk);
                     }
@@ -633,6 +651,13 @@ async fn forward(
             }
         }
 
+        if saw_mismatch {
+            // Abort chunked body with an error frame so the client never treats a
+            // truncated stream as a clean EOF.
+            let _ = tx
+                .send(Err(std::io::Error::other("upstream model mismatch")))
+                .await;
+        }
         r_pump.insert("out".into(), json!(out_bytes));
         finalize_log(&state_pump, &mut r_pump, &method_str, &path_str, t0);
     });
@@ -643,6 +668,89 @@ async fn forward(
         .header("Cache-Control", "no-cache")
         .body(ChannelBody { rx }.boxed())
         .unwrap())
+}
+
+fn upstream_model_allowed(expected: &str, reported: &str) -> bool {
+    reported == expected
+        || expected
+            .strip_prefix("pc-llama-swap/")
+            .is_some_and(|bare| reported == bare)
+}
+
+struct ModelGuard {
+    expected: String,
+    is_sse: bool,
+    buf: Vec<u8>,
+    scan: usize,
+    mismatch: Option<String>,
+}
+
+impl ModelGuard {
+    fn new(expected: String, content_type: &str) -> Self {
+        Self {
+            expected,
+            is_sse: content_type
+                .to_ascii_lowercase()
+                .contains("text/event-stream"),
+            buf: Vec::new(),
+            scan: 0,
+            mismatch: None,
+        }
+    }
+
+    /// Inspect a response chunk before relaying it; returns `Err(reported)` on mismatch.
+    fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
+        if let Some(ref m) = self.mismatch {
+            return Err(m.clone());
+        }
+        if self.is_sse {
+            self.buf.extend_from_slice(chunk);
+            let mut pos = 0;
+            while let Some(rel) = self.buf[self.scan..].iter().position(|&b| b == b'\n') {
+                let end = self.scan + rel;
+                let line = self.buf[pos..end]
+                    .strip_suffix(b"\r")
+                    .unwrap_or(&self.buf[pos..end]);
+                if let Some(rest) = line.strip_prefix(b"data:") {
+                    let data = rest.trim_ascii();
+                    if data != b"[DONE]"
+                        && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(data)
+                        && let Some(reported) = obj.get("model").and_then(Value::as_str)
+                        && !upstream_model_allowed(&self.expected, reported)
+                    {
+                        self.mismatch = Some(reported.to_string());
+                        return Err(reported.to_string());
+                    }
+                }
+                pos = end + 1;
+                self.scan = pos;
+            }
+            if pos > 0 {
+                self.buf.drain(..pos);
+                self.scan = 0;
+            }
+            if self.buf.len() > 1 << 18 {
+                self.buf.clear();
+                self.scan = 0;
+            }
+            Ok(())
+        } else {
+            // ponytail: non-streaming JSON responses are checked once buffered up to 256 KiB;
+            // larger single-shot JSON objects fall back to SSE-only enforcement.
+            if self.buf.len() < 1 << 18 {
+                let take = chunk.len().min((1 << 18) - self.buf.len());
+                self.buf.extend_from_slice(&chunk[..take]);
+                if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&self.buf)
+                    && let Some(reported) = obj.get("model").and_then(Value::as_str)
+                    && !upstream_model_allowed(&self.expected, reported)
+                {
+                    self.mismatch = Some(reported.to_string());
+                    return Err(reported.to_string());
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn step_timeout(idle_secs: f64, deadline: Option<Instant>) -> Option<Duration> {
@@ -752,6 +860,7 @@ pub fn run(args: BridgeArgs) -> Result<u8, String> {
         }),
         log,
         progress,
+        enforce_upstream_model: args.enforce_upstream_model,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -835,4 +944,41 @@ pub fn run(args: BridgeArgs) -> Result<u8, String> {
         }
         Ok(0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_model_guard_accepts_pinned_local_and_rejects_cloud_fallback() {
+        assert!(upstream_model_allowed(
+            "pc-llama-swap/Qwen4-35B-A3B",
+            "pc-llama-swap/Qwen4-35B-A3B"
+        ));
+        assert!(upstream_model_allowed(
+            "pc-llama-swap/Qwen4-35B-A3B",
+            "Qwen4-35B-A3B"
+        ));
+        assert!(!upstream_model_allowed(
+            "pc-llama-swap/Qwen4-35B-A3B",
+            "mimo-v2.6-flash-free"
+        ));
+
+        let mut sse = ModelGuard::new("pc-llama-swap/Qwen4-35B-A3B".into(), "text/event-stream");
+        assert!(sse.feed(b"data: {\"model\":\"Qwen4-35B-A3B\"}\n\n").is_ok());
+        assert_eq!(
+            sse.feed(b"data: {\"model\":\"mimo-v2.6-flash-free\"}\n\n"),
+            Err("mimo-v2.6-flash-free".into())
+        );
+
+        let mut json_guard = ModelGuard::new(
+            "pc-llama-swap/Muse-Glimmer-1.5-30B-1M".into(),
+            "application/json",
+        );
+        assert_eq!(
+            json_guard.feed(br#"{"id":"1","model":"cloud-fallback"}"#),
+            Err("cloud-fallback".into())
+        );
+    }
 }

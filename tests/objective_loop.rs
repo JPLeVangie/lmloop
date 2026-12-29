@@ -1612,3 +1612,362 @@ fn batch_related_final_check_cannot_close_in_a_code_changing_session() {
     assert!(e.prompt(9).contains("first unchecked one): journey"));
     assert!(e.prompt(9).contains("update was refused"));
 }
+
+#[test]
+fn local_review_runs_draft_critique_revise_build_audit_repair_integration_improve_compare() {
+    let e = Env::new("local-review");
+    let m = e.manifest(5);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    mkdir_private(&e.0.join("wt"));
+    v["worktree"] = json!({"root": e.0.join("wt"), "branch_prefix": "lmloop"});
+    v["loop"]["local_review"] = json!({
+        "reviewer": "pc-llama-swap/Qwen4-35B-A3B:q8",
+        "refinement_rounds": 1,
+        "vision": false
+    });
+    fs::write(&m, v.to_string()).unwrap();
+
+    // s1: Draft plan + CONTRACTS.md
+    e.act(
+        1,
+        &format!("{RPLAN}echo 'INV-1: a.txt is non-empty' > \"$(dirname $plan)/CONTRACTS.md\"\n"),
+    );
+    // s2: Critique writes verdict.json in isolated review dir
+    e.act(
+        2,
+        "echo '{\"verdict\":\"revise\",\"summary\":\"tighten step\",\"issues\":[\"specify expected value\"]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    // s3: Revise plan + CONTRACTS.md -> parks for operator approval
+    e.act(
+        3,
+        "printf -- '- [ ] step v2\\n- [ ] Final check, verify\\n' > $plan\nprintf '{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x2\",\"exclusions\":\"y\"}' > $(dirname $plan)/review.json\necho 'INV-1: a.txt holds v2' > \"$(dirname $plan)/CONTRACTS.md\"\n",
+    );
+    // s4: Build step v2
+    e.act(
+        4,
+        "echo v1 > src/a.txt\necho ok > $findings\nsed -i 's/^- \\[ \\] step v2/- [x] step v2/' $plan\n",
+    );
+    // s5: Milestone Audit rejects -> Repair
+    e.act(
+        5,
+        "echo '{\"verdict\":\"repair\",\"summary\":\"wrong value\",\"issues\":[\"a.txt must be v2\"]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    // s6: Repair writes v2 (does not touch plan)
+    e.act(6, "echo v2 > src/a.txt\necho fixed > $findings\n");
+    // s7: Milestone Audit approves -> Build (final check item remains)
+    e.act(
+        7,
+        "echo '{\"verdict\":\"approve\",\"summary\":\"milestone ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    // s8: Clean final-check build ticks final item without code changes
+    e.act(
+        8,
+        "echo verified > $findings\nsed -i 's/^- \\[ \\] Final check, verify/- [x] Final check, verify/' $plan\n",
+    );
+    // s9: Audit final check -> approves -> Integration
+    e.act(
+        9,
+        "echo '{\"verdict\":\"approve\",\"summary\":\"final check ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    // s10: Integration suggests improve -> spawns sibling branch
+    e.act(
+        10,
+        "echo '{\"verdict\":\"improve\",\"summary\":\"polish output\",\"issues\":[\"add trailing detail\"]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    // s11: Improve commits on sibling branch
+    e.act(11, "echo v3 > src/a.txt\necho refined > $findings\n");
+    // s12: Blind Compare chooses T (tie -> keep incumbent v2, revert pointer to incumbent)
+    e.act(
+        12,
+        "echo '{\"verdict\":\"compare\",\"summary\":\"equivalent\",\"issues\":[],\"winner\":\"T\"}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "expected review pause: {:?}",
+        out
+    );
+    assert!(
+        e.prompt(2)
+            .contains("INDEPENDENT CRITIC SESSION (Critique)")
+    );
+    assert!(e.prompt(3).contains("specify expected value"));
+
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(e.prompts(), 12);
+    assert!(e.prompt(5).contains("INDEPENDENT CRITIC SESSION (Audit)"));
+    assert!(e.prompt(6).contains("REPAIR SESSION"));
+    assert!(
+        e.prompt(10)
+            .contains("INDEPENDENT CRITIC SESSION (Integration)")
+    );
+    assert!(e.prompt(11).contains("IMPROVE SESSION"));
+    assert!(
+        e.prompt(12)
+            .contains("INDEPENDENT CRITIC SESSION (Compare)")
+    );
+    let wt = PathBuf::from(st["worktree"]["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(wt.join("src/a.txt")).unwrap().trim(),
+        "v2"
+    );
+    assert_eq!(e.kinds("comparison").len(), 1);
+    assert_eq!(e.kinds("comparison")[0]["data"]["improved"], json!(false));
+    assert_eq!(e.kinds("local_verdict").len(), 6);
+    // Regression: read_state/status must accept the completed run even when Compare popped
+    // the Improve commit and left sessions_started - prev_commit > max_sessions (12 - 6 > 5).
+    let status_out = e.lmloop(&["status", "r1"]);
+    assert!(
+        status_out.status.success(),
+        "status failed after lost compare: {:?}",
+        status_out
+    );
+}
+
+fn audit_fixture(name: &str) -> (Env, PathBuf) {
+    let e = Env::new(name);
+    let m = e.manifest(12);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    mkdir_private(&e.0.join("wt"));
+    v["worktree"] = json!({"root": e.0.join("wt"), "branch_prefix": "lmloop"});
+    v["loop"]["local_review"] = json!({
+        "reviewer": "pc-llama-swap/Qwen4-35B-A3B",
+        "refinement_rounds": 0,
+        "vision": false
+    });
+    fs::write(&m, v.to_string()).unwrap();
+
+    // s1: Draft plan + CONTRACTS.md
+    e.act(
+        1,
+        &format!("{RPLAN}echo 'INV-1: a.txt is non-empty' > \"$(dirname $plan)/CONTRACTS.md\"\n"),
+    );
+    // s2: Critique
+    e.act(
+        2,
+        "echo '{\"verdict\":\"revise\",\"summary\":\"tighten step\",\"issues\":[\"specify expected value\"]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    // s3: Revise -> parks for operator approval
+    e.act(
+        3,
+        "printf -- '- [ ] step v2\\n- [ ] Final check, verify\\n' > $plan\nprintf '{\"decisions\":[\"a\",\"b\",\"c\"],\"approach\":\"x2\",\"exclusions\":\"y\"}' > $(dirname $plan)/review.json\necho 'INV-1: a.txt holds v2' > \"$(dirname $plan)/CONTRACTS.md\"\n",
+    );
+    // s4: Build step v2 -> advances to Audit(step v2)
+    e.act(
+        4,
+        "echo v2 > src/a.txt\necho ok > $findings\nsed -i 's/^- \\[ \\] step v2/- [x] step v2/' $plan\n",
+    );
+    (e, m)
+}
+
+#[test]
+fn read_only_audit_context_cutoff_retries_once_stops_on_repeat_and_resumes_cleanly() {
+    let (e, m) = audit_fixture("audit-context-retry");
+    // A plausible verdict in a cut-off session must not advance the plan.
+    e.act(
+        5,
+        &format!(
+            "echo '{{\"verdict\":\"approve\",\"summary\":\"cut off\",\"issues\":[]}}' > \"$(dirname $plan)/verdict.json\"\n{}",
+            OC_FULL.replace("oc_first", "oc_audit_1")
+        ),
+    );
+    // s6: Fresh retry on the same milestone also hits context boundary -> fails with critic_context_limit
+    e.act(6, &OC_FULL.replace("oc_first", "oc_audit_2"));
+
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "expected review pause: {:?}",
+        out
+    );
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed", "{}", st["failure"]);
+    assert_eq!(st["failure"]["reason"], "critic_context_limit");
+    assert_eq!(st["loop_state"]["quality"]["stage"], "audit");
+    assert_eq!(st["loop_state"]["quality"]["milestone"], "step v2");
+    assert_eq!(st["done"].as_array().unwrap().len(), 1);
+    assert_eq!(st["done"][0]["task"], "s4");
+    assert!(e.kinds("local_verdict").iter().all(|ev| ev["task"] != "s5"));
+    assert_eq!(e.kinds("context_handoff").len(), 1);
+
+    let p6 = e.prompt(6);
+    assert!(p6.contains("INDEPENDENT CRITIC SESSION (Audit)"));
+    assert!(p6.contains("Audit milestone `step v2` read-only"));
+    assert!(p6.contains("Focused retry"));
+    assert!(!p6.contains("Write a small working piece"));
+    let s5_verdict = e.0.join("plans/r1.review-s5/verdict.json");
+    let s6_verdict = e.0.join("plans/r1.review-s6/verdict.json");
+    assert!(p6.contains(s6_verdict.to_str().unwrap()), "{p6}");
+    assert!(!p6.contains(s5_verdict.to_str().unwrap()), "{p6}");
+
+    // Resume after critic_context_limit succeeds when fresh audit emits a legit verdict
+    let head_before_resume = st["done"][0]["commit"].as_str().unwrap().to_string();
+    e.act(
+        7,
+        "echo '{\"verdict\":\"approve\",\"summary\":\"milestone ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    e.act(
+        8,
+        "echo verified > $findings\nsed -i 's/^- \\[ \\] Final check, verify/- [x] Final check, verify/' $plan\n",
+    );
+    e.act(
+        9,
+        "echo '{\"verdict\":\"approve\",\"summary\":\"final ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    e.act(
+        10,
+        "echo '{\"verdict\":\"accept\",\"summary\":\"integration ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(st["done"][0]["commit"], head_before_resume);
+    assert_eq!(e.prompts(), 10);
+}
+
+#[test]
+fn dirty_critic_handoff_rejects_with_critic_changed() {
+    let (e, m) = audit_fixture("audit-dirty-critic");
+    // s5: Audit modifies repo and hits context boundary -> must reject with critic_changed
+    e.act(
+        5,
+        &format!(
+            "echo dirty > src/a.txt\n{}",
+            OC_FULL.replace("oc_first", "oc_dirty_audit")
+        ),
+    );
+
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "expected review pause: {:?}",
+        out
+    );
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed", "{}", st["failure"]);
+    assert_eq!(st["failure"]["reason"], "critic_changed");
+    assert_eq!(st["done"].as_array().unwrap().len(), 1);
+    assert_eq!(e.prompts(), 5);
+}
+
+#[test]
+fn final_check_cutoff_gets_findings_and_resume_clears_cutoff_strike() {
+    let e = Env::new("final-check-cutoff");
+    let m = e.manifest(12);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    v["loop"]["batch_related"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    e.act(
+        1,
+        &format!("{RPLAN}echo '- [ ] Final check, verify' >> $plan\n"),
+    );
+    e.act(
+        2,
+        "echo built > src/a.txt\necho 'harness tip: use stub' > $findings\nsed -i 's/^- \\[ \\] step/- [x] step/' $plan\n",
+    );
+    // s3: First Final check attempt hits context cutoff without repo edits.
+    e.act(3, &OC_FULL.replace("oc_first", "oc_fc_1"));
+    // s4: Retry hits context cutoff again -> fails no_progress (still bounded to 1 retry).
+    e.act(4, &OC_FULL.replace("oc_first", "oc_fc_2"));
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "failed", "{}", st["failure"]);
+    assert_eq!(st["failure"]["reason"], "no_progress");
+    assert!(!e.prompt(3).contains("harness tip: use stub"));
+    let p4 = e.prompt(4);
+    assert!(p4.contains("harness tip: use stub"), "{p4}");
+    assert!(
+        p4.contains("Previous final-check session ran out of room"),
+        "{p4}"
+    );
+    assert!(!p4.contains("Write a small working piece"), "{p4}");
+
+    // Resuming after no_progress clears stale context_tokens, so s5 gets a fresh handoff
+    // rather than dying immediately on strike 2, and s6 finishes cleanly.
+    e.act(5, &OC_FULL.replace("oc_first", "oc_fc_3"));
+    e.act(
+        6,
+        "echo verified > $findings\nsed -i 's/^- \\[ \\] Final check, verify/- [x] Final check, verify/' $plan\n",
+    );
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(e.prompts(), 6);
+    assert!(
+        e.prompt(6)
+            .contains("Previous final-check session ran out of room")
+    );
+}
+
+#[test]
+fn local_review_plan_edit_preserves_contracts_version_and_validates_verdict_kind() {
+    let (e, m) = audit_fixture("plan-edit-verdict");
+    // s1: Draft v1 -> s2: Critique invalid verdict fails -> resume -> s3: Critique revise -> s4: Revise v2
+    e.act(
+        1,
+        &format!("{RPLAN}echo 'INV-1: draft1' > \"$(dirname $plan)/CONTRACTS.md\"\n"),
+    );
+    e.act(
+        2,
+        "echo '{\"verdict\":\"bogus\",\"summary\":\"bad\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    e.act(
+        3,
+        "echo '{\"verdict\":\"revise\",\"summary\":\"tighten\",\"issues\":[\"clarify\"]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    e.act(
+        4,
+        &format!("{RPLAN}echo 'INV-1: rev2' > \"$(dirname $plan)/CONTRACTS.md\"\n"),
+    );
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(
+        out.status.code(),
+        Some(10),
+        "bad verdict must fail: {out:?}"
+    );
+    assert_eq!(e.run_json()["failure"]["reason"], "verdict_invalid");
+
+    e.op().resume("r1").unwrap();
+    assert_eq!(e.run_json()["phase"], "awaiting_plan_approval");
+
+    // Operator requests plan edit -> s5 Draft must write contracts.v3.md, not collide on v1.
+    e.op().plan_decision("r1", false, 1, "add step").unwrap();
+    e.act(
+        5,
+        &format!("{RPLAN}echo 'INV-1: edit3' > \"$(dirname $plan)/CONTRACTS.md\"\n"),
+    );
+    e.act(
+        6,
+        "echo '{\"verdict\":\"approve\",\"summary\":\"ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+    );
+    e.act(
+        7,
+        &format!("{RPLAN}echo 'INV-1: edit4' > \"$(dirname $plan)/CONTRACTS.md\"\n"),
+    );
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "awaiting_plan_approval", "{}", st["failure"]);
+    assert_eq!(st["loop_state"]["review"]["revision"], 2);
+    assert!(e.0.join("state/v1/runs/r1/contracts.v3.md").is_file());
+    assert!(e.0.join("state/v1/runs/r1/contracts.v4.md").is_file());
+}

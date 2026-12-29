@@ -1,6 +1,7 @@
 //! Plan, findings, and upfront review prompt blocks, storage, and decisions.
 
 use super::policy::{PlanReview, Policy};
+use super::quality;
 use super::{
     Ctx, Finish, PlanState, RunPhase, RunState, claim, journal, paths_overlap, read_state,
     write_new_private,
@@ -227,7 +228,7 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
         ),
     };
     format!(
-        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md; shorten ticked ones to fit. To split, insert smaller steps before this one. Limit tool output. {check}",
+        "\n\nThis session's item (the first unchecked one): {}\nUse the checklist above even if plan.md differs. Keep every line in plan.md; shorten ticked ones to fit. To split, insert smaller steps before this one. Limit tool output. Unreachable or shadowed behavior FAILS even when a nearby feature works. Prove the specified path actually ran. {check}",
         &item[..item.floor_char_boundary(FOCUS_LABEL_BYTES)]
     )
 }
@@ -365,7 +366,8 @@ pub(super) fn ingest_plan(
         {
             // Only changed trees reach Gate. Retries and handoffs disable batching,
             // not the project's requirement for a clean verification session.
-            let repeat = batch_related && c.st.phase == RunPhase::Gate;
+            let repeat =
+                (batch_related || quality::stage(&c.st).is_some()) && c.st.phase == RunPhase::Gate;
             check_progress(old, &text, fresh_findings, batch, repeat)?;
         }
         Ok(text)
@@ -680,6 +682,9 @@ pub fn record_plan_decision(
             rv.approved = true;
         } else {
             rv.feedback = Some(note.to_string());
+            if let Some(q) = st.loop_state.as_mut().and_then(|ls| ls.quality.as_mut()) {
+                q.reset_for_plan_edit();
+            }
         }
     }
     let mut c = Ctx {

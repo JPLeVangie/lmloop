@@ -24,6 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BWRAP: &str = "/usr/bin/bwrap";
+const CRITIC_UPSTREAM: &str = "https://9router.levangie.dev/v1/chat/completions";
+const CRITIC_MODEL_PREFIX: &str = "pc-llama-swap/";
 const RESERVED_SANDBOX_PREFIXES: &[&str] = &[
     "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/dev", "/opt", "/work", "/bridge",
     "/sbhome", "/sbcfg",
@@ -63,6 +65,22 @@ pub struct LaunchArgs {
     /// Internal per-run context window override from trusted policy (32768..=1048576)
     #[arg(long, value_name = "TOKENS", hide = true)]
     pub context_window: Option<u64>,
+    /// Internal local-only enforcement: require Pi harness, pc-llama-swap/<id> model,
+    /// and https://9router.levangie.dev/v1/chat/completions upstream
+    #[arg(long, hide = true)]
+    pub local_only: bool,
+    /// Internal read-only local critic model override (`pc-llama-swap/<id>`)
+    #[arg(long, value_name = "MODEL", hide = true)]
+    pub critic_model: Option<String>,
+    /// Internal critic image-input opt-in (requires --critic-model)
+    #[arg(long, hide = true)]
+    pub critic_image: bool,
+    /// Internal anonymous comparison peer worktree path (absolute sibling approved worktree)
+    #[arg(long, value_name = "DIR", hide = true)]
+    pub compare_peer: Option<PathBuf>,
+    /// Internal swap of /work/site and /work/other mounts (requires --compare-peer)
+    #[arg(long, hide = true)]
+    pub swap_pair: bool,
     /// Worker prompt
     #[arg(allow_hyphen_values = true)]
     pub prompt: String,
@@ -791,6 +809,78 @@ pub fn sandbox_pi_models(validated: &[u8], context_window: Option<u64>) -> Resul
     serde_json::to_vec(&val).map_err(|e| e.to_string())
 }
 
+/// Validate an explicit local critic/builder model ID (`pc-llama-swap/<safe_single_id>`).
+/// No cloud aliases, no nested slashes, no dot segments, no whitespace or control bytes.
+pub fn is_valid_local_critic_model(model: &str) -> bool {
+    if model.len() > 128 {
+        return false;
+    }
+    let Some(id) = model.strip_prefix(CRITIC_MODEL_PREFIX) else {
+        return false;
+    };
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// Derive a single sandbox Pi `models.json` for a local read-only critic session from
+/// already-validated builder `pi-models.json` bytes: swaps `id`/`name` to `critic_model`,
+/// sets `input` to `["text"]` or `["text", "image"]`, clamps `contextWindow` to `<= 98304`
+/// (respecting any smaller explicit override or declared window), and keeps `maxTokens <= 16384`.
+/// ponytail: reuses validated builder model entry via whole-doc re-serialize (same as
+/// `sandbox_pi_models`); split into its own schema only if critic entries diverge further.
+pub fn sandbox_pi_critic_models(
+    validated: &[u8],
+    critic_model: &str,
+    critic_image: bool,
+    context_window: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    if !is_valid_local_critic_model(critic_model) {
+        return Err(
+            "critic_model must be an explicit pc-llama-swap/<safe_single_id> local model".into(),
+        );
+    }
+    if let Some(w) = context_window
+        && !crate::protocol::CONTEXT_WINDOW_RANGE.contains(&w)
+    {
+        return Err(format!(
+            "context_window must be {}-{}",
+            crate::protocol::MIN_CONTEXT_WINDOW,
+            crate::protocol::MAX_CONTEXT_WINDOW
+        ));
+    }
+    let mut val = deserialize_strict_json(validated).map_err(|e| format!("pi-models.json: {e}"))?;
+    let m = val
+        .pointer_mut("/providers/9router/models/0")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "pi-models.json model entry missing".to_string())?;
+    let declared_window = m.get("contextWindow").and_then(Value::as_u64);
+    let effective_window = match (context_window, declared_window) {
+        (Some(w), _) => w.min(crate::protocol::CONTEXT_WINDOW),
+        (None, Some(decl)) => decl.min(crate::protocol::CONTEXT_WINDOW),
+        (None, None) => crate::protocol::CONTEXT_WINDOW,
+    };
+    m.insert("id".to_string(), json!(critic_model));
+    m.insert("name".to_string(), json!(critic_model));
+    let input = if critic_image {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
+    m.insert("input".to_string(), input);
+    m.insert("contextWindow".to_string(), json!(effective_window));
+    let capped_max_tokens = m
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_TOKENS)
+        .min(MAX_TOKENS);
+    m.insert("maxTokens".to_string(), json!(capped_max_tokens));
+    serde_json::to_vec(&val).map_err(|e| e.to_string())
+}
+
 fn validate_plan_dir(
     plan_file: Option<&Path>,
     findings_file: Option<&Path>,
@@ -1098,6 +1188,25 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             crate::protocol::MAX_CONTEXT_WINDOW
         ));
     }
+    if args.critic_image && args.critic_model.is_none() {
+        return fail76("--critic-image requires --critic-model");
+    }
+    if args.swap_pair && args.compare_peer.is_none() {
+        return fail76("--swap-pair requires --compare-peer");
+    }
+    let critic_model = match args.critic_model.as_deref() {
+        Some(m) => {
+            if !is_valid_local_critic_model(m) {
+                return fail76(
+                    "--critic-model must be an explicit pc-llama-swap/<safe_single_id> local model",
+                );
+            }
+            Some(m.to_string())
+        }
+        None => None,
+    };
+    let read_only_source = critic_model.is_some() || args.compare_peer.is_some();
+
     let self_exe = fs::canonicalize(
         std::env::current_exe().map_err(|_| (75, "cannot resolve current_exe".to_string()))?,
     )
@@ -1105,6 +1214,25 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
 
     let cfg_bytes = read_private_file(&args.config, "runner config", 16384)?;
     let (cfg, _pins) = parse_runner_config(&cfg_bytes)?;
+    if args.local_only || critic_model.is_some() {
+        let flag = if critic_model.is_some() {
+            "--critic-model"
+        } else {
+            "--local-only"
+        };
+        if !matches!(cfg.harness, Harness::Pi { .. }) {
+            return fail76(format!("{flag} is supported only for the Pi harness"));
+        }
+        if !is_valid_local_critic_model(&cfg.model) {
+            return fail76(format!(
+                "{flag} requires a pinned pc-llama-swap/<safe_single_id> builder model"
+            ));
+        }
+        if cfg.upstream != CRITIC_UPSTREAM {
+            return fail76(format!("{flag} requires upstream {CRITIC_UPSTREAM}"));
+        }
+    }
+    let active_model = critic_model.as_deref().unwrap_or(&cfg.model);
     let proj_dir = check_private_dir(&args.project_dir, "project directory")?;
 
     let approved_base = read_trimmed_private(&proj_dir.join("approved_base"), "approved_base")?;
@@ -1119,10 +1247,14 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 return fail76("sha256 mismatch for pi-models.json");
             }
             validate_pi_models(&bytes, &cfg.model).map_err(|e| (76, e))?;
-            (
-                p,
-                sandbox_pi_models(&bytes, args.context_window).map_err(|e| (76, e))?,
-            )
+            let derived = match critic_model.as_deref() {
+                Some(cm) => {
+                    sandbox_pi_critic_models(&bytes, cm, args.critic_image, args.context_window)
+                }
+                None => sandbox_pi_models(&bytes, args.context_window),
+            }
+            .map_err(|e| (76, e))?;
+            (p, derived)
         }
         Harness::Opencode {
             opencode_config_sha,
@@ -1158,6 +1290,24 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
     if let Err(msg) = crate::runner::guard::check(&approved_base, &approved_wt_root, &repo) {
         return fail76(format!("checkout guard rejected: {msg}"));
     }
+
+    let compare_peer = match args.compare_peer.as_deref() {
+        None => None,
+        Some(raw_peer) => {
+            if !matches!(cfg.harness, Harness::Pi { .. }) {
+                return fail76("--compare-peer is supported only for the Pi harness");
+            }
+            let peer = check_private_dir(raw_peer, "compare peer")?;
+            if let Err(msg) = crate::runner::guard::check(&approved_base, &approved_wt_root, &peer)
+            {
+                return fail76(format!("compare peer checkout guard rejected: {msg}"));
+            }
+            if peer == repo || overlap(&peer, &repo) {
+                return fail76("compare peer must be a distinct non-overlapping worktree");
+            }
+            Some(peer)
+        }
+    };
 
     let prog_parent = args
         .progress_file
@@ -1198,16 +1348,20 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
         }
     }
 
+    let mut forbidden_plan = vec![
+        repo.clone(),
+        approved_base,
+        approved_wt_root,
+        proj_dir,
+        prog_dir,
+    ];
+    if let Some(ref peer) = compare_peer {
+        forbidden_plan.push(peer.clone());
+    }
     let plan_dir = validate_plan_dir(
         args.plan_file.as_deref(),
         args.findings_file.as_deref(),
-        &[
-            repo.clone(),
-            approved_base,
-            approved_wt_root,
-            proj_dir,
-            prog_dir,
-        ],
+        &forbidden_plan,
     )?;
 
     let mut key = fetch_key(&cfg.vault_env, &cfg.vault_profile)?;
@@ -1250,7 +1404,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             "--upstream",
             &cfg.upstream,
             "--model",
-            &cfg.model,
+            active_model,
             "--progress-file",
             prog_str,
             "--log",
@@ -1274,6 +1428,9 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
+    if args.local_only || critic_model.is_some() {
+        bridge_cmd.arg("--enforce-upstream-model");
+    }
     crate::gate::bind_to_parent(&mut bridge_cmd);
 
     let bridge_res = bridge_cmd.spawn();
@@ -1324,6 +1481,34 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             return Err(e);
         }
     };
+
+    let mut compare_git_fds: Option<(RawFd, RawFd)> = None;
+    if compare_peer.is_some() {
+        let fd_a = match make_data_pipe(b"") {
+            Ok(fd) => fd,
+            Err(e) => {
+                unsafe {
+                    libc::close(pw_fd);
+                    libc::close(gr_fd);
+                    libc::close(sandbox_cfg_fd);
+                }
+                return Err(e);
+            }
+        };
+        let fd_b = match make_data_pipe(b"") {
+            Ok(fd) => fd,
+            Err(e) => {
+                unsafe {
+                    libc::close(pw_fd);
+                    libc::close(gr_fd);
+                    libc::close(sandbox_cfg_fd);
+                    libc::close(fd_a);
+                }
+                return Err(e);
+            }
+        };
+        compare_git_fds = Some((fd_a, fd_b));
+    }
 
     let mut bwrap = Command::new(BWRAP);
     bwrap
@@ -1406,14 +1591,45 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
         .arg("--ro-bind")
         .arg(&sock_dir)
         .arg("/bridge")
-        .args(["--tmpfs", "/sbhome"])
-        .arg("--bind")
-        .arg(&repo)
-        .arg("/work/site")
-        .arg("--ro-bind")
-        .arg(repo.join(".git"))
-        .arg("/work/site/.git")
-        .args(["--chdir", "/work/site"]);
+        .args(["--tmpfs", "/sbhome"]);
+
+    if let Some(ref peer) = compare_peer {
+        let (site_src, other_src) = if args.swap_pair {
+            (peer.as_path(), repo.as_path())
+        } else {
+            (repo.as_path(), peer.as_path())
+        };
+        let (git_a_fd, git_b_fd) = compare_git_fds.expect("compare_git_fds initialized");
+        // Mask both .git pointers identically with empty 0444 ro-bind-data so worktree
+        // names in `gitdir: .../.git/worktrees/<name>` cannot leak which tree is newer.
+        bwrap
+            .arg("--ro-bind")
+            .arg(site_src)
+            .arg("/work/site")
+            .args(["--perms", "0444", "--ro-bind-data"])
+            .arg(git_a_fd.to_string())
+            .arg("/work/site/.git")
+            .arg("--ro-bind")
+            .arg(other_src)
+            .arg("/work/other")
+            .args(["--perms", "0444", "--ro-bind-data"])
+            .arg(git_b_fd.to_string())
+            .arg("/work/other/.git")
+            .args(["--chdir", "/work/site"]);
+    } else {
+        bwrap
+            .arg(if read_only_source {
+                "--ro-bind"
+            } else {
+                "--bind"
+            })
+            .arg(&repo)
+            .arg("/work/site")
+            .arg("--ro-bind")
+            .arg(repo.join(".git"))
+            .arg("/work/site/.git")
+            .args(["--chdir", "/work/site"]);
+    }
 
     if let Some(ref pd) = plan_dir {
         bwrap.arg("--bind").arg(pd).arg(pd);
@@ -1478,7 +1694,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                     "--tools",
                     &pi_tools.join(","),
                     "--model",
-                    &format!("9router/{}", cfg.model),
+                    &format!("9router/{active_model}"),
                 ]);
         }
         Harness::Opencode { opencode, .. } => {
@@ -1551,6 +1767,10 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
         libc::close(pw_fd);
         libc::close(gr_fd);
         libc::close(sandbox_cfg_fd);
+        if let Some((fd_a, fd_b)) = compare_git_fds {
+            libc::close(fd_a);
+            libc::close(fd_b);
+        }
     }
     guard.worker =
         Some(worker_res.map_err(|e| (75, format!("failed to spawn bwrap worker: {e}")))?);
@@ -1848,5 +2068,86 @@ mod tests {
         assert!(validate_upstream("https://api.example.com/v1/chat/completions").is_ok());
         assert!(validate_upstream("https://api.example.com/v1?x=1").is_err());
         assert!(validate_upstream("https://user@api.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn local_critic_model_id_and_derivation_rules() {
+        for ok in [
+            "pc-llama-swap/qwen3-coder:30b",
+            "pc-llama-swap/gemma-4-26b-a4b-it.gguf",
+            "pc-llama-swap/model_1-a",
+        ] {
+            assert!(is_valid_local_critic_model(ok), "should accept {ok}");
+        }
+        for bad in [
+            "",
+            "agent-local",
+            "openai/gpt-5",
+            "pc-llama-swap/",
+            "pc-llama-swap/.",
+            "pc-llama-swap/..",
+            "pc-llama-swap/a/b",
+            "pc-llama-swap/bad space",
+            "pc-llama-swap/bad?q=1",
+            "pc-llama-swap/bad#frag",
+            &format!("pc-llama-swap/{}", "a".repeat(120)),
+        ] {
+            assert!(!is_valid_local_critic_model(bad), "should reject {bad}");
+        }
+
+        let builder = json!({
+            "providers": {
+                "9router": {
+                    "baseUrl": "http://127.0.0.1:18080/v1",
+                    "api": "openai-completions",
+                    "apiKey": "synthetic",
+                    "models": [{
+                        "id": "pc-llama-swap/builder-1",
+                        "name": "Builder",
+                        "input": ["text", "image"],
+                        "contextWindow": 262_144,
+                        "maxTokens": 32_768
+                    }]
+                }
+            }
+        });
+        let raw = builder.to_string();
+
+        // Text-only critic clamps contextWindow to <= 98304 even with a 1M override.
+        let text_only = sandbox_pi_critic_models(
+            raw.as_bytes(),
+            "pc-llama-swap/critic-1",
+            false,
+            Some(1_048_576),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&text_only).unwrap();
+        let m = &v["providers"]["9router"]["models"][0];
+        assert_eq!(m["id"], "pc-llama-swap/critic-1");
+        assert_eq!(m["name"], "pc-llama-swap/critic-1");
+        assert_eq!(m["input"], json!(["text"]));
+        assert_eq!(m["contextWindow"], 98_304);
+        assert_eq!(m["maxTokens"], 16_384);
+
+        // Smaller explicit override is preserved, and critic_image adds "image".
+        let with_img = sandbox_pi_critic_models(
+            raw.as_bytes(),
+            "pc-llama-swap/builder-1",
+            true,
+            Some(65_536),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&with_img).unwrap();
+        let m = &v["providers"]["9router"]["models"][0];
+        assert_eq!(m["id"], "pc-llama-swap/builder-1");
+        assert_eq!(m["input"], json!(["text", "image"]));
+        assert_eq!(m["contextWindow"], 65_536);
+
+        // Reject cloud alias / out-of-range context window.
+        assert!(sandbox_pi_critic_models(raw.as_bytes(), "agent-local", false, None).is_err());
+        assert!(
+            sandbox_pi_critic_models(raw.as_bytes(), "pc-llama-swap/c1", false, Some(16_384))
+                .is_err()
+        );
     }
 }
