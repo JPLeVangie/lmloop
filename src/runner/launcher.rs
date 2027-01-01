@@ -400,6 +400,7 @@ struct RunnerConfig {
     node: PathBuf,
     upstream: String,
     model: String,
+    builder_model: Option<String>,
     vault_env: PathBuf,
     vault_profile: String,
     /// Optional pinned playwright-core tree with a browser inside, read-only at /opt/browser.
@@ -472,6 +473,11 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
     let node_s = req_str(obj, "node")?;
     let upstream = req_str(obj, "upstream")?.to_string();
     let model = req_str(obj, "model")?.to_string();
+    let builder_model = match obj.get("builder_model") {
+        None => None,
+        Some(Value::String(m)) if is_valid_local_critic_model(m) => Some(m.clone()),
+        _ => return fail76("builder_model must be provider/id with safe characters"),
+    };
     let vault_env_s = req_str(obj, "vault_env")?;
     let vault_profile = req_str(obj, "vault_profile")?.to_string();
 
@@ -512,6 +518,7 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
     )?;
 
     let mut keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
+    keys.remove("builder_model");
     let mut pin_keys: HashSet<&str> = pins.keys().map(String::as_str).collect();
     // Optional for either harness, but never unpinned.
     let browser = match (keys.remove("browser"), pin_keys.remove("browser")) {
@@ -638,6 +645,7 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
             node,
             upstream,
             model,
+            builder_model,
             vault_env,
             vault_profile,
             browser,
@@ -645,6 +653,24 @@ fn parse_runner_config(raw: &[u8]) -> LResult<(RunnerConfig, Map<String, Value>)
         },
         pins.clone(),
     ))
+}
+
+pub(crate) fn model_replacement(original: &Path, model: &str) -> LResult<Vec<u8>> {
+    if !is_valid_local_critic_model(model) {
+        return fail76("--model requires pc-llama-swap/<model-id>");
+    }
+    let bytes = read_private_file(original, "runner snapshot", 16384)?;
+    let mut value = deserialize_strict_json(&bytes).map_err(|e| (76, e))?;
+    if !value.is_object() {
+        return fail76("invalid runner snapshot");
+    }
+    value["builder_model"] = json!(model);
+    let replacement = serde_json::to_vec(&value).map_err(|e| (76, e.to_string()))?;
+    if replacement.len() > 16384 {
+        return fail76("oversized runner snapshot");
+    }
+    parse_runner_config(&replacement)?;
+    Ok(replacement)
 }
 
 /// Validate the exact bytes that will become the new run-local snapshot. The old
@@ -1265,13 +1291,14 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
 
     let cfg_bytes = read_private_file(&args.config, "runner config", 16384)?;
     let (cfg, _pins) = parse_runner_config(&cfg_bytes)?;
+    let builder_model = cfg.builder_model.as_deref().unwrap_or(&cfg.model);
     if args.local_only || critic_model.is_some() {
         let flag = if critic_model.is_some() {
             "--critic-model"
         } else {
             "--local-only"
         };
-        if !is_valid_local_critic_model(&cfg.model) {
+        if !is_valid_local_critic_model(builder_model) {
             return fail76(format!(
                 "{flag} requires a pinned pc-llama-swap/<safe_single_id> builder model"
             ));
@@ -1280,7 +1307,7 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
             return fail76(format!("{flag} requires upstream {CRITIC_UPSTREAM}"));
         }
     }
-    let active_model = critic_model.as_deref().unwrap_or(&cfg.model);
+    let active_model = critic_model.as_deref().unwrap_or(builder_model);
     let proj_dir = check_private_dir(&args.project_dir, "project directory")?;
 
     let approved_base = read_trimmed_private(&proj_dir.join("approved_base"), "approved_base")?;
@@ -1299,7 +1326,15 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
                 Some(cm) => {
                     sandbox_pi_critic_models(&bytes, cm, args.critic_image, args.context_window)
                 }
-                None => sandbox_pi_models(&bytes, args.context_window),
+                None => sandbox_pi_models(&bytes, args.context_window).and_then(|derived| {
+                    if cfg.builder_model.is_none() {
+                        return Ok(derived);
+                    }
+                    let mut val = deserialize_strict_json(&derived).map_err(|e| e.to_string())?;
+                    val["providers"]["9router"]["models"][0]["id"] = json!(builder_model);
+                    val["providers"]["9router"]["models"][0]["name"] = json!(builder_model);
+                    serde_json::to_vec(&val).map_err(|e| e.to_string())
+                }),
             }
             .map_err(|e| (76, e))?;
             (p, derived)
@@ -1859,6 +1894,25 @@ fn run_inner(args: LaunchArgs) -> LResult<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_model_requires_explicit_safe_provider_and_id() {
+        for valid in ["pc-llama-swap/Qwen-3", "pc-llama-swap/Muse-Glimmer-1.5-30B"] {
+            assert!(is_valid_local_critic_model(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "model",
+            "/model",
+            "provider/",
+            "provider/../model",
+            "provider/..",
+            "provider/a b",
+            "provider/model/extra",
+        ] {
+            assert!(!is_valid_local_critic_model(invalid), "{invalid}");
+        }
+    }
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct TempDir {

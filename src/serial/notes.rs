@@ -211,6 +211,59 @@ pub(super) fn at_final_check(plan: &str) -> bool {
     next_item(plan).is_some() && work_before_checks(plan) == 0
 }
 
+// Only reuse observations for this exact approved checklist and tree.
+pub(super) fn check_batch(text: &str, header: &str) -> Option<Vec<String>> {
+    let mut lines = text.lines();
+    if lines.next()? != header {
+        return None;
+    }
+    let mut pending = Vec::new();
+    for line in lines.filter(|s| !s.trim().is_empty()) {
+        if let Some(label) = line.strip_prefix("- [ ] ") {
+            pending.push(label.to_owned());
+        } else {
+            let (label, value) = line.strip_prefix("- [x] ")?.split_once(" => ")?;
+            if label.trim().is_empty() || matches!(value.trim(), "" | "pass" | "todo") {
+                return None;
+            }
+        }
+    }
+    Some(pending)
+}
+
+pub(super) fn check_advanced(old: &str, new: &str, header: &str) -> bool {
+    let Some(open) = check_batch(new, header) else {
+        return false;
+    };
+    let done = |s: &str| s.lines().filter(|l| l.starts_with("- [x] ")).count();
+    if done(new) == 0 {
+        return false;
+    }
+    if old.lines().next() != Some(header) {
+        return true;
+    }
+    let labels = |s: &str| {
+        s.lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                l.get(6..)
+                    .unwrap_or_default()
+                    .split(" => ")
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    check_batch(old, header).is_some_and(|before| open.len() < before.len())
+        && labels(old) == labels(new)
+        && old
+            .lines()
+            .filter(|l| l.starts_with("- [x] "))
+            .all(|l| new.lines().any(|n| n == l))
+}
+
 pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     let plan = accepted.unwrap_or_default();
     let Some(item) = next_item(plan) else {
@@ -219,7 +272,7 @@ pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     // Not for the final journey: that one must really be performed.
     let equivalent = " If an item names an exact command that cannot work here, an equivalent check counts: record both in findings.md.";
     let check = match work_before_checks(plan) {
-        0 => "Final check: check every requirement this item covers, not only the main journey. If it names no area, it covers the whole goal. Before testing, rewrite findings.md as a list of every such requirement in the goal and its specs, in source order: a few words and `todo` each. Include finished items: goal and specs outrank ticks, tests, code and notes. Then go down the list through the real interface with real defaults. Choose each check so a missing or broken feature would give a different result. Replace each `todo` one at a time with the input and the value you saw, never just `pass`. When a check fails, reread the exact sentence; call the check wrong only if it says so. Otherwise fix the code and any test that disagrees. If you changed code: after small fixes insert one ticked line naming them before this item, or for a larger gap insert an open step, and leave this item open so a fresh session repeats the whole check. If no `todo` is left and you changed no code, tick this item `- [x]` in plan.md now (leaving it open with no code changes fails the run as no_progress).".to_string(),
+        0 => "Final check: check every requirement this item covers, not only the main journey. If it names no area, it covers the whole goal. Continue a matching final-check batch if supplied; otherwise list every such requirement in the goal and its specs in findings.md in source order. An unchecked row means `todo`. Include finished items: goal and specs outrank ticks, tests, code and notes. Then go down the list through the real interface with real defaults. Choose each check so a missing or broken feature would give a different result. Replace each `todo` one at a time with the input and the value you saw, never just `pass`. When a check fails, reread the exact sentence; call the check wrong only if it says so. Otherwise fix the code and any test that disagrees. If you changed code: after small fixes insert one ticked line naming them before this item, or for a larger gap insert an open step, and leave this item open so a fresh session repeats the whole check. If no `todo` is left and you changed no code, tick this item `- [x]` in plan.md now (leaving it open with no code changes fails the run as no_progress).".to_string(),
         2.. if batch => format!(
             "Start here, then keep going through the related items after it: stopping early costs a fresh session. Stop before the first final check. Predict and run a focused check for each; record results in findings.md. Tick only the verified prefix.{equivalent}"
         ),

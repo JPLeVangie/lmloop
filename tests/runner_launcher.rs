@@ -1690,7 +1690,8 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "oc-critic-1", part
         "opencode": mock_oc,
         "node": fx.node,
         "upstream": "https://9router.levangie.dev/v1/chat/completions",
-        "model": "pc-llama-swap/builder-1",
+        "model": "pc-llama-swap/original",
+        "builder_model": "pc-llama-swap/builder-1",
         "vault_env": fx.vault_env,
         "vault_profile": "default",
         "sha256": {

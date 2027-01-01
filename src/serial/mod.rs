@@ -1089,15 +1089,24 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     };
     let batch = !planning && notes::batching(&c.st);
     let at_final = !planning
-        && c.st
-            .policy
-            .loop_
-            .as_ref()
-            .is_some_and(|l| l.require_plan_approval && l.batch_related)
+        && c.st.policy.loop_.as_ref().is_some_and(|l| {
+            l.require_plan_approval
+                && (l.batch_related
+                    || accepted
+                        .as_deref()
+                        .and_then(next_item)
+                        .is_some_and(|item| item.trim_start().starts_with("Final check")))
+        })
         && accepted.as_deref().is_some_and(notes::at_final_check);
+    let check_header = format!("# Check v{plan_before} {}", short(&repo.head));
+    let batching_checks =
+        at_final && matches!(stage, None | Some(Stage::Build)) && c.st.partial_retry.is_none();
+    let pending = findings
+        .as_deref()
+        .and_then(|s| notes::check_batch(s, &check_header));
     // Let a final check form its own expectation, without injecting the
     // implementer's verdict. Keep the notes on disk and include them on retries.
-    let final_check = batch && at_final;
+    let final_check = batch && at_final && pending.is_none();
     let context_cutoff = c.st.loop_state.as_ref().and_then(|ls| ls.context_tokens);
     let task_prompt = format!(
         "{}{}{}{}{}",
@@ -1166,6 +1175,15 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             prompt.push_str(&format!("\nPrevious final-check session ran out of room at {tokens} tokens. Reuse the harness notes in findings, run one compact verification script, update findings and tick the item if every check passes (or fix a real defect in the repo) before running out of room.\n"));
         } else {
             prompt.push_str(&format!("\nPrevious session ran out of room at {tokens} tokens. Continue the same item in smaller steps. Write a small working piece to disk first instead of designing it all up front. Verify retained work before ticking.\n"));
+        }
+    }
+    if batching_checks {
+        prompt.push_str(&format!("\nFinal-check batch: findings.md must start with this exact line:\n{check_header}\nUse one `- [ ] label` per requirement. Preserve this batch's existing labels, order and observations. Check only the first four open rows through real defaults. Start a compact probe immediately; avoid broad reads and large outputs. After EACH observation immediately save `- [x] label => input and observed value` in findings.md. If rows remain after the batch, leave plan.md unchanged and end the session normally. Only tick the plan when all requirements pass; fixes require a fresh check.\n"));
+        if let Some(rows) = &pending {
+            prompt.push_str(&format!(
+                "Continue without rebuilding the list. Next rows: {:?}\n",
+                &rows[..rows.len().min(4)]
+            ));
         }
     }
     if planning
@@ -1304,6 +1322,18 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         return Ok(Some(f));
     }
     let fresh_findings = previous != c.st.loop_state.as_ref().map(|ls| ls.findings_version);
+    let mut advanced = false;
+    let had_open = batching_checks && pending.as_ref().is_some_and(|rows| !rows.is_empty());
+    let mut unfinished = had_open;
+    if batching_checks
+        && fresh_findings
+        && let Some(new) = accepted_findings(c)?
+    {
+        advanced =
+            notes::check_advanced(findings.as_deref().unwrap_or_default(), &new, &check_header);
+        unfinished = (had_open && !advanced)
+            || notes::check_batch(&new, &check_header).is_some_and(|rows| !rows.is_empty());
+    }
     if rec.outcome == Outcome::Cancelled {
         return stop_now(c, id, "the worker");
     }
@@ -1340,6 +1370,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
                 );
             }
             return record_handoff(c, id, tokens, &rec);
+        }
+        if advanced {
+            c.st.loop_state.as_mut().unwrap().context_tokens = None;
         }
         return context_handoff(c, &repo, &t, planning, tokens, &rec);
     }
@@ -1381,6 +1414,23 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     let snap = match repo.capture(&scopes, &scratch) {
         Ok(s) => s,
         Err(e) if looped && !must_change && e.kind == "no_changes" => {
+            if unfinished {
+                if !advanced {
+                    return c.fail(id, "no_progress", "final check needs new observations");
+                }
+                let checked = Repo::open(&active_repo)?;
+                if checked.head != repo.head || checked.ref_name != repo.ref_name {
+                    return c.fail(id, "head_moved", "repository moved during final check");
+                }
+                c.st.phase = RunPhase::Idle;
+                c.save()?;
+                c.emit(
+                    "check_checkpoint",
+                    Some(id),
+                    json!({"plan_version":plan_before}),
+                )?;
+                return Ok(None);
+            }
             return no_diff(c, &active_repo, &repo.head, id, plan_before, fresh_findings);
         }
         Err(e) => return c.fail(id, e.kind, &e.message),
@@ -2040,7 +2090,7 @@ fn begin(
 /// checkout guard, state checks, retained-work snapshot, and journal recovery have
 /// all succeeded — right before `drive` begins executing tasks.
 pub fn resume_with_ready(store: &Store, run_id: &str, on_ready: impl FnOnce()) -> Result<Finish> {
-    resume_with_options(store, run_id, None, false, on_ready)
+    resume_with_options(store, run_id, None, false, None, on_ready)
 }
 
 pub fn resume_with_options(
@@ -2048,6 +2098,7 @@ pub fn resume_with_options(
     run_id: &str,
     idle_secs: Option<u64>,
     pi: bool,
+    model: Option<&str>,
     on_ready: impl FnOnce(),
 ) -> Result<Finish> {
     if idle_secs.is_some_and(|n| n == 0 || n > MAX_TIMEOUT_SECS) {
@@ -2083,7 +2134,45 @@ pub fn resume_with_options(
             )));
         }
     }
-    let replacement = if pi {
+    if pi && model.is_some() {
+        return Ok(Finish::Usage("--pi and --model cannot be combined".into()));
+    }
+    let replacement = if let Some(model) = model {
+        if !matches!(st.phase, RunPhase::Failed | RunPhase::Stopped)
+            || st.loop_state.is_none()
+            || st.resume_pending.is_some()
+        {
+            return Ok(Finish::Usage(
+                "--model requires a failed or stopped loop with no pending resume".into(),
+            ));
+        }
+        let argv = &st.policy.worker.argv;
+        if !is_runner_launch(argv) || argv.get(3).map(String::as_str) != Some("--config") {
+            return Ok(Finish::Usage(
+                "--model requires a saved runner launch".into(),
+            ));
+        }
+        let Some(path) = argv.get(4).map(Path::new) else {
+            return Ok(Finish::Usage(
+                "--model requires a saved runner snapshot".into(),
+            ));
+        };
+        if path.parent() != Some(dir.as_path())
+            || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n == RUNNER_SNAPSHOT
+                    || ((n.starts_with("runner-pi-") || n.starts_with("runner-model-"))
+                        && n.ends_with(".json"))
+            })
+        {
+            return Ok(Finish::Usage(
+                "--model requires a run-local runner snapshot".into(),
+            ));
+        }
+        match crate::runner::launcher::model_replacement(path, model) {
+            Ok(bytes) => Some(bytes),
+            Err((_, msg)) => return Ok(Finish::Usage(msg)),
+        }
+    } else if pi {
         if !matches!(st.phase, RunPhase::Failed | RunPhase::Stopped)
             || st.loop_state.is_none()
             || st.resume_pending.is_some()
@@ -2369,12 +2458,18 @@ pub fn resume_with_options(
                     "evidence": archive, "previous_idle_secs": previous_idle, "idle_secs": idle_secs.or(previous_idle) });
                 if let Some(bytes) = replacement {
                     // Publish the new argv with the retry intent. Crash recovery never rereads live config.
-                    let name = format!("runner-pi-{}.json", state::now_nanos());
+                    let kind = if pi { "pi" } else { "model" };
+                    let name = format!("runner-{kind}-{}.json", state::now_nanos());
                     let path = dir.join(&name);
                     write_new_private(&path, &bytes)?;
                     c.st.policy.worker.argv[4] = path.to_string_lossy().into_owned();
                     retry["runner_snapshot"] = json!(name);
-                    retry["harness"] = json!("pi");
+                    if pi {
+                        retry["harness"] = json!("pi");
+                    }
+                    if let Some(model) = model {
+                        retry["model"] = json!(model);
+                    }
                 }
                 c.st.partial_retry = partial_retry;
                 c.st.resume_pending = Some(retry.clone());

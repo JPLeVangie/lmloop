@@ -171,6 +171,9 @@ struct FixtureResumeArgs {
     /// Switch a failed or stopped OpenCode loop to this project's Pi profile. Keep the original snapshot.
     #[arg(long)]
     pi: bool,
+    /// Change the local builder for this failed or stopped run (pc-llama-swap/model-id).
+    #[arg(long, conflicts_with = "pi")]
+    model: Option<String>,
 }
 
 #[derive(Args)]
@@ -304,7 +307,14 @@ fn dispatch(cli: Cli, explicit_root: bool) -> Result<u8, Error> {
             match state::validate_run_id(&a.run_id) {
                 Ok(id) => finish(
                     &id,
-                    serial::resume_with_options(&store, &id, a.idle_secs, a.pi, || {})?,
+                    serial::resume_with_options(
+                        &store,
+                        &id,
+                        a.idle_secs,
+                        a.pi,
+                        a.model.as_deref(),
+                        || {},
+                    )?,
                 ),
                 Err(m) => Ok(usage_error(&m)),
             }

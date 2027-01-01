@@ -135,9 +135,18 @@ fn stopped_loop_can_switch_to_pi_after_a_context_handoff() {
     );
 }
 
+#[test]
+fn model_resume_keeps_original_and_survives_plain_resume() {
+    check_switch("failed", "exit 1\n", true);
+}
+
 fn check_pi_resume(phase: &str, end: &str) {
+    check_switch(phase, end, false);
+}
+
+fn check_switch(phase: &str, end: &str, model: bool) {
     use common::write_private;
-    let e = Env::new(&format!("pi-resume-{phase}"));
+    let e = Env::new(&format!("switch-{model}-{phase}"));
     let root = &e.0;
     for dir in ["cfg", "project", "bundle"] {
         mkdir_private(&root.join(dir));
@@ -171,11 +180,46 @@ fn check_pi_resume(phase: &str, end: &str) {
     use lmloop::runner::launcher::{hash_dir_tree, hash_file};
     let pin = hash_file(&tool).unwrap();
     let mut cfg = json!({"node":tool,"vault_env":tool,"model":"agent-local","vault_profile":"apps","upstream":"https://9router.example/v1/chat/completions","sha256":{"node":pin,"vault_env":pin},"harness":"opencode"});
+    if model {
+        cfg["opencode"] = json!(tool);
+        cfg["sha256"]["opencode"] = json!(pin);
+        cfg["sha256"]["opencode_config"] = json!(pin);
+    }
     let original = cfg.to_string();
     write_private(&runner, &original);
     e.act(1, &format!("echo partial > src/a.txt\n{end}"));
     e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
     assert_eq!(e.run_json()["phase"], phase);
+    if model {
+        let before = e.run_json();
+        let id = "pc-llama-swap/Muse-Glimmer-1.5-30B";
+        assert!(
+            !e.lmloop(&["resume", "r1", "--model", "other/model"])
+                .status
+                .success()
+        );
+        assert_eq!(before, e.run_json());
+        e.act(2, "exit 1\n");
+        let out = e.lmloop(&["resume", "r1", "--model", id]);
+        assert_eq!(out.status.code(), Some(10), "{out:?}");
+        cfg["builder_model"] = json!(id);
+        assert_eq!(
+            fs::read_to_string(root.join("used")).unwrap(),
+            cfg.to_string()
+        );
+        e.act(3, "echo verified > src/a.txt\necho '- [x] step' > $plan\n");
+        let out = e.lmloop(&["resume", "r1"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("used")).unwrap(),
+            cfg.to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(e.dir().join("runner.json")).unwrap(),
+            original
+        );
+        return;
+    }
     let models = root.join("project/pi-models.json");
     write_private(&models,&json!({"providers":{"9router":{"baseUrl":"http://127.0.0.1:18080/v1","api":"openai-completions","apiKey":"synthetic","models":[{"id":"agent-local","input":["text"]}]}}}).to_string());
     let bundle = root.join("bundle");
@@ -1905,6 +1949,50 @@ fn dirty_critic_handoff_rejects_with_critic_changed() {
     assert_eq!(st["failure"]["reason"], "critic_changed");
     assert_eq!(st["done"].as_array().unwrap().len(), 1);
     assert_eq!(e.prompts(), 5);
+}
+
+#[test]
+fn unbatched_review_keeps_final_check_progress_across_cutoffs_and_clean_sessions() {
+    let e = Env::new("check-batches");
+    let m = e.manifest(12);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    e.act(
+        1,
+        &format!("{RPLAN}echo '- [ ] Final check, verify' >> $plan\n"),
+    );
+    e.act(
+        2,
+        "echo built > src/a.txt\necho built > $findings\nsed -i '1s/\\[ \\]/[x]/' $plan\n",
+    );
+    let start = "echo \"# Check v2 $(git rev-parse HEAD | cut -c1-12)\" > $findings\n";
+    e.act(
+        3,
+        &format!("{start}printf '%s\\n' '- [ ] A' '- [ ] B' '- [ ] C' >> $findings\n{OC_FULL}"),
+    );
+    e.act(
+        4,
+        &format!(
+            "{start}printf '%s\\n' '- [x] A => click opened' '- [ ] B' '- [ ] C' >> $findings\n{}",
+            OC_FULL.replace("oc_first", "oc_second")
+        ),
+    );
+    e.act(5, &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] B => tab focused' '- [ ] C' >> $findings\n"));
+    e.act(6, &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] B => tab focused' '- [x] C => esc closed' >> $findings\nsed -i '2s/\\[ \\]/[x]/' $plan\n"));
+    assert_eq!(
+        e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()])
+            .status
+            .code(),
+        Some(12)
+    );
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(e.kinds("check_checkpoint").len(), 1);
+    assert!(e.prompt(6).contains("Next rows: [\"C\"]"));
+    assert_eq!(st["done"].as_array().unwrap().len(), 1);
 }
 
 #[test]
