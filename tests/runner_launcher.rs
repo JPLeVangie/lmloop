@@ -1776,5 +1776,8 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "oc-critic-1", part
         String::from_utf8_lossy(&o3.stderr),
         String::from_utf8_lossy(&o3.stdout)
     );
-    assert_eq!(fs::read_to_string(fx.repo.join("builder-ok.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        fs::read_to_string(fx.repo.join("builder-ok.txt")).unwrap(),
+        "ok\n"
+    );
 }

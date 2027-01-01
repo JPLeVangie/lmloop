@@ -2239,8 +2239,14 @@ mod tests {
         let mut bad: Value = serde_json::from_slice(policy).unwrap();
         bad["snapshots"] = Value::Bool(true);
         assert!(
-            sandbox_opencode_config(bad.to_string().as_bytes(), "agent-local", false, false, None)
-                .is_err()
+            sandbox_opencode_config(
+                bad.to_string().as_bytes(),
+                "agent-local",
+                false,
+                false,
+                None
+            )
+            .is_err()
         );
     }
 }

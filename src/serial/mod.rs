@@ -1008,6 +1008,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     let id = t.id.as_str();
     let stage = quality::stage(&c.st);
     let critic = stage.is_some_and(Stage::critic);
+    // Revise saves the plan and contracts before validating review.json. On
+    // retry the next stage is Build, but approval still requires a fresh summary.
+    let summary_only = planning && stage == Some(Stage::Build);
     let report = if critic {
         let path =
             c.st.plan
@@ -1294,7 +1297,10 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         return Ok(Some(f));
     }
     let previous = c.st.loop_state.as_ref().map(|ls| ls.findings_version);
-    if !critic && let Some(f) = ingest_findings(c, id)? {
+    if !critic
+        && !summary_only
+        && let Some(f) = ingest_findings(c, id)?
+    {
         return Ok(Some(f));
     }
     let fresh_findings = previous != c.st.loop_state.as_ref().map(|ls| ls.findings_version);
@@ -1355,6 +1361,9 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
 
     if let Some(dir) = report {
         return quality::verdict(c, id, &dir);
+    }
+    if summary_only {
+        return park_for_review(c, id, &repo.head);
     }
     if planning {
         if let Some(f) = ingest_plan(c, id, false, false)? {

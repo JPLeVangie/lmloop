@@ -92,13 +92,27 @@ pub(super) fn stage(st: &RunState) -> Option<Stage> {
     st.loop_state.as_ref()?.quality.as_ref().map(|q| q.stage)
 }
 
-fn bounded_text(s: &str, max: usize) -> bool {
+fn safe_text(s: &str) -> bool {
     !s.trim().is_empty()
-        && s.len() <= max
         && !s.contains('\0')
         && !s
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
+fn bounded_text(s: &str, max: usize) -> bool {
+    s.len() <= max && safe_text(s)
+}
+
+fn clip_utf8(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max {
+        trimmed.to_string()
+    } else {
+        trimmed[..trimmed.floor_char_boundary(max)]
+            .trim_end()
+            .to_string()
+    }
 }
 
 pub(super) fn valid(l: &LoopConfig, ls: &LoopState) -> bool {
@@ -215,7 +229,7 @@ pub(super) fn prompt(c: &Ctx, original: String, report_dir: Option<&Path>) -> Re
             Stage::Revise => {
                 let critique = q.critique.as_deref().unwrap_or("Address critic feedback.");
                 Ok(format!(
-                    "{original}\n\nRevise both plan.md and {contracts_path} (max {MAX_CONTRACTS_BYTES} bytes) to address this critique:\n{critique}"
+                    "{original}\n\nRevise both plan.md and {contracts_path} (max {MAX_CONTRACTS_BYTES} bytes) to address this critique:\n{critique}\n\nBefore finishing, write a fresh review.json for the revised plan in the same directory. The draft summary was removed. Verify all three files."
                 ))
             }
             Stage::Build => Ok(format!(
@@ -298,7 +312,7 @@ pub(super) fn prompt(c: &Ctx, original: String, report_dir: Option<&Path>) -> Re
     };
 
     Ok(format!(
-        "INDEPENDENT CRITIC SESSION ({:?}): Do not modify repository files.\nAllowed scopes: {scopes}.{}\n{}{}\n\nAccepted plan:\n{plan_text}\n\nTask:\n{task_desc}\n\nWrite ONLY a JSON object to {verdict_path} (max {MAX_VERDICT_BYTES} bytes) with keys:\n{{\"verdict\": \"approve\"|\"revise\"|\"repair\"|\"improve\"|\"accept\"|\"compare\", \"summary\": \"...\", \"issues\": [\"...\" (at most 8 concise strings, each <= {MAX_NOTE_BYTES} bytes)], \"winner\": \"A\"|\"B\"|\"T\" (only for compare)}}",
+        "INDEPENDENT CRITIC SESSION ({:?}): Do not modify repository files.\nAllowed scopes: {scopes}.{}\n{}{}\n\nAccepted plan:\n{plan_text}\n\nTask:\n{task_desc}\n\nWrite ONLY a JSON object to {verdict_path} (max {MAX_VERDICT_BYTES} bytes) with keys:\n{{\"verdict\": \"approve\"|\"revise\"|\"repair\"|\"improve\"|\"accept\"|\"compare\", \"summary\": \"...\" (concise, <= {MAX_NOTE_BYTES} bytes), \"issues\": [\"...\" (at most 8 concise strings, each <= {MAX_NOTE_BYTES} bytes)], \"winner\": \"A\"|\"B\"|\"T\" (only for compare)}}",
         q.stage,
         objective_block(&c.st.policy),
         review_block(&c.st, false, review),
@@ -422,11 +436,11 @@ fn parse_verdict(bytes: &[u8]) -> std::result::Result<Verdict, String> {
         return Err("oversize".into());
     }
     let val = deserialize_strict_json(bytes)?;
-    let v: Verdict = serde_json::from_value(val).map_err(|e| format!("malformed: {e}"))?;
-    if !bounded_text(&v.summary, MAX_NOTE_BYTES) {
+    let mut v: Verdict = serde_json::from_value(val).map_err(|e| format!("malformed: {e}"))?;
+    if !safe_text(&v.summary) {
         return Err("invalid summary".into());
     }
-    if v.issues.len() > 8 || v.issues.iter().any(|i| !bounded_text(i, MAX_NOTE_BYTES)) {
+    if v.issues.len() > 8 || v.issues.iter().any(|i| !safe_text(i)) {
         return Err("invalid issues".into());
     }
     if let Some(w) = v.winner
@@ -434,11 +448,18 @@ fn parse_verdict(bytes: &[u8]) -> std::result::Result<Verdict, String> {
     {
         return Err("invalid winner".into());
     }
+    // File size is already capped at MAX_VERDICT_BYTES; clip verbose safe text rather than
+    // failing a valid verdict because a local model wrote >2048 bytes of evidence.
+
+    v.summary = clip_utf8(&v.summary, MAX_NOTE_BYTES);
+    for issue in &mut v.issues {
+        *issue = clip_utf8(issue, MAX_NOTE_BYTES);
+    }
     Ok(v)
 }
 
 fn format_note(v: &Verdict, max_issues: usize) -> String {
-    let mut out = v.summary.trim().to_string();
+    let mut out = clip_utf8(&v.summary, MAX_NOTE_BYTES);
     for issue in v.issues.iter().take(max_issues) {
         let next = format!("{out}\n- {}", issue.trim());
         if next.len() > MAX_NOTE_BYTES {
@@ -615,6 +636,49 @@ mod tests {
         let good = br#"{"verdict":"compare","summary":"A is cleaner","winner":"T"}"#;
         let parsed = parse_verdict(good).unwrap();
         assert_eq!(parsed.winner, Some('T'));
+    }
+
+    #[test]
+    fn verdict_parser_clips_verbose_safe_text_and_rejects_unsafe() {
+        let long_summary = format!("{}é{}", "a".repeat(MAX_NOTE_BYTES - 1), "z".repeat(200));
+        let long_issue = format!("{}—{}", "b".repeat(MAX_NOTE_BYTES), "y".repeat(50));
+        let payload = json!({
+            "verdict": "repair",
+            "summary": long_summary,
+            "issues": [long_issue],
+        })
+        .to_string();
+        assert!(payload.len() <= MAX_VERDICT_BYTES);
+        let parsed = parse_verdict(payload.as_bytes()).unwrap();
+        assert_eq!(parsed.summary, "a".repeat(MAX_NOTE_BYTES - 1));
+        assert_eq!(parsed.issues[0], "b".repeat(MAX_NOTE_BYTES));
+        let unsafe_tail = json!({"verdict":"repair", "summary":"ok",
+            "issues":[format!("{}\0", "b".repeat(MAX_NOTE_BYTES))]});
+        assert!(parse_verdict(unsafe_tail.to_string().as_bytes()).is_err());
+        assert!(format_note(&parsed, 3).len() <= MAX_NOTE_BYTES);
+
+        // Fail closed on empty, control chars, >8 issues, and file > MAX_VERDICT_BYTES.
+        let empty = br#"{"verdict":"approve","summary":"   ","issues":[]}"#;
+        assert!(parse_verdict(empty).is_err());
+
+        let ctrl = br#"{"verdict":"approve","summary":"ok\u0007","issues":[]}"#;
+        assert!(parse_verdict(ctrl).is_err());
+
+        let too_many = json!({
+            "verdict": "revise",
+            "summary": "ok",
+            "issues": ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
+        })
+        .to_string();
+        assert!(parse_verdict(too_many.as_bytes()).is_err());
+
+        let too_big = json!({
+            "verdict": "approve",
+            "summary": "x".repeat(MAX_VERDICT_BYTES + 1),
+            "issues": [],
+        })
+        .to_string();
+        assert!(parse_verdict(too_big.as_bytes()).is_err());
     }
 
     #[test]

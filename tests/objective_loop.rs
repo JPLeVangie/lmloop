@@ -1769,6 +1769,43 @@ fn audit_fixture(name: &str) -> (Env, PathBuf) {
 }
 
 #[test]
+fn local_review_resume_recovers_missing_summary_without_revising_or_building() {
+    let (e, m) = audit_fixture("missing-revision-summary");
+    e.act(
+        3,
+        "printf -- '- [ ] step v2\\n- [ ] Final check, verify\\n' > $plan\necho 'INV-1: a.txt holds v2' > \"$(dirname $plan)/CONTRACTS.md\"\n",
+    );
+    e.act(
+        4,
+        "echo '{\"decisions\":[\"v2\",\"b\",\"c\"],\"approach\":\"x2\",\"exclusions\":\"y\"}' > \"$(dirname $plan)/review.json\"\n",
+    );
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(10), "{out:?}");
+    let failed = e.run_json();
+    assert_eq!(failed["failure"]["reason"], "review_invalid");
+    assert_eq!(failed["plan"]["version"], 2);
+    assert_eq!(e.prompts(), 3);
+    let contracts = e.0.join("state/v1/runs/r1/contracts.v2.md");
+    let accepted = fs::read(&contracts).unwrap();
+
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "awaiting_plan_approval", "{}", st["failure"]);
+    assert_eq!(st["plan"], failed["plan"]);
+    assert_eq!(fs::read(contracts).unwrap(), accepted);
+    assert_eq!(e.prompts(), 4);
+    let retry = e.prompt(4);
+    assert!(retry.contains("Write only a review summary"));
+    assert!(retry.contains("step v2"));
+    assert!(!retry.contains("Write the checklist to"));
+    assert!(st["done"].as_array().unwrap().is_empty());
+    let pr = pending(&e);
+    assert_eq!(pr["decisions"], json!(["v2", "b", "c"]));
+    assert_eq!(pr["pending"], true);
+    assert_eq!(pr["approved"], false);
+}
+
+#[test]
 fn read_only_audit_context_cutoff_retries_once_stops_on_repeat_and_resumes_cleanly() {
     let (e, m) = audit_fixture("audit-context-retry");
     // A plausible verdict in a cut-off session must not advance the plan.
@@ -1816,7 +1853,11 @@ fn read_only_audit_context_cutoff_retries_once_stops_on_repeat_and_resumes_clean
     let head_before_resume = st["done"][0]["commit"].as_str().unwrap().to_string();
     e.act(
         7,
-        "echo '{\"verdict\":\"approve\",\"summary\":\"milestone ok\",\"issues\":[]}' > \"$(dirname $plan)/verdict.json\"\n",
+        &format!(
+            "printf '{{\"verdict\":\"approve\",\"summary\":\"{}\",\"issues\":[\"{}\"]}}' > \"$(dirname $plan)/verdict.json\"\n",
+            "a".repeat(2231),
+            "é".repeat(1100)
+        ),
     );
     e.act(
         8,
@@ -1970,4 +2011,21 @@ fn local_review_plan_edit_preserves_contracts_version_and_validates_verdict_kind
     assert_eq!(st["loop_state"]["review"]["revision"], 2);
     assert!(e.0.join("state/v1/runs/r1/contracts.v3.md").is_file());
     assert!(e.0.join("state/v1/runs/r1/contracts.v4.md").is_file());
+}
+
+#[test]
+fn local_review_accepts_verbose_critic_summary_and_states_limit_in_prompt() {
+    let (e, m) = audit_fixture("verbose-critic-summary");
+    let big = "evidence ".repeat(260); // > 2048 bytes, < 8192 bytes
+    e.act(
+        2,
+        &format!(
+            "printf '{{\"verdict\":\"revise\",\"summary\":\"{big}\",\"issues\":[\"tighten\"]}}' > \"$(dirname $plan)/verdict.json\"\n"
+        ),
+    );
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    let st = e.run_json();
+    assert_eq!(st["phase"], "awaiting_plan_approval", "{}", st["failure"]);
+    assert!(e.prompt(2).contains("(concise, <= 2048 bytes)"));
 }
