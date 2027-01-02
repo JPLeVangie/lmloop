@@ -1953,7 +1953,20 @@ fn dirty_critic_handoff_rejects_with_critic_changed() {
 
 #[test]
 fn unbatched_review_keeps_final_check_progress_across_cutoffs_and_clean_sessions() {
-    let e = Env::new("check-batches");
+    run_check_batches(false);
+}
+
+#[test]
+fn final_check_rejected_replacement_keeps_open_rows_on_resume() {
+    run_check_batches(true);
+}
+
+fn run_check_batches(replace: bool) {
+    let e = Env::new(if replace {
+        "check-replacement"
+    } else {
+        "check-batches"
+    });
     let m = e.manifest(12);
     let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
     v["loop"]["require_plan_approval"] = json!(true);
@@ -1969,17 +1982,29 @@ fn unbatched_review_keeps_final_check_progress_across_cutoffs_and_clean_sessions
     let start = "echo \"# Check v2 $(git rev-parse HEAD | cut -c1-12)\" > $findings\n";
     e.act(
         3,
-        &format!("{start}printf '%s\\n' '- [ ] A' '- [ ] B' '- [ ] C' >> $findings\n{OC_FULL}"),
+        &format!(
+            "{start}printf '%s\\n' '- [ ] A' '- [ ] B — todo' '- [ ] C' >> $findings\n{OC_FULL}"
+        ),
     );
     e.act(
         4,
         &format!(
-            "{start}printf '%s\\n' '- [x] A => click opened' '- [ ] B' '- [ ] C' >> $findings\n{}",
+            "{start}printf '%s\\n' '- [x] A => click opened' '- [ ] B — todo' '- [ ] C' >> $findings\n{}",
             OC_FULL.replace("oc_first", "oc_second")
         ),
     );
-    e.act(5, &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] B => tab focused' '- [ ] C' >> $findings\n"));
-    e.act(6, &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] B => tab focused' '- [x] C => esc closed' >> $findings\nsed -i '2s/\\[ \\]/[x]/' $plan\n"));
+    if replace {
+        e.act(5, &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] unrelated => observed' '- [ ] C' >> $findings\n"));
+    }
+    let checkpoint = if replace { 6 } else { 5 };
+    e.act(
+        checkpoint,
+        &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] extra => re-verified' '- [x] B: tab focused' '- [ ] C' >> $findings\n"),
+    );
+    e.act(
+        checkpoint + 1,
+        &format!("{start}printf '%s\\n' '- [x] A => click opened' '- [x] extra => re-verified' '- [x] B: tab focused' '- [x] C => esc closed' >> $findings\nsed -i '2s/\\[ \\]/[x]/' $plan\n"),
+    );
     assert_eq!(
         e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()])
             .status
@@ -1988,10 +2013,19 @@ fn unbatched_review_keeps_final_check_progress_across_cutoffs_and_clean_sessions
     );
     e.op().plan_decision("r1", true, 1, "").unwrap();
     e.op().resume("r1").unwrap();
+    if replace {
+        assert_eq!(e.run_json()["phase"], "failed");
+        assert_eq!(
+            e.kinds("findings_rejected").last().unwrap()["data"]["reason"],
+            "invalid_check_batch"
+        );
+        e.op().resume("r1").unwrap();
+        assert!(e.prompt(checkpoint).contains("Next rows: [\"B\", \"C\"]"));
+    }
     let st = e.run_json();
     assert_eq!(st["phase"], "complete", "{}", st["failure"]);
     assert_eq!(e.kinds("check_checkpoint").len(), 1);
-    assert!(e.prompt(6).contains("Next rows: [\"C\"]"));
+    assert!(e.prompt(checkpoint + 1).contains("Next rows: [\"C\"]"));
     assert_eq!(st["done"].as_array().unwrap().len(), 1);
 }
 

@@ -38,6 +38,8 @@
 //! collision is out of scope. Upgrade to a real digest if that ever matters.
 
 mod candidate;
+mod checks;
+
 mod notes;
 mod policy;
 mod quality;
@@ -1103,7 +1105,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         at_final && matches!(stage, None | Some(Stage::Build)) && c.st.partial_retry.is_none();
     let pending = findings
         .as_deref()
-        .and_then(|s| notes::check_batch(s, &check_header));
+        .and_then(|s| checks::Batch::parse(s, &check_header));
     // Let a final check form its own expectation, without injecting the
     // implementer's verdict. Keep the notes on disk and include them on retries.
     let final_check = batch && at_final && pending.is_none();
@@ -1179,7 +1181,8 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     }
     if batching_checks {
         prompt.push_str(&format!("\nFinal-check batch: findings.md must start with this exact line:\n{check_header}\nUse one `- [ ] label` per requirement. Preserve this batch's existing labels, order and observations. Check only the first four open rows through real defaults. Start a compact probe immediately; avoid broad reads and large outputs. After EACH observation immediately save `- [x] label => input and observed value` in findings.md. If rows remain after the batch, leave plan.md unchanged and end the session normally. Only tick the plan when all requirements pass; fixes require a fresh check.\n"));
-        if let Some(rows) = &pending {
+        if let Some(batch) = &pending {
+            let rows = &batch.open;
             prompt.push_str(&format!(
                 "Continue without rebuilding the list. Next rows: {:?}\n",
                 &rows[..rows.len().min(4)]
@@ -1315,25 +1318,24 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
         return Ok(Some(f));
     }
     let previous = c.st.loop_state.as_ref().map(|ls| ls.findings_version);
+    use checks::Progress;
+    let mut progress = if batching_checks {
+        checks::progress(pending.as_ref(), None, &check_header)
+    } else {
+        Progress::Normal
+    };
     if !critic
         && !summary_only
-        && let Some(f) = ingest_findings(c, id)?
+        && let Some(f) = ingest_findings(c, id, |text| {
+            if batching_checks {
+                progress = checks::progress(pending.as_ref(), Some(text), &check_header);
+            }
+            progress != Progress::Invalid
+        })?
     {
         return Ok(Some(f));
     }
     let fresh_findings = previous != c.st.loop_state.as_ref().map(|ls| ls.findings_version);
-    let mut advanced = false;
-    let had_open = batching_checks && pending.as_ref().is_some_and(|rows| !rows.is_empty());
-    let mut unfinished = had_open;
-    if batching_checks
-        && fresh_findings
-        && let Some(new) = accepted_findings(c)?
-    {
-        advanced =
-            notes::check_advanced(findings.as_deref().unwrap_or_default(), &new, &check_header);
-        unfinished = (had_open && !advanced)
-            || notes::check_batch(&new, &check_header).is_some_and(|rows| !rows.is_empty());
-    }
     if rec.outcome == Outcome::Cancelled {
         return stop_now(c, id, "the worker");
     }
@@ -1371,7 +1373,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
             }
             return record_handoff(c, id, tokens, &rec);
         }
-        if advanced {
+        if progress.advanced() {
             c.st.loop_state.as_mut().unwrap().context_tokens = None;
         }
         return context_handoff(c, &repo, &t, planning, tokens, &rec);
@@ -1413,11 +1415,21 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
     state::ensure_private_dir(&scratch, false)?;
     let snap = match repo.capture(&scopes, &scratch) {
         Ok(s) => s,
-        Err(e) if looped && !must_change && e.kind == "no_changes" => {
-            if unfinished {
-                if !advanced {
-                    return c.fail(id, "no_progress", "final check needs new observations");
-                }
+        Err(e) if looped && !must_change && e.kind == "no_changes" => match progress {
+            Progress::Invalid => {
+                return c.fail(
+                    id,
+                    "no_progress",
+                    "invalid final-check rows; previous checkpoint retained",
+                );
+            }
+            Progress::Pending => {
+                return c.fail(id, "no_progress", "final check needs new observations");
+            }
+            Progress::Normal | Progress::Finished => {
+                return no_diff(c, &active_repo, &repo.head, id, plan_before, fresh_findings);
+            }
+            Progress::Advanced => {
                 let checked = Repo::open(&active_repo)?;
                 if checked.head != repo.head || checked.ref_name != repo.ref_name {
                     return c.fail(id, "head_moved", "repository moved during final check");
@@ -1431,8 +1443,7 @@ fn task(c: &mut Ctx) -> Result<Option<Finish>> {
                 )?;
                 return Ok(None);
             }
-            return no_diff(c, &active_repo, &repo.head, id, plan_before, fresh_findings);
-        }
+        },
         Err(e) => return c.fail(id, e.kind, &e.message),
     };
     c.st.phase = RunPhase::Gate;

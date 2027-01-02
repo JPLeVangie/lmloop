@@ -211,59 +211,6 @@ pub(super) fn at_final_check(plan: &str) -> bool {
     next_item(plan).is_some() && work_before_checks(plan) == 0
 }
 
-// Only reuse observations for this exact approved checklist and tree.
-pub(super) fn check_batch(text: &str, header: &str) -> Option<Vec<String>> {
-    let mut lines = text.lines();
-    if lines.next()? != header {
-        return None;
-    }
-    let mut pending = Vec::new();
-    for line in lines.filter(|s| !s.trim().is_empty()) {
-        if let Some(label) = line.strip_prefix("- [ ] ") {
-            pending.push(label.to_owned());
-        } else {
-            let (label, value) = line.strip_prefix("- [x] ")?.split_once(" => ")?;
-            if label.trim().is_empty() || matches!(value.trim(), "" | "pass" | "todo") {
-                return None;
-            }
-        }
-    }
-    Some(pending)
-}
-
-pub(super) fn check_advanced(old: &str, new: &str, header: &str) -> bool {
-    let Some(open) = check_batch(new, header) else {
-        return false;
-    };
-    let done = |s: &str| s.lines().filter(|l| l.starts_with("- [x] ")).count();
-    if done(new) == 0 {
-        return false;
-    }
-    if old.lines().next() != Some(header) {
-        return true;
-    }
-    let labels = |s: &str| {
-        s.lines()
-            .skip(1)
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                l.get(6..)
-                    .unwrap_or_default()
-                    .split(" => ")
-                    .next()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-    };
-    check_batch(old, header).is_some_and(|before| open.len() < before.len())
-        && labels(old) == labels(new)
-        && old
-            .lines()
-            .filter(|l| l.starts_with("- [x] "))
-            .all(|l| new.lines().any(|n| n == l))
-}
-
 pub(super) fn focus_block(accepted: Option<&str>, batch: bool) -> String {
     let plan = accepted.unwrap_or_default();
     let Some(item) = next_item(plan) else {
@@ -522,7 +469,11 @@ pub(crate) fn findings_at(dir: &Path, version: u32) -> Result<Option<String>> {
 
 /// As `ingest_plan`, for the loop's findings: a bad file never fails the session and never
 /// replaces the last good version; only an orphaned engine version file fails closed.
-pub(super) fn ingest_findings(c: &mut Ctx, task: &str) -> Result<Option<Finish>> {
+pub(super) fn ingest_findings(
+    c: &mut Ctx,
+    task: &str,
+    accept: impl FnOnce(&str) -> bool,
+) -> Result<Option<Finish>> {
     let (Some(ps), Some(ls)) = (c.st.plan.clone(), c.st.loop_state.clone()) else {
         return Ok(None);
     };
@@ -548,6 +499,14 @@ pub(super) fn ingest_findings(c: &mut Ctx, task: &str) -> Result<Option<Finish>>
         Err(e) => return c.fail(task, "findings_invalid", &e.message),
     };
     if current.as_deref() == Some(text.as_str()) {
+        return Ok(None);
+    }
+    if !accept(&text) {
+        c.emit(
+            "findings_rejected",
+            Some(task),
+            json!({"reason":"invalid_check_batch", "version":ls.findings_version}),
+        )?;
         return Ok(None);
     }
     let Some(version) = ls.findings_version.checked_add(1) else {
