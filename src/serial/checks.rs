@@ -33,7 +33,7 @@ impl<'a> Batch<'a> {
         let mut seen = std::collections::BTreeSet::new();
         for line in lines.map(str::trim).filter(|s| !s.is_empty()) {
             let label = if let Some(row) = line.strip_prefix("- [ ] ") {
-                let label = row.trim().trim_end_matches(" — todo").trim();
+                let label = normalize_label(row.trim().trim_end_matches(" — todo"));
                 batch.open.push(label);
                 label
             } else {
@@ -46,8 +46,9 @@ impl<'a> Batch<'a> {
                 {
                     return None;
                 }
-                batch.observed.insert(label.trim(), value);
-                label.trim()
+                let label = normalize_label(label);
+                batch.observed.insert(label, value);
+                label
             };
             if label.is_empty() || !seen.insert(label) {
                 return None;
@@ -55,6 +56,10 @@ impl<'a> Batch<'a> {
         }
         (!seen.is_empty()).then_some(batch)
     }
+}
+
+fn normalize_label(label: &str) -> &str {
+    label.trim().trim_end_matches('.').trim_end()
 }
 
 // Compare identities, not row positions or counts. Extra observations are fine;
@@ -142,5 +147,19 @@ mod tests {
         ] {
             assert_eq!(progress(Some(&old), Some(bad), H), Invalid);
         }
+    }
+
+    #[test]
+    fn final_check_tolerates_trailing_period_when_closing_open_item() {
+        let old = Batch::parse(
+            "# Check v11 abc\n- [x] SELECT: done => observed\n- [ ] VISUAL: distinct look.\n- [ ] OFFLINE: caches shell.",
+            "# Check v11 abc",
+        )
+        .unwrap();
+        let next = "# Check v11 abc\n- [x] SELECT: done => observed\n- [x] VISUAL: distinct look => pixel counts\n- [x] OFFLINE: caches shell => sw v23";
+        assert_eq!(
+            progress(Some(&old), Some(next), "# Check v11 abc"),
+            Finished
+        );
     }
 }
