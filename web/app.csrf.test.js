@@ -52,7 +52,7 @@ function load(config, extra = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, api, refresh, state, groupRuns, renderRuns, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, loadBeads, pickBead, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass, receiptLive, activityLine, collapseLines };", ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8") + "\n;globalThis.__t = { post, request, runAction, api, refresh, state, groupRuns, renderRuns, renderFacts, normalizeOptions, objectiveGap, launchRun, submitLaunch, loadLaunchOptions, loadBeads, pickBead, launchRows, planDecide, runPlan, renderPlan, renderNeeds, renderHandoff, renderProgress, parseChecklist, openConfirm, confirmDialog, dialogGap, syncDialog, renderActions, activityHeadline, phaseClass, receiptLive, activityLine, collapseLines };", ctx);
   const settle = async () => {
     for (let i = 0; i < 50 && ctx.__t.state.refreshing; i++) await new Promise((r) => setImmediate(r));
   };
@@ -106,6 +106,44 @@ test("oidc: merge sends CSRF token to /merge and merge receipt stays live on com
   const now = 1_000_000;
   assert.equal(t.receiptLive({ kind: "ok", text: "Merged.", at: now, phase: "complete", tag: "merge" }, "complete", now + 1), true);
   assert.equal(t.receiptLive({ kind: "ok", text: "Merged.", at: now, phase: "complete", tag: "merge" }, "complete", now + 10), false);
+});
+
+test("oidc: follow_up sends CSRF token + objective to /follow-up (202) and navigates to child", async () => {
+  const t = load(
+    { auth: "oidc", csrf: "tok", read_only: false },
+    {
+      fetch: (url, opts, respond) => {
+        if (url === "/api/config") return respond({ auth: "oidc", csrf: "tok", read_only: false });
+        if (url === "/api/runs/r1/follow-up") return respond({ id: "web-child1" }, 202);
+        return respond({ runs: [] });
+      },
+    },
+  );
+  const err = await t.runAction("r1", "follow_up", "tighten spacing");
+  assert.equal(err, null);
+  assert.equal(t.mutations().length, 1);
+  assert.equal(t.mutations()[0].url, "/api/runs/r1/follow-up");
+  assert.equal(t.mutations()[0].opts.headers["X-CSRF-Token"], "tok");
+  assert.deepEqual(JSON.parse(t.mutations()[0].opts.body), { objective: "tighten spacing" });
+  assert.equal(t.location.hash, "#/run/web-child1");
+  assert.equal(t.state.flashes.get("web-child1")?.kind, "ok");
+});
+
+test("follow_up: rejects non-202 or missing child id without navigating", async () => {
+  const t = load(
+    { auth: "oidc", csrf: "tok", read_only: false },
+    {
+      hash: "#/run/r1",
+      fetch: (url, _opts, respond) => {
+        if (url === "/api/config") return respond({ auth: "oidc", csrf: "tok", read_only: false });
+        if (url === "/api/runs/r1/follow-up") return respond({ id: "bad..id" }, 202);
+        return respond({ runs: [] });
+      },
+    },
+  );
+  const err = await t.runAction("r1", "follow_up", "fix typo");
+  assert.match(err, /bad_reply/);
+  assert.equal(t.location.hash, "#/run/r1");
 });
 
 test("read_only config blocks mutation", async () => {

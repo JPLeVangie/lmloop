@@ -664,6 +664,7 @@ pub enum RouteKind {
     Resume,
     PlanDecision,
     Merge,
+    FollowUp,
 }
 
 fn valid_run_id(s: &str) -> bool {
@@ -769,6 +770,19 @@ pub fn parse_write(kind: RouteKind, raw: &[u8]) -> Option<Vec<u8>> {
                 if note.len() > MAX_NOTE_BYTES {
                     return None;
                 }
+            }
+            serde_json::to_vec(&val).ok()
+        }
+        RouteKind::FollowUp => {
+            if obj.len() != 1 {
+                return None;
+            }
+            let objective = obj.get("objective")?.as_str()?;
+            if objective.len() > MAX_NOTE_BYTES
+                || has_disallowed_note_control(objective)
+                || objective.trim().is_empty()
+            {
+                return None;
             }
             serde_json::to_vec(&val).ok()
         }
@@ -993,6 +1007,9 @@ fn match_route(method: &Method, path: &str) -> Option<RouteKind> {
                 }
                 if let Some(id) = rest.strip_suffix("/merge") {
                     return valid_run_id(id).then_some(RouteKind::Merge);
+                }
+                if let Some(id) = rest.strip_suffix("/follow-up") {
+                    return valid_run_id(id).then_some(RouteKind::FollowUp);
                 }
             }
             None
@@ -1526,7 +1543,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<EdgeState>) -> Respon
         | RouteKind::Resume
         | RouteKind::Launch
         | RouteKind::PlanDecision
-        | RouteKind::Merge => {
+        | RouteKind::Merge
+        | RouteKind::FollowUp => {
             if !query.is_empty() {
                 return if is_launch {
                     lerr_resp(404, "not_found", &[])
@@ -1822,7 +1840,7 @@ async fn handle_write(
         audit(&session.sub, kind, path, out_status, &clean);
         return send_json(out_status, &out_val, &[]);
     }
-    if kind == RouteKind::Resume {
+    if matches!(kind, RouteKind::Resume | RouteKind::FollowUp) {
         let (status, data) = forward(
             state,
             Method::POST,
@@ -1877,6 +1895,16 @@ fn audit(sub: &str, kind: RouteKind, path: &str, status: u16, clean: &[u8]) {
         RouteKind::Merge => {
             let run = path.split('/').nth(3).unwrap_or("");
             eprintln!("lmloop edge: audit actor={actor} run={run} merge status={status}");
+        }
+        RouteKind::FollowUp => {
+            let run = path.split('/').nth(3).unwrap_or("");
+            let objective_bytes = body
+                .get("objective")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            eprintln!(
+                "lmloop edge: audit actor={actor} run={run} follow_up objective_bytes={objective_bytes} status={status}"
+            );
         }
         RouteKind::PlanDecision => {
             let run = path.split('/').nth(3).unwrap_or("");

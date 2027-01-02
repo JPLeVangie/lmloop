@@ -1495,6 +1495,35 @@ fn test_writes_resume_and_note_validation() {
             .status,
         400
     );
+    h.set_route(
+        "POST",
+        "/api/runs/r1/follow-up",
+        MockRoute::json(202, br#"{"id":"web-child"}"#),
+    );
+    assert_eq!(
+        h.call_owned(
+            "POST",
+            "/api/runs/r1/follow-up",
+            &ph,
+            br#"{"objective":"tighten spacing"}"#,
+            Some(HOST)
+        )
+        .status,
+        202
+    );
+    for bad in [
+        b"{}".as_slice(),
+        br#"{"objective":"   "}"#,
+        br#"{"objective":"ok","extra":1}"#,
+        br#"{"objective":"bad\u0007bell"}"#,
+        format!(r#"{{"objective":"{}"}}"#, "x".repeat(2001)).as_bytes(),
+    ] {
+        assert_eq!(
+            h.call_owned("POST", "/api/runs/r1/follow-up", &ph, bad, Some(HOST))
+                .status,
+            400
+        );
+    }
 }
 
 #[test]
@@ -1507,6 +1536,7 @@ fn test_writes_device_token_never_allowed_for_writes() {
         "/api/runs/r1/resume",
         "/api/runs/r1/plan-decision",
         "/api/runs/r1/merge",
+        "/api/runs/r1/follow-up",
     ] {
         let s = h
             .call(

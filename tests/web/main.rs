@@ -302,9 +302,13 @@ pub(crate) fn demo(a: &str) -> Value {
 
 pub(crate) fn wait_phase(a: &str, id: &str, phase: &str) -> Value {
     let t = Instant::now();
+    let settled = matches!(
+        phase,
+        "complete" | "failed" | "stopped" | "paused" | "awaiting_plan_approval"
+    );
     loop {
         let v = get(a, &format!("/api/runs/{id}")).json();
-        if v["phase"] == phase {
+        if v["phase"] == phase && (!settled || v["lease"]["state"] != "held") {
             return v;
         }
         assert!(

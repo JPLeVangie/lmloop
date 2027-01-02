@@ -65,6 +65,36 @@ pub fn launch(
     Ok(id)
 }
 
+/// Start a follow-up run adopting `parent_id`'s completed, unmerged worktree in a detached worker
+/// and return the child run id once parent and child are durably linked.
+/// BLOCKING like `launch`; `launch_pending` means it may still appear.
+pub fn follow_up(
+    root: &Path,
+    prefix: &str,
+    parent_id: &str,
+    objective: &str,
+) -> StateResult<String> {
+    let parent_id = state::validate_run_id(parent_id).map_err(|m| Error::new("usage", m))?;
+    let objective = serial::validate_follow_up_objective(objective)?;
+    let view = Operator::new(root).view(&parent_id)?;
+    if !view.actions.follow_up.available {
+        return Err(Error::new("unavailable", view.actions.follow_up.reason));
+    }
+    let id = new_id(prefix);
+    let job = WorkerJob::FollowUp {
+        parent_id,
+        run_id: id.clone(),
+        objective,
+    };
+    start(root, &job, || false)?.ok_or_else(|| {
+        Error::new(
+            "launch_pending",
+            "the follow-up has not created its run yet; check the run list before retrying",
+        )
+    })?;
+    Ok(id)
+}
+
 fn published(root: &Path, id: &str) -> bool {
     state::Store::new(root)
         .run_dir(id, false)
@@ -116,6 +146,11 @@ enum WorkerJob {
         policy: Box<serial::Policy>,
         project_id: String,
         one_shot: bool,
+    },
+    FollowUp {
+        parent_id: String,
+        run_id: String,
+        objective: String,
     },
 }
 
@@ -328,6 +363,35 @@ pub fn run(root: &Path, token: &str) -> StateResult<u8> {
                         "the launch was refused before a run was created".to_string(),
                     ),
                     Err(e) => (e.kind.to_string(), e.message),
+                };
+                let _ = write_private_json(&res_path, &WorkerReady::Err { kind, message });
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        WorkerJob::FollowUp {
+            parent_id,
+            run_id,
+            objective,
+        } => {
+            let ready = AtomicBool::new(false);
+            let res =
+                Operator::new(root).follow_up_with_ready(&parent_id, &run_id, &objective, || {
+                    ready.store(true, Ordering::SeqCst);
+                    let _ = write_private_json(&res_path, &WorkerReady::Ok);
+                });
+            if !ready.load(Ordering::SeqCst) {
+                let (kind, message) = match res {
+                    Err(e) => (e.kind.to_string(), e.message),
+                    Ok(o) => {
+                        let kind = match o.outcome {
+                            "checkout_busy" | "owned_elsewhere" => "busy",
+                            "no_run" => "no_run",
+                            "usage" => "usage",
+                            _ => "unavailable",
+                        };
+                        (kind.to_string(), o.message)
+                    }
                 };
                 let _ = write_private_json(&res_path, &WorkerReady::Err { kind, message });
                 return Ok(1);

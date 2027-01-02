@@ -1189,6 +1189,134 @@ fn reviewed_plan_starts_open_and_can_split_in_place() {
 }
 
 #[test]
+fn follow_up_adopts_worktree_parks_for_plan_approval_and_merges_full_branch() {
+    let e = Env::new("follow-up");
+    let wt_root = e.0.join("worktrees");
+    mkdir_private(&wt_root);
+    let m = e.manifest(4);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["worktree"] = json!({ "root": wt_root, "branch_prefix": "wt" });
+    v["loop"]["require_plan_approval"] = json!(false);
+    fs::write(&m, v.to_string()).unwrap();
+
+    // Parent completes in one session without upfront plan approval, leaving worktree unmerged.
+    e.act(
+        1,
+        "echo parent-work > src/a.txt\necho ok > $findings\nprintf -- '- [x] ship initial feature\\n' > $plan\n",
+    );
+    let out = e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+
+    let pview = e.op().view("r1").unwrap();
+    assert!(pview.complete);
+    assert!(pview.actions.follow_up.available);
+    assert!(pview.actions.merge.available);
+    assert_eq!(pview.followed_by, None);
+    let branch = pview.branch.clone().unwrap();
+
+    // Child planning session receives parent context and parks for approval even though parent
+    // had require_plan_approval = false.
+    e.act(
+        2,
+        "printf -- '- [ ] update b\\n' > $plan\nprintf '{\"decisions\":[\"update b only\",\"keep a untouched\",\"run gate\"],\"approach\":\"edit src/b.txt\",\"exclusions\":\"none\"}\\n' > $(dirname $plan)/review.json\n",
+    );
+    let mut ready = false;
+    let res = e
+        .op()
+        .follow_up_with_ready("r1", "r2", "also update src/b.txt", || ready = true)
+        .unwrap();
+    assert!(ready);
+    assert_eq!(res.outcome, "awaiting_plan_approval");
+    assert!(e.prompt(2).contains("Follow-up on completed run r1"));
+    assert!(e.prompt(2).contains("also update src/b.txt"));
+    assert!(e.prompt(2).contains("ship initial feature"));
+
+    // Parent is now linked and refuses both merge and a second follow-up.
+    let pview = e.op().view("r1").unwrap();
+    assert_eq!(pview.followed_by.as_deref(), Some("r2"));
+    assert!(!pview.actions.merge.available);
+    assert!(pview.actions.merge.reason.contains("continued by run r2"));
+    assert!(!pview.actions.follow_up.available);
+    assert!(
+        pview
+            .actions
+            .follow_up
+            .reason
+            .contains("continued by run r2")
+    );
+    assert!(
+        e.op()
+            .merge("r1")
+            .unwrap_err()
+            .message
+            .contains("continued by run r2")
+    );
+    assert!(
+        e.op()
+            .follow_up_with_ready("r1", "r3", "second follow-up", || {})
+            .unwrap_err()
+            .message
+            .contains("continued by run r2")
+    );
+    let fup_ev = e.kinds("follow_up_started");
+    assert_eq!(fup_ev.len(), 1);
+    assert_eq!(fup_ev[0]["data"]["child_run"], "r2");
+
+    // Child view shows parent link, same branch, and pending plan review.
+    let cview = e.op().view("r2").unwrap();
+    assert_eq!(cview.parent_run.as_deref(), Some("r1"));
+    assert_eq!(cview.branch.as_deref(), Some(branch.as_str()));
+    assert!(cview.plan_review.as_ref().unwrap().pending);
+
+    // Approve plan; first build session fails once, then failed-run resume succeeds and completes.
+    e.op().plan_decision("r2", true, 1, "").unwrap();
+    e.act(3, "exit 1\n");
+    let fail_res = e.op().resume("r2").unwrap();
+    assert_eq!(fail_res.outcome, "task_failed");
+    assert!(e.op().view("r2").unwrap().actions.resume.available);
+
+    e.act(
+        4,
+        "echo follow-up-work > src/b.txt\necho ok > $findings\nprintf -- '- [x] update b\\n' > $plan\n",
+    );
+    let ok_res = e.op().resume("r2").unwrap();
+    assert_eq!(ok_res.outcome, "complete");
+
+    let cview = e.op().view("r2").unwrap();
+    assert!(cview.complete);
+    assert!(cview.actions.merge.available);
+    assert!(cview.actions.follow_up.available);
+    let ds = cview.diffstat.as_deref().unwrap_or("");
+    assert!(
+        ds.contains("src/a.txt") && ds.contains("src/b.txt"),
+        "diffstat: {ds}"
+    );
+
+    // Merging child lands both parent and child commits onto base and closes the worktree.
+    let merged = e.op().merge("r2").unwrap();
+    assert!(merged.landed);
+    assert_eq!(
+        fs::read_to_string(e.0.join("repo/src/a.txt")).unwrap(),
+        "parent-work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(e.0.join("repo/src/b.txt")).unwrap(),
+        "follow-up-work\n"
+    );
+    assert!(!wt_root.join("r1").exists());
+
+    // After merge, child refuses follow-up cleanly.
+    let merged_view = e.op().view("r2").unwrap();
+    assert!(!merged_view.actions.follow_up.available);
+    assert!(!merged_view.actions.merge.available);
+    assert!(
+        e.op()
+            .follow_up_with_ready("r2", "r4", "too late", || {})
+            .is_err()
+    );
+}
+
+#[test]
 fn approval_resumes_autonomous_work_and_all_checked_completes() {
     let e = Env::new("approve");
     e.act(1, RPLAN);

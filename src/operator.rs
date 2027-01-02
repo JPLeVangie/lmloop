@@ -117,6 +117,7 @@ pub struct Actions {
     pub approve: Available,
     pub request_changes: Available,
     pub merge: Available,
+    pub follow_up: Available,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -227,6 +228,12 @@ pub struct RunView {
     /// Bounded `git diff --stat` between the base branch and the run's worktree branch, when retained.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffstat: Option<String>,
+    /// If a follow-up run adopted this run's worktree, the child run ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followed_by: Option<String>,
+    /// If this run started as a follow-up adopting an earlier run's worktree, the parent run ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
     pub warnings: Vec<String>,
     /// Upfront plan review of an opted-in objective loop, else null.
     pub plan_review: Option<PlanReviewView>,
@@ -437,6 +444,10 @@ impl Operator {
             }),
             Loaded::Diagnostic(_) => None,
         };
+        let (followed_by, parent_run) = match &ins.loaded {
+            Loaded::Serial(st) => (st.followed_by.clone(), st.parent_run.clone()),
+            Loaded::Diagnostic(_) => (None, None),
+        };
         Ok(RunView {
             findings,
             plan_review,
@@ -456,6 +467,8 @@ impl Operator {
             task_started_unix,
             branch,
             diffstat,
+            followed_by,
+            parent_run,
             warnings,
         })
     }
@@ -608,6 +621,24 @@ impl Operator {
         serial::merge_run(&self.store, &id)
     }
 
+    /// Start a follow-up run adopting `parent_id`'s completed, unmerged worktree.
+    /// `on_ready` fires once parent and child state are durably linked and the parent lease is released.
+    pub fn follow_up_with_ready(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        objective: &str,
+        on_ready: impl FnOnce(),
+    ) -> Result<ResumeOutcome> {
+        let (parent_id, _) = self.dir(parent_id)?;
+        let child_id = state::validate_run_id(child_id).map_err(|m| Error::new("usage", m))?;
+        Ok(outcome(
+            child_id.clone(),
+            serial::start_follow_up(&self.store, &parent_id, &child_id, objective, on_ready)?,
+            true,
+        ))
+    }
+
     /// Continue a paused, stopped, or owner-lost run through the engine.
     /// BLOCKING for the whole resumed run; see the module note.
     pub fn resume(&self, run_id: &str) -> Result<ResumeOutcome> {
@@ -720,7 +751,8 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             resume: no.clone(),
             approve: no.clone(),
             request_changes: no.clone(),
-            merge: no,
+            merge: no.clone(),
+            follow_up: no,
         };
     };
     use RunPhase::*;
@@ -852,6 +884,8 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
         Available::no("run is owned by a live process")
     } else if phase != Complete {
         Available::no("run is not complete")
+    } else if let Some(child) = &st.followed_by {
+        Available::no(&format!("continued by run {child}"))
     } else if let Some(w) = &st.worktree {
         let base_label = w
             .base_ref
@@ -864,6 +898,26 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
     } else {
         Available::no("no worktree to merge (already merged or ran directly in base checkout)")
     };
+    let follow_up = if held {
+        Available::no("run is owned by a live process")
+    } else if phase != Complete {
+        Available::no("run is not complete")
+    } else if let Some(child) = &st.followed_by {
+        Available::no(&format!("continued by run {child}"))
+    } else if st.policy.loop_.is_none() {
+        Available::no("only objective loop runs support follow-up")
+    } else if let Some(w) = &st.worktree {
+        if !w.path.is_dir() {
+            Available::no("worktree directory no longer exists")
+        } else {
+            Available::yes(&format!(
+                "starts a follow-up run on branch {} with a short plan for your edit; waits for your approval before building",
+                w.branch
+            ))
+        }
+    } else {
+        Available::no("no worktree to follow up (already merged or ran directly in base checkout)")
+    };
     Actions {
         pause: single_task_pilot(pause),
         stop: single_task_pilot(stop),
@@ -872,6 +926,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
         approve,
         request_changes,
         merge,
+        follow_up,
     }
 }
 

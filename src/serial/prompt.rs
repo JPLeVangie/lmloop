@@ -34,9 +34,10 @@ pub(super) struct PromptInput<'a> {
 
 pub(super) fn build_prompt(c: &mut Ctx, inp: &PromptInput<'_>) -> Result<String> {
     let task_prompt = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}",
         inp.task.prompt,
         objective_block(inp.policy),
+        notes::parent_plan_block(c, inp.planning)?,
         plan_block(&c.st, inp.accepted),
         findings_block(&c.st, inp.findings.filter(|_| !inp.final_check)),
         review_block(&c.st, inp.planning, inp.review_state)

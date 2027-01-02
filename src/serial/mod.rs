@@ -54,7 +54,9 @@ pub use resume::{resume_with_options, resume_with_ready};
 mod watchdog;
 
 pub(crate) use notes::findings_at;
-pub use notes::{MAX_PLAN_NOTE_BYTES, next_item, plan_at, record_plan_decision};
+pub use notes::{
+    MAX_PLAN_NOTE_BYTES, next_item, plan_at, record_plan_decision, validate_follow_up_objective,
+};
 pub use policy::{
     Cmd, LocalReview, LoopConfig, MANIFEST_VERSION, MAX_LOOP_SESSIONS, MAX_LOOP_TOTAL_SESSIONS,
     MAX_OBJECTIVE_BYTES, MAX_PILOT_TASKS, PlanConfig, PlanReview, Policy, Task, Watchdog,
@@ -72,9 +74,9 @@ use crate::plan;
 use crate::protocol::{self, EventLog, Progress, Summary};
 use crate::state::{self, Error, Result, Store, io_err};
 use notes::{
-    FINDINGS_ARG, FINDINGS_FILE, PLAN_ARG, PLAN_FILE, REVIEW_FILE, accepted_findings,
-    accepted_plan, allocate_plan, check_plan_root, findings_block, focus_block, ingest_findings,
-    ingest_plan, park_for_review, plan_block, review_block,
+    FINDINGS_ARG, FINDINGS_FILE, PARENT_PLAN_FILE, PLAN_ARG, PLAN_FILE, REVIEW_FILE,
+    accepted_findings, accepted_plan, allocate_plan, check_plan_root, findings_block, focus_block,
+    ingest_findings, ingest_plan, park_for_review, plan_block, review_block,
 };
 use policy::{
     HANDOFF_HEADER, LOOP_RECEIPT_HEADER, MAX_HANDOFF_BYTES, MAX_OBSERVED_SESSION_IDS,
@@ -200,6 +202,10 @@ pub struct WorktreeState {
     pub branch: String,
     pub base_ref: String,
     pub base_head: String,
+    /// When a follow-up run adopts a parent's worktree, the parent tip HEAD at adoption time.
+    /// `base_head` stays the original base commit so diff/merge cover the whole branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_head: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +312,12 @@ pub struct RunState {
     pub plan: Option<PlanState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_state: Option<LoopState>,
+    /// Set on a completed parent once a follow-up run adopts its worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_by: Option<String>,
+    /// Set on a follow-up child run adopting an earlier completed run's worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
 }
 
 impl RunState {
@@ -354,16 +366,20 @@ impl RunState {
         }
     }
 
-    /// Last committed head, else the worktree base, else a loop's recorded start head.
+    /// Last committed head, else a loop's recorded start head, else the worktree's adopted or base head.
     pub fn expected_head(&self) -> Option<&str> {
         self.done
             .last()
             .map(|d| d.commit.as_str())
-            .or_else(|| self.worktree.as_ref().map(|w| w.base_head.as_str()))
             .or_else(|| {
                 self.loop_state
                     .as_ref()
                     .and_then(|l| l.start_head.as_deref())
+            })
+            .or_else(|| {
+                self.worktree
+                    .as_ref()
+                    .map(|w| w.adopted_head.as_deref().unwrap_or(w.base_head.as_str()))
             })
     }
 
@@ -570,6 +586,17 @@ pub fn read_state(dir: &Path, run_id: &str) -> Result<Option<RunState>> {
         return Err(bad(
             "run.json does not belong to this run or is inconsistent".into(),
         ));
+    }
+    if st
+        .followed_by
+        .as_deref()
+        .is_some_and(|id| id == run_id || state::validate_run_id(id).is_err())
+        || st
+            .parent_run
+            .as_deref()
+            .is_some_and(|id| id == run_id || state::validate_run_id(id).is_err())
+    {
+        return Err(bad("follow-up run link in run.json is invalid".into()));
     }
     Ok(Some(st))
 }
@@ -1333,6 +1360,7 @@ fn begin(
             branch: created.branch,
             base_ref: created.base_ref,
             base_head: created.base_head,
+            adopted_head: None,
         });
         wt_guard
     } else {
@@ -1386,12 +1414,287 @@ fn begin(
                 review: None,
                 review_gen: 0,
             }),
+            followed_by: None,
+            parent_run: None,
             policy,
         },
         fresh_run: true,
     };
     c.save()?;
     c.emit("run_started", None, started_data)?;
+    drive(&mut c)
+}
+
+/// Derive a child loop policy from a completed parent's trusted policy and the follow-up edit.
+fn follow_up_policy(parent: &Policy, pilot: bool, objective: &str) -> Result<Policy> {
+    let mut p = parent.clone();
+    p.objective = Some(validate_follow_up_objective(objective)?);
+    let l = p
+        .loop_
+        .as_mut()
+        .ok_or_else(|| Error::new("unavailable", "parent run is not an objective loop"))?;
+    l.require_plan_approval = true;
+    // Restore per-run progress template so the child allocates its own progress file.
+    if p.worker.argv.iter().any(|a| a == PROGRESS_ARG)
+        && let Some(w) = p.worker.watchdog.as_mut()
+        && w.writer_gid.is_none()
+        && !progress_template(w)
+        && let Some(dir) = w.progress_file.parent()
+    {
+        w.progress_file = dir.join("{run_id}");
+    }
+    validate(&p, pilot).map_err(|m| Error::new("usage", m))?;
+    Ok(p)
+}
+
+/// Start a follow-up run adopting a completed, unmerged parent run's worktree and branch.
+///
+/// Under the parent's run lease and base + worktree checkout guards, verifies the parent is
+/// `Complete`, not yet continued, still has its clean worktree on its run branch at the parent's
+/// last commit; allocates a fresh child run with upfront plan approval and its own session budget;
+/// links `parent.followed_by = child_id`; then fires `on_ready` and drives the planning session.
+pub fn start_follow_up(
+    store: &Store,
+    parent_id: &str,
+    child_id: &str,
+    objective: &str,
+    on_ready: impl FnOnce(),
+) -> Result<Finish> {
+    let parent_id = state::validate_run_id(parent_id).map_err(|m| Error::new("usage", m))?;
+    let child_id = state::validate_run_id(child_id).map_err(|m| Error::new("usage", m))?;
+    if parent_id == child_id {
+        return Err(Error::new(
+            "usage",
+            "follow-up run id must differ from parent run id",
+        ));
+    }
+    let objective = validate_follow_up_objective(objective)?;
+    let Some(parent_dir) = store.run_dir(&parent_id, false)? else {
+        return Err(Error::new("no_run", format!("no such run: {parent_id}")));
+    };
+    let Ok(parent_lease) = claim(&parent_dir, "follow-up")? else {
+        return Err(Error::new("unavailable", "run is owned by a live process"));
+    };
+    let Some(mut parent_st) = read_state(&parent_dir, &parent_id)? else {
+        return Err(Error::new("no_run", format!("no such run: {parent_id}")));
+    };
+    if parent_st.phase != RunPhase::Complete {
+        return Err(Error::new(
+            "unavailable",
+            format!("run is {:?}, not complete", parent_st.phase),
+        ));
+    }
+    if let Some(existing) = &parent_st.followed_by {
+        return Err(Error::new(
+            "unavailable",
+            format!("continued by run {existing}"),
+        ));
+    }
+    let Some(parent_wt) = parent_st.worktree.clone() else {
+        return Err(Error::new(
+            "unavailable",
+            "run has no worktree to follow up (already merged or ran directly in base checkout)",
+        ));
+    };
+    let Some(wt_cfg) = parent_st.policy.worktree.clone() else {
+        return Err(Error::new(
+            "unavailable",
+            "parent run has no worktree configuration",
+        ));
+    };
+    let Some(parent_tip) = parent_st.expected_head().map(str::to_owned) else {
+        return Err(Error::new(
+            "unavailable",
+            "parent run has no recorded HEAD checkpoint",
+        ));
+    };
+    let mut child_policy = follow_up_policy(&parent_st.policy, parent_st.pilot, &objective)?;
+
+    let base_checkout = match checkout(&parent_st.policy.repo)? {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return Err(Error::new(
+                "unavailable",
+                "base repo is not a Git repository; cannot guard checkout",
+            ));
+        }
+        Err(()) => {
+            return Err(Error::new(
+                "busy",
+                "another lmloop process holds this Git checkout; nothing was changed",
+            ));
+        }
+    };
+    if !parent_wt.path.is_dir() {
+        return Err(Error::new(
+            "unavailable",
+            "worktree directory no longer exists",
+        ));
+    }
+    let _wt_guard = match checkout(&parent_wt.path)? {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return Err(Error::new(
+                "unavailable",
+                "parent worktree is not a Git repository; cannot guard checkout",
+            ));
+        }
+        Err(()) => {
+            return Err(Error::new(
+                "busy",
+                "another lmloop process holds this worktree; nothing was changed",
+            ));
+        }
+    };
+    let repo = Repo::open(&parent_wt.path).map_err(|e| {
+        Error::new(
+            "unavailable",
+            format!(
+                "parent worktree is not clean or ready ({}): {}",
+                e.kind, e.message
+            ),
+        )
+    })?;
+    let expected_ref = format!("refs/heads/{}", parent_wt.branch);
+    if repo.ref_name != expected_ref {
+        return Err(Error::new(
+            "unavailable",
+            format!(
+                "parent worktree is on {}, expected {expected_ref}",
+                repo.ref_name
+            ),
+        ));
+    }
+    if repo.head != parent_tip {
+        return Err(Error::new(
+            "unavailable",
+            "parent worktree HEAD does not match the parent run's last commit",
+        ));
+    }
+    let wt_root = fs::canonicalize(&wt_cfg.root).map_err(io_err(&wt_cfg.root))?;
+    check_worktree_bounds(store, &child_policy, &wt_root)
+        .map_err(|msg| Error::new("usage", msg))?;
+    check_worktree_bounds(store, &child_policy, &parent_wt.path)
+        .map_err(|msg| Error::new("usage", msg))?;
+    let mut parent_log = match journal(&parent_dir, &parent_id, true)? {
+        Ok(l) => l,
+        Err(Finish::NeedsReconciliation(m)) => return Err(Error::new("needs_reconciliation", m)),
+        Err(_) => return Err(Error::new("unavailable", "parent journal cannot be opened")),
+    };
+    let parent_plan = match &parent_st.plan {
+        Some(ps) if ps.version > 0 => plan_at(&parent_dir, ps.version)?,
+        _ => None,
+    };
+
+    let child_dir = store.run_dir(&child_id, true)?.expect("created");
+    let Ok(_child_lease) = claim(
+        &child_dir,
+        if parent_st.pilot {
+            "pilot-run"
+        } else {
+            "fixture-run"
+        },
+    )?
+    else {
+        return Ok(Finish::OwnedElsewhere);
+    };
+    let _signals = gate::SignalScope::install();
+    if state::read_bounded(&child_dir.join("run.json"))?.is_some() {
+        return Ok(Finish::Usage(format!(
+            "run {child_id} already exists; use a new run id"
+        )));
+    }
+    allocate_progress(&mut child_policy, Some(&wt_root), &child_id)?;
+    snapshot_runner_config(&child_dir, &mut child_policy)?;
+    let plan_state = allocate_plan(store, &child_policy, Some(&wt_root), &child_id)?;
+    let child_log = match journal(&child_dir, &child_id, false)? {
+        Ok(l) => l,
+        Err(f) => return Ok(f),
+    };
+    if let Some(plan_text) = parent_plan {
+        write_new_private(&child_dir.join(PARENT_PLAN_FILE), plan_text.as_bytes())?;
+    }
+
+    let child_wt = WorktreeState {
+        path: parent_wt.path,
+        branch: parent_wt.branch,
+        base_ref: parent_wt.base_ref,
+        base_head: parent_wt.base_head,
+        adopted_head: Some(parent_tip.clone()),
+    };
+    let max_sessions = child_policy
+        .loop_
+        .as_ref()
+        .expect("validated loop")
+        .max_sessions;
+    let started_data = json!({
+        "tasks": 0,
+        "pilot": parent_st.pilot,
+        "parent_run": parent_id,
+        "worktree_branch": child_wt.branch,
+        "base_head": child_wt.base_head,
+        "adopted_head": parent_tip,
+        "max_sessions": max_sessions,
+    });
+
+    // Record the link on parent first so once child/run.json is published, parent already blocks
+    // duplicate follow-ups and merges.
+    parent_st.followed_by = Some(child_id.clone());
+    parent_st.updated_at_unix = state::now_unix();
+    write_json(&parent_dir, "run.json", &parent_st)?;
+    parent_log.append(
+        &parent_id,
+        "follow_up_started",
+        None,
+        json!({
+            "child_run": child_id,
+            "branch": child_wt.branch,
+            "head": parent_tip,
+        }),
+    )?;
+
+    let mut c = Ctx {
+        dir: &child_dir,
+        log: child_log,
+        st: RunState {
+            schema_version: RUN_SCHEMA_VERSION,
+            run_id: child_id,
+            phase: RunPhase::Idle,
+            next_task: 0,
+            done: Vec::new(),
+            intent: None,
+            failure: None,
+            partial_retry: None,
+            resume_pending: None,
+            updated_at_unix: 0,
+            pilot: parent_st.pilot,
+            worktree: Some(child_wt),
+            plan: plan_state,
+            loop_state: child_policy.loop_.as_ref().map(|l| LoopState {
+                quality: l.local_review.as_ref().map(|_| quality::Quality::default()),
+                pair: None,
+                sessions_started: 0,
+                start_head: None,
+                seen_session_ids: Vec::new(),
+                session_id_overflow: false,
+                context_tokens: None,
+                plan_rejected: None,
+                fewest_open: None,
+                findings_version: 0,
+                review: None,
+                review_gen: 0,
+            }),
+            followed_by: None,
+            parent_run: Some(parent_id),
+            policy: child_policy,
+        },
+        fresh_run: true,
+    };
+    c.save()?;
+    c.emit("run_started", None, started_data)?;
+    drop(parent_lease);
+    drop(base_checkout);
+    on_ready();
     drive(&mut c)
 }
 
@@ -1429,6 +1732,12 @@ pub fn merge_run(store: &Store, run_id: &str) -> Result<MergeOutcome> {
         return Err(Error::new(
             "unavailable",
             format!("run is {:?}, not complete", st.phase),
+        ));
+    }
+    if let Some(child) = &st.followed_by {
+        return Err(Error::new(
+            "unavailable",
+            format!("continued by run {child}"),
         ));
     }
     let Some(wt) = st.worktree.clone() else {

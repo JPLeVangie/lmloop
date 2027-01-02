@@ -201,7 +201,7 @@ progress::-moz-progress-bar { background: var(--moon); border-radius: 4px; }
 .task-id { font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 .task-sub { grid-column: 2/-1; display: flex; flex-wrap: wrap; gap: 3px 12px; align-items: center; color: var(--faint); font-size: 10px; line-height: 1.5; }
 .task-files { color: var(--dim); overflow-wrap: anywhere; }
-.linkbtn { min-height: 36px; padding: 6px 0; border: 0; border-bottom: 1px solid var(--moon-dim); background: none; color: var(--moon); font: 11px/1 var(--mono); cursor: pointer; }
+.linkbtn { min-height: 36px; padding: 6px 0; border: 0; border-bottom: 1px solid var(--moon-dim); background: none; color: var(--moon); font: 11px/1 var(--mono); text-decoration: none; cursor: pointer; }
 .linkbtn:hover { border-color: var(--moon); color: var(--text); }
 .pip { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--line); border: 1px solid var(--faint); }
 .task[data-state="committed"] .pip { background: var(--ok); border-color: var(--ok); }

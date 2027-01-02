@@ -672,10 +672,10 @@ function renderHandoff(v) {
   if (text) $("d-handoff").textContent = text;
 }
 
-const ACTIONS = ["pause", "stop", "stop_now", "resume", "approve", "request_changes", "merge"];
+const ACTIONS = ["pause", "stop", "stop_now", "resume", "approve", "request_changes", "follow_up", "merge"];
 const DECISIONS = new Set(["approve", "request_changes"]);
-const LABEL = { pause: "Pause", stop: "Stop", stop_now: "Stop now", resume: "Resume", approve: "Approve", request_changes: "Request changes", merge: "Merge to main" };
-const BUSY_LABEL = { resume: "Resuming…", approve: "Recording…", request_changes: "Recording…", pause: "Sending…", stop: "Sending…", stop_now: "Sending…", merge: "Merging…" };
+const LABEL = { pause: "Pause", stop: "Stop", stop_now: "Stop now", resume: "Resume", approve: "Approve", request_changes: "Request changes", follow_up: "Follow-up edit", merge: "Merge to main" };
+const BUSY_LABEL = { resume: "Resuming…", approve: "Recording…", request_changes: "Recording…", pause: "Sending…", stop: "Sending…", stop_now: "Sending…", follow_up: "Starting…", merge: "Merging…" };
 const PENDING_TOKEN = { pause: "PAUSE", stop: "STOP", stop_now: "STOP-NOW" };
 
 function busyFor(id, action) {
@@ -728,7 +728,9 @@ function renderActions(v) {
   if (mine.length) {
     b.textContent = mine.includes("resume")
       ? "Starting resumed run in the background…"
-      : `Sending ${mine.map((m) => LABEL[m]).join(", ")}…`;
+      : mine.includes("follow_up")
+        ? "Starting follow-up run in the background…"
+        : `Sending ${mine.map((m) => LABEL[m]).join(", ")}…`;
   }
   $("acts-wrap").hidden = kids.length === 0 && !mine.length;
 }
@@ -838,19 +840,27 @@ function renderFacts(v) {
   const rows = [
     ["Run ID", v.run_id], ["Phase", words(v.phase)], ["Kind", KIND[v.kind] || words(v.kind)],
     ...(v.branch ? [["Worktree branch", v.branch]] : []),
+    ...(v.parent_run ? [["Follow-up of", v.parent_run, false, `#/run/${enc(v.parent_run)}`]] : []),
+    ...(v.followed_by ? [["Continued by", v.followed_by, false, `#/run/${enc(v.followed_by)}`]] : []),
     ["Lease", leaseText(v.lease) + (v.lease && v.lease.command ? ` · ${v.lease.command}` : "") + (v.lease && v.lease.started_at_unix ? ` · since ${stamp(v.lease.started_at_unix)}` : "")],
     ["Complete", v.complete ? (v.plan_review ? "Yes: checklist complete" : "Yes: every task committed") : "No"],
     ["Pending", (v.pending_controls || []).map((c) => CONTROL_PENDING[c] || words(c)).join(", ") || "none"],
     ["Decision", dec ? `${words(dec.decision)} · ${stamp(dec.at_unix)}\n${dec.note ? `Note: ${dec.note}\n` : ""}Effect: ${words(dec.effect)}` : "None recorded.", !dec],
     ...watchdogRows(v.watchdog),
   ];
-  rebuild($("facts"), JSON.stringify(rows), () => rows.map(([k, val, dim]) => { const r = el("div"); r.append(el("dt", null, k), el("dd", dim ? "dim" : null, val)); return r; }));
+  rebuild($("facts"), JSON.stringify(rows), () => rows.map(([k, val, dim, href]) => {
+    const r = el("div");
+    const dd = el("dd", dim ? "dim" : null);
+    if (href) { const a = el("a", "linkbtn", val); a.href = href; dd.append(a); } else dd.textContent = val;
+    r.append(el("dt", null, k), dd);
+    return r;
+  }));
 }
 
 const EVENT_LABEL = {
   run_started: "Run started", run_completed: "Run completed", run_failed: "Run failed",
   task_started: "Task started", task_committed: "Task committed", task_failed: "Task failed",
-  plan_recorded: "Plan recorded", plan_decided: "Plan decided",  decision_recorded: "Decision recorded", worktree_closed: "Merged to base branch",
+  plan_recorded: "Plan recorded", plan_decided: "Plan decided",  decision_recorded: "Decision recorded", worktree_closed: "Merged to base branch", follow_up_started: "Follow-up started",
   control_requested: "Control requested", watchdog_warning: "Watchdog warning", watchdog_trip: "Watchdog tripped",
 };
 const eventLabel = (k) => EVENT_LABEL[k] || words(String(k || "")).replace(/\b[a-z]/g, (c) => c.toUpperCase());
@@ -1094,6 +1104,13 @@ const CONFIRM = {
     warn: "Completed tasks stay committed. Resuming later keeps the interrupted task's uncommitted work and continues it.",
   },
   resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, that task's uncommitted edits are kept and continued in a fresh session." },
+  follow_up: {
+    title: "Follow-up edit",
+    ok: "Start follow-up",
+    warn: "Continues on the same worktree and branch with a fresh session budget. Drafts a short plan for your approval before building.",
+    note: "What to change or add (required)",
+    needNote: true,
+  },
   merge: { title: "Merge to main", ok: "Merge to main", warn: "This fast-forwards the base branch to the run's commits and removes the isolated worktree and run branch. If the base branch moved or the worktree is dirty, nothing is changed." },
   plan_approve: {
     title: "Approve plan",
@@ -1227,6 +1244,7 @@ function request(id, action, note) {
   const base = `/api/runs/${enc(id)}`;
   if (action === "resume") return post(`${base}/resume`, {}, action);
   if (action === "merge") return post(`${base}/merge`, {}, action);
+  if (action === "follow_up") return post(`${base}/follow-up`, { objective: note }, action, 202);
   if (DECISIONS.has(action)) return post(`${base}/decision`, { decision: action === "approve" ? "approved" : "changes_requested", note }, action);
   return post(`${base}/control`, { control: action }, action);
 }
@@ -1240,6 +1258,7 @@ const RECEIPT = {
   resume: "Resuming the run.",
   approve: "Approval recorded.",
   request_changes: "Changes requested and recorded.",
+  follow_up: "Follow-up started on the same branch.",
   merge: "Merged to base branch and removed the worktree.",
 };
 function describe(action, r) {
@@ -1257,6 +1276,15 @@ async function runAction(id, action, note) {
   if (state.view && state.view.run_id === id) renderActions(state.view);
   try {
     const r = await request(id, action, note);
+    if (action === "follow_up") {
+      if (!r || typeof r.id !== "string" || !RUN_ID.test(r.id)) {
+        throw new ApiError("bad_reply", "The server did not return a usable run id.");
+      }
+      flash(r.id, "ok", describe(action, r), "start");
+      location.hash = `#/run/${enc(r.id)}`;
+      route(true);
+      return null;
+    }
     flash(id, "ok", describe(action, r), action === "resume" ? "start" : action === "merge" ? "merge" : "action");
     return null;
   } catch (e) {

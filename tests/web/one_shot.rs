@@ -636,3 +636,156 @@ fn web_plan_decision_records_refuses_bad_and_resumes_to_complete() {
     assert_eq!(done["actions"]["request_changes"]["available"], false);
     assert_eq!(fs::read_to_string(&count).unwrap().trim(), "2");
 }
+
+#[test]
+fn web_follow_up_adopts_completed_worktree_and_blocks_parent_duplicate_and_merge() {
+    let s = Scratch::new("follow-up-web");
+    let plans = s.0.join("plans");
+    let wt_root = s.0.join("worktrees");
+    fs::create_dir_all(&plans).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(s.state(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&plans, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&wt_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let count = s.0.join("count");
+    let worker = s.0.join("worker.sh");
+    fs::write(
+        &worker,
+        format!(
+            "#!/bin/sh\nplan=$1; findings=$2; n=0; [ -e {0} ] && n=$(cat {0}); n=$((n+1)); echo $n > {0}\n\
+             if [ $n -eq 1 ]; then\n\
+               mkdir -p src && echo v1 > src/a.txt && echo expected ok, observed ok > \"$findings\" && printf -- '- [x] initial\\n' > \"$plan\"\n\
+             elif [ $n -eq 2 ]; then\n\
+               printf -- '- [ ] polish\\n' > \"$plan\"\n\
+               printf '{{\"decisions\":[\"polish b\",\"keep a\",\"verify gate\"],\"approach\":\"edit b\",\"exclusions\":\"none\"}}\\n' > \"$(dirname \"$plan\")/review.json\"\n\
+             else\n\
+               mkdir -p src && echo v2 > src/b.txt && echo expected ok, observed ok > \"$findings\" && printf -- '- [x] polish\\n' > \"$plan\"\n\
+             fi\n\
+             printf '{{\"type\":\"step_start\",\"sessionID\":\"ses_%s\"}}\\n' $n\n\
+             printf '{{\"type\":\"step_finish\",\"sessionID\":\"ses_%s\",\"part\":{{\"reason\":\"stop\"}}}}\\n' $n\n",
+            count.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let manifest = json!({
+        "manifest_version": 1,
+        "repo": s.0.join("repo"),
+        "objective": "initial change",
+        "plan": { "dir": fs::canonicalize(&plans).unwrap() },
+        "worktree": { "root": fs::canonicalize(&wt_root).unwrap(), "branch_prefix": "webwt" },
+        "worker": { "argv": [worker, "{plan_file}", "{findings_file}"], "timeout_secs": 30 },
+        "gate": { "argv": [fx.join("gate-no-fail")], "timeout_secs": 30 },
+        "loop": {
+            "max_sessions": 3,
+            "prompt": "do work",
+            "scopes": ["src"],
+            "require_plan_approval": false
+        }
+    });
+    let mpath = s.0.join("manifest.json");
+    fs::write(&mpath, manifest.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lmloop"))
+        .arg("--state-root")
+        .arg(s.state())
+        .args(["fixture-run", "r1", "--manifest"])
+        .arg(&mpath)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{out:?}\n{}",
+        fs::read_to_string(s.state().join("v1/runs/r1/run.json")).unwrap_or_default()
+    );
+
+    let srv = s.serve();
+    let a = srv.addr.as_str();
+
+    // Invalid payloads fail closed with 400.
+    assert_eq!(
+        post(a, "/api/runs/r1/follow-up", json!({"objective": "   "})).status,
+        400
+    );
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/follow-up",
+            json!({"objective": "ok", "extra": 1})
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/follow-up",
+            json!({"objective": "x".repeat(2001)})
+        )
+        .status,
+        400
+    );
+
+    // Valid follow-up returns 202 with child run id and parks for plan approval.
+    let res = post(
+        a,
+        "/api/runs/r1/follow-up",
+        json!({"objective": "add polish in src/b.txt"}),
+    );
+    assert_eq!(res.status, 202, "{}", res.body);
+    let child_id = res.json()["id"].as_str().unwrap().to_string();
+    let child = wait_phase(a, &child_id, "awaiting_plan_approval");
+    assert_eq!(child["parent_run"], "r1");
+    assert_eq!(child["plan_review"]["pending"], true);
+
+    // Parent now exposes followed_by and refuses duplicate follow-up and merge with 409.
+    let parent = get(a, "/api/runs/r1").json();
+    assert_eq!(parent["followed_by"], child_id);
+    assert_eq!(parent["actions"]["follow_up"]["available"], false);
+    assert_eq!(parent["actions"]["merge"]["available"], false);
+    assert_eq!(
+        post(
+            a,
+            "/api/runs/r1/follow-up",
+            json!({"objective": "duplicate"})
+        )
+        .status,
+        409
+    );
+    assert_eq!(post(a, "/api/runs/r1/merge", json!({})).status, 409);
+
+    // Approve child plan, resume to completion, and merge full branch.
+    assert_eq!(
+        post(
+            a,
+            &format!("/api/runs/{child_id}/plan-decision"),
+            json!({"decision": "approve", "revision": 1, "note": ""})
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post(a, &format!("/api/runs/{child_id}/resume"), json!({})).status,
+        202
+    );
+    let done = wait_phase(a, &child_id, "complete");
+    assert_eq!(done["actions"]["merge"]["available"], true);
+    let merged = post(a, &format!("/api/runs/{child_id}/merge"), json!({}));
+    assert_eq!(merged.status, 200, "{}", merged.body);
+    assert_eq!(
+        fs::read_to_string(s.0.join("repo/src/a.txt")).unwrap(),
+        "v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(s.0.join("repo/src/b.txt")).unwrap(),
+        "v2\n"
+    );
+}

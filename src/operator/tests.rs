@@ -306,6 +306,8 @@ fn multi_task_pilot_allows_boundary_stop_while_single_task_does_not() {
             worktree: None,
             plan: None,
             loop_state: None,
+            followed_by: None,
+            parent_run: None,
         })
     };
     let one = actions(&mk(1), true, &[], false);

@@ -325,6 +325,7 @@ fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/runs/{id}/decision", post(decision))
         .route("/api/runs/{id}/plan-decision", post(plan_decision))
         .route("/api/runs/{id}/merge", post(merge))
+        .route("/api/runs/{id}/follow-up", post(follow_up))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(ctx.clone(), guard))
         .with_state(ctx)
@@ -709,6 +710,24 @@ async fn merge(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes) -
         return r;
     }
     blocking(move || Operator::new(&c.root).merge(&id)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowUpBody {
+    objective: String,
+}
+
+async fn follow_up(State(c): State<Arc<Ctx>>, Path(id): Path<String>, body: Bytes) -> Response {
+    let b: FollowUpBody = match parse(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    accepted(move || {
+        let child_id = crate::worker::follow_up(&c.root, "web", &id, &b.objective)?;
+        Ok(json!({ "id": child_id }))
+    })
+    .await
 }
 
 /// Review data for "New run": project, allowed scopes and budget only (no argv, paths, prompt).
