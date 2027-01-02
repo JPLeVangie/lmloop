@@ -18,6 +18,13 @@ jobs:
         working-directory: android
     steps:
       - uses: builtin:checkout
+      - name: Ensure Android SDK 37 is installed
+        run: |
+          set -eu
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            yes | sdkmanager --licenses >/dev/null || true
+            sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
+          fi
       - name: Verify toolchain and run tests, lint and debug build
         run: |
           set -eu

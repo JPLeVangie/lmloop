@@ -31,6 +31,13 @@ jobs:
           code=$((major * 1000000 + minor * 1000 + patch))
           (( code > 0 && code <= 2147483647 )) || { echo 'Tag maps outside positive Int version-code range' >&2; exit 1; }
           printf 'ANDROID_VERSION_NAME=%s\nANDROID_VERSION_CODE=%s\n' "${GITHUB_REF_NAME#android-v}" "$code" >> "$GITHUB_ENV"
+      - name: Ensure Android SDK 37 is installed
+        run: |
+          set -euo pipefail
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            yes | sdkmanager --licenses >/dev/null || true
+            sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
+          fi
       - name: Test, lint, and build signed release
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -51,8 +58,8 @@ jobs:
           version="${GITHUB_REF_NAME#android-v}"
           apk="lmloop-android-${version}.apk"
           input=app/build/outputs/apk/release/app-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$input"
-          metadata=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$input")
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$input"
+          metadata=$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$input")
           grep -F "versionCode='${ANDROID_VERSION_CODE}' versionName='${version}'" <<< "$metadata"
           mv "$input" "$apk"
           sha256sum "$apk" > "lmloop-android-${version}.sha256"
