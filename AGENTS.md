@@ -18,10 +18,9 @@ and `docs/design.md` for the implementation constraints.**
 
 1. **Nothing is ever discarded.** No `git reset --hard`, no `git clean`, no
    automatic worktree removal, anywhere. A run that produced nothing still has
-   to be diagnosable. The dashboard's operator-initiated removals live in
-   `web/workspace.py` and nowhere else; a test parses every `git`/`gh` argv in
-   the project to keep that true, so a comment mentioning `reset` costs nothing
-   and a real one cannot hide behind one.
+   to be diagnosable. Operator-initiated worktree removal lives in
+   `src/git.rs` (`close_worktree_detailed_on`) and `src/serial/mod.rs`
+   (`merge_run`), only on explicit merge after completion.
 2. **Git is the only witness.** Not iteration counts, not the agent's summary,
    not tool-call counts — the write counter under-counts by design.
 3. **The handoff is a file the agent writes,** never a message the loop parses.
@@ -74,7 +73,7 @@ and `docs/design.md` for the implementation constraints.**
   a file in `extensions/`.
 - **omp's browser cannot carry a query-string credential.** It takes an HTTP CDP
   discovery endpoint, rejects `ws://`, and drops `?token=` on both the paths it
-  uses to reach one. `browser.py` says so before a run rather than after.
+  uses to reach one. (Historical Python preflight `browser.py` checked this.)
 
 ## Working on this
 
@@ -111,10 +110,10 @@ perfectly.
 
 ## Scope
 
-lmloop is general. It drives `pi` and nothing else, and it must work on any
-repository and any task. Checks in `checks.py` ask only "did the edit land
-intact"; anything encoding what a *particular* project considers correct belongs
-in that project's own `.lmloop.toml` gate.
+lmloop is general. It drives Pi or OpenCode (`src/runner/launcher.rs`) and must
+work on any repository and any task. Structural checks in `src/serial/checks.rs`
+ask only "did the edit land intact"; anything encoding what a *particular*
+project considers correct belongs in that project's own gate script.
 
 ---
 
