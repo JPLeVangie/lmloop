@@ -663,15 +663,19 @@ function renderActivity(v) {
 
 function renderHandoff(v) {
   const box = $("sec-handoff");
-  const text = [v.handoff, v.findings && `Model findings (self-reported)\n${v.findings}`].filter(Boolean).join("\n\n");
+  const text = [
+    v.diffstat && `Changes (${v.branch || "worktree"} vs base)\n${v.diffstat}`,
+    v.handoff,
+    v.findings && `Model findings (self-reported)\n${v.findings}`,
+  ].filter(Boolean).join("\n\n");
   box.hidden = !text;
   if (text) $("d-handoff").textContent = text;
 }
 
-const ACTIONS = ["pause", "stop", "stop_now", "resume", "approve", "request_changes"];
+const ACTIONS = ["pause", "stop", "stop_now", "resume", "approve", "request_changes", "merge"];
 const DECISIONS = new Set(["approve", "request_changes"]);
-const LABEL = { pause: "Pause", stop: "Stop", stop_now: "Stop now", resume: "Resume", approve: "Approve", request_changes: "Request changes" };
-const BUSY_LABEL = { resume: "Resuming…", approve: "Recording…", request_changes: "Recording…", pause: "Sending…", stop: "Sending…", stop_now: "Sending…" };
+const LABEL = { pause: "Pause", stop: "Stop", stop_now: "Stop now", resume: "Resume", approve: "Approve", request_changes: "Request changes", merge: "Merge to main" };
+const BUSY_LABEL = { resume: "Resuming…", approve: "Recording…", request_changes: "Recording…", pause: "Sending…", stop: "Sending…", stop_now: "Sending…", merge: "Merging…" };
 const PENDING_TOKEN = { pause: "PAUSE", stop: "STOP", stop_now: "STOP-NOW" };
 
 function busyFor(id, action) {
@@ -700,9 +704,9 @@ function buildActionButtons(v) {
     const busy = busyFor(v.run_id, a);
     const planHide = pr && (DECISIONS.has(a) || (a === "resume" && pr.pending === true));
     if (planHide || (!info.available && !busy)) continue;
-    // One moon primary per view: only Approve is primary (btn); Stop now is the
+    // One moon primary per view: Approve or Merge is primary (btn); Stop now is the
     // danger outline (btn risk); Pause/Stop/Resume are plain ghost buttons.
-    const cls = a === "stop_now" ? "btn risk" : a === "approve" ? "btn" : "btn ghost";
+    const cls = a === "stop_now" ? "btn risk" : (a === "approve" || a === "merge") ? "btn" : "btn ghost";
     const b = el("button", cls, busy ? BUSY_LABEL[a] : LABEL[a]);
     b.type = "button";
     b.dataset.action = a;
@@ -846,7 +850,7 @@ function renderFacts(v) {
 const EVENT_LABEL = {
   run_started: "Run started", run_completed: "Run completed", run_failed: "Run failed",
   task_started: "Task started", task_committed: "Task committed", task_failed: "Task failed",
-  plan_recorded: "Plan recorded", plan_decided: "Plan decided", decision_recorded: "Decision recorded",
+  plan_recorded: "Plan recorded", plan_decided: "Plan decided",  decision_recorded: "Decision recorded", worktree_closed: "Merged to base branch",
   control_requested: "Control requested", watchdog_warning: "Watchdog warning", watchdog_trip: "Watchdog tripped",
 };
 const eventLabel = (k) => EVENT_LABEL[k] || words(String(k || "")).replace(/\b[a-z]/g, (c) => c.toUpperCase());
@@ -1090,6 +1094,7 @@ const CONFIRM = {
     warn: "Completed tasks stay committed. Resuming later keeps the interrupted task's uncommitted work and continues it.",
   },
   resume: { title: "Resume run", ok: "Resume run", warn: "Runs in the background from the next unfinished task; if hard-stopped mid-task, that task's uncommitted edits are kept and continued in a fresh session." },
+  merge: { title: "Merge to main", ok: "Merge to main", warn: "This fast-forwards the base branch to the run's commits and removes the isolated worktree and run branch. If the base branch moved or the worktree is dirty, nothing is changed." },
   plan_approve: {
     title: "Approve plan",
     ok: "Approve and start",
@@ -1176,7 +1181,7 @@ function receiptLive(f, phase, now) {
   if (!f) return false;
   if (f.kind === "bad") return f.dismissed !== true;
   if (f.phase && phase && phase !== f.phase) return false; // the run moved on
-  if (TERMINAL.has(phase)) return false; // a finished run never shows a receipt
+  if (TERMINAL.has(phase) && f.tag !== "merge") return false; // a finished run never shows a start/approval receipt
   return now - (f.at || 0) < FLASH_SECS;
 }
 
@@ -1221,6 +1226,7 @@ function renderFlash() {
 function request(id, action, note) {
   const base = `/api/runs/${enc(id)}`;
   if (action === "resume") return post(`${base}/resume`, {}, action);
+  if (action === "merge") return post(`${base}/merge`, {}, action);
   if (DECISIONS.has(action)) return post(`${base}/decision`, { decision: action === "approve" ? "approved" : "changes_requested", note }, action);
   return post(`${base}/control`, { control: action }, action);
 }
@@ -1234,6 +1240,7 @@ const RECEIPT = {
   resume: "Resuming the run.",
   approve: "Approval recorded.",
   request_changes: "Changes requested and recorded.",
+  merge: "Merged to base branch and removed the worktree.",
 };
 function describe(action, r) {
   const o = r && typeof r.outcome === "string" ? r.outcome : "";
@@ -1250,7 +1257,7 @@ async function runAction(id, action, note) {
   if (state.view && state.view.run_id === id) renderActions(state.view);
   try {
     const r = await request(id, action, note);
-    flash(id, "ok", describe(action, r), action === "resume" ? "start" : "action");
+    flash(id, "ok", describe(action, r), action === "resume" ? "start" : action === "merge" ? "merge" : "action");
     return null;
   } catch (e) {
     const m = `${LABEL[action]} failed (${e.kind}): ${e.message}`;

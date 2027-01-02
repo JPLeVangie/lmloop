@@ -663,6 +663,7 @@ pub enum RouteKind {
     Decision,
     Resume,
     PlanDecision,
+    Merge,
 }
 
 fn valid_run_id(s: &str) -> bool {
@@ -693,7 +694,7 @@ fn has_disallowed_note_control(s: &str) -> bool {
 }
 
 pub fn parse_write(kind: RouteKind, raw: &[u8]) -> Option<Vec<u8>> {
-    if kind == RouteKind::Resume {
+    if matches!(kind, RouteKind::Resume | RouteKind::Merge) {
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
             return Some(b"{}".to_vec());
         }
@@ -989,6 +990,9 @@ fn match_route(method: &Method, path: &str) -> Option<RouteKind> {
                 }
                 if let Some(id) = rest.strip_suffix("/plan-decision") {
                     return valid_run_id(id).then_some(RouteKind::PlanDecision);
+                }
+                if let Some(id) = rest.strip_suffix("/merge") {
+                    return valid_run_id(id).then_some(RouteKind::Merge);
                 }
             }
             None
@@ -1521,7 +1525,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<EdgeState>) -> Respon
         | RouteKind::Decision
         | RouteKind::Resume
         | RouteKind::Launch
-        | RouteKind::PlanDecision => {
+        | RouteKind::PlanDecision
+        | RouteKind::Merge => {
             if !query.is_empty() {
                 return if is_launch {
                     lerr_resp(404, "not_found", &[])
@@ -1868,6 +1873,10 @@ fn audit(sub: &str, kind: RouteKind, path: &str, status: u16, clean: &[u8]) {
         RouteKind::Resume => {
             let run = path.split('/').nth(3).unwrap_or("");
             eprintln!("lmloop edge: audit actor={actor} run={run} resume status={status}");
+        }
+        RouteKind::Merge => {
+            let run = path.split('/').nth(3).unwrap_or("");
+            eprintln!("lmloop edge: audit actor={actor} run={run} merge status={status}");
         }
         RouteKind::PlanDecision => {
             let run = path.split('/').nth(3).unwrap_or("");

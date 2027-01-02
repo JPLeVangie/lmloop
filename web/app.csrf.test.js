@@ -97,6 +97,17 @@ test("oidc: resume sends CSRF token to /resume", async () => {
   assert.equal(t.mutations()[0].opts.headers["X-CSRF-Token"], "tok");
 });
 
+test("oidc: merge sends CSRF token to /merge and merge receipt stays live on complete run", async () => {
+  const t = load({ auth: "oidc", csrf: "tok", read_only: false });
+  await t.request("r1", "merge");
+  assert.equal(t.mutations().length, 1);
+  assert.equal(t.mutations()[0].url, "/api/runs/r1/merge");
+  assert.equal(t.mutations()[0].opts.headers["X-CSRF-Token"], "tok");
+  const now = 1_000_000;
+  assert.equal(t.receiptLive({ kind: "ok", text: "Merged.", at: now, phase: "complete", tag: "merge" }, "complete", now + 1), true);
+  assert.equal(t.receiptLive({ kind: "ok", text: "Merged.", at: now, phase: "complete", tag: "merge" }, "complete", now + 10), false);
+});
+
 test("read_only config blocks mutation", async () => {
   const t = load({ auth: "oidc", csrf: "tok", read_only: true });
   await assert.rejects(t.request("r1", "stop"), { kind: "read_only" });

@@ -1475,6 +1475,26 @@ fn test_writes_resume_and_note_validation() {
         .status,
         400
     );
+    h.set_route(
+        "POST",
+        "/api/runs/r1/merge",
+        MockRoute::json(200, br#"{"landed":true}"#),
+    );
+    assert_eq!(
+        h.call_owned("POST", "/api/runs/r1/merge", &ph, b"{}", Some(HOST))
+            .status,
+        200
+    );
+    assert_eq!(
+        h.call_owned("POST", "/api/runs/r1/merge", &ph, b"  ", Some(HOST))
+            .status,
+        200
+    );
+    assert_eq!(
+        h.call_owned("POST", "/api/runs/r1/merge", &ph, br#"{"x":1}"#, Some(HOST))
+            .status,
+        400
+    );
 }
 
 #[test]
@@ -1486,6 +1506,7 @@ fn test_writes_device_token_never_allowed_for_writes() {
         "/api/runs/r1/decision",
         "/api/runs/r1/resume",
         "/api/runs/r1/plan-decision",
+        "/api/runs/r1/merge",
     ] {
         let s = h
             .call(

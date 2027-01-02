@@ -352,6 +352,91 @@ fn web_launch_multi_task_isolated_worktree_end_to_end() {
     }
     assert_eq!(st["policy"]["objective"], "build both parts");
     assert_eq!(detail["objective"], "build both parts");
+    // Completed worktree run exposes diffstat and actions.merge, and POST /merge lands it cleanly.
+    let diffstat = detail["diffstat"].as_str().unwrap_or("");
+    assert!(
+        diffstat.contains("src/one.txt") && diffstat.contains("docs/two.txt"),
+        "diffstat: {diffstat}"
+    );
+    assert_eq!(
+        detail["actions"]["merge"]["available"], true,
+        "{}",
+        detail["actions"]
+    );
+
+    let merged = post(a, &format!("/api/runs/{id}/merge"), json!({}));
+    assert_eq!(merged.status, 200, "{}", merged.body);
+    let mj = merged.json();
+    assert_eq!(mj["landed"], true);
+    assert_eq!(mj["worktree_removed"], true);
+    assert_eq!(mj["branch_deleted"], true);
+    assert_ne!(s.git(&["rev-parse", "HEAD"]), base_head);
+    assert!(s.0.join("repo/src/one.txt").exists());
+    assert!(s.0.join("repo/docs/two.txt").exists());
+    assert!(!wt_root.join(&id).exists());
+
+    // After merge: actions.merge is unavailable and a second POST /merge is refused.
+    let after = get(a, &format!("/api/runs/{id}")).json();
+    assert_eq!(after["actions"]["merge"]["available"], false);
+    assert!(after["diffstat"].is_null());
+    let again = post(a, &format!("/api/runs/{id}/merge"), json!({}));
+    assert_eq!(again.status, 409, "{}", again.body);
+}
+
+#[test]
+fn web_merge_refuses_diverged_base_or_dirty_worktree_without_discarding_anything() {
+    let s = Scratch::new("merge-refuse");
+    let (registry, template) = s.registry("ok|src/one.txt|from-run");
+    let wt_root = s.0.join("worktrees");
+    fs::create_dir_all(&wt_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wt_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut v: Value = serde_json::from_slice(&fs::read(&template).unwrap()).unwrap();
+    v["worktree"] = json!({ "root": wt_root, "branch_prefix": "webwt" });
+    v["tasks"] = json!([
+        { "id": "t1", "prompt": "ok|src/one.txt|from-run", "scopes": ["src/one.txt"] },
+    ]);
+    s.private(&template, &v);
+
+    let srv = s.serve_launch(&registry);
+    let a = srv.addr.as_str();
+    let rev = get(a, "/api/launch-options").json()["projects"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = post(
+        a,
+        "/api/runs",
+        json!({"project": "demo", "objective": "single change", "revision": rev}),
+    )
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = wait_phase(a, &id, "complete");
+
+    // 1. Dirty worktree is refused without changing base or removing worktree.
+    let wt = wt_root.join(&id);
+    fs::write(wt.join("scratch.txt"), "uncommitted\n").unwrap();
+    let dirty_res = post(a, &format!("/api/runs/{id}/merge"), json!({}));
+    assert_eq!(dirty_res.status, 409, "{}", dirty_res.body);
+    assert!(dirty_res.body.contains("uncommitted"), "{}", dirty_res.body);
+    assert!(wt.join("scratch.txt").exists());
+    fs::remove_file(wt.join("scratch.txt")).unwrap();
+
+    // 2. Diverged base branch is refused cleanly and leaves worktree intact.
+    fs::write(s.0.join("repo/other.txt"), "diverged\n").unwrap();
+    s.git(&["add", "other.txt"]);
+    s.git(&["commit", "-m", "diverge base"]);
+    let diverged_head = s.git(&["rev-parse", "HEAD"]);
+    let div_res = post(a, &format!("/api/runs/{id}/merge"), json!({}));
+    assert_eq!(div_res.status, 409, "{}", div_res.body);
+    assert!(div_res.body.contains("fast-forward"), "{}", div_res.body);
+    assert_eq!(s.git(&["rev-parse", "HEAD"]), diverged_head);
+    assert!(wt.join("src/one.txt").exists());
 }
 
 #[test]

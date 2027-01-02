@@ -1395,6 +1395,106 @@ fn begin(
     drive(&mut c)
 }
 
+/// Outcome of landing a completed run's worktree branch onto its base branch (fast-forward only).
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeOutcome {
+    pub run_id: String,
+    pub landed: bool,
+    pub head: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
+}
+
+/// Fast-forward a completed run's isolated worktree branch into the base checkout, remove the
+/// worktree and branch, and record a `worktree_closed` journal event.
+///
+/// Runs under both the run lease and the base checkout guard. Refuses without changing Git or
+/// run state if the run is not Complete, has no worktree, was already merged, the base checkout
+/// moved off `base_ref` or diverged, or the worktree is dirty. Nothing is discarded on refusal.
+pub fn merge_run(store: &Store, run_id: &str) -> Result<MergeOutcome> {
+    let Some(dir) = store.run_dir(run_id, false)? else {
+        return Err(Error::new("no_run", format!("no such run: {run_id}")));
+    };
+    let Ok(_lease) = claim(&dir, "merge")? else {
+        return Err(Error::new("unavailable", "run is owned by a live process"));
+    };
+    let Some(st) = read_state(&dir, run_id)? else {
+        return Err(Error::new("no_run", format!("no such run: {run_id}")));
+    };
+    if st.phase != RunPhase::Complete {
+        return Err(Error::new(
+            "unavailable",
+            format!("run is {:?}, not complete", st.phase),
+        ));
+    }
+    let Some(wt) = st.worktree.clone() else {
+        return Err(Error::new(
+            "unavailable",
+            "run has no worktree to merge (already merged or ran directly in base checkout)",
+        ));
+    };
+    let _checkout = match checkout(&st.policy.repo)? {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return Err(Error::new(
+                "unavailable",
+                "base repo is not a Git repository; cannot guard checkout",
+            ));
+        }
+        Err(()) => {
+            return Err(Error::new(
+                "checkout_busy",
+                "another lmloop process holds this Git checkout; nothing was changed",
+            ));
+        }
+    };
+    let log = match journal(&dir, run_id, true)? {
+        Ok(l) => l,
+        Err(Finish::NeedsReconciliation(m)) => return Err(Error::new("needs_reconciliation", m)),
+        Err(_) => return Err(Error::new("unavailable", "run journal cannot be opened")),
+    };
+    let closed =
+        git::close_worktree_detailed_on(&st.policy.repo, Some(&wt.base_ref), &wt.path, &wt.branch)
+            .map_err(|e| Error::new("unavailable", e.message))?;
+    let mut c = Ctx {
+        dir: &dir,
+        log,
+        st,
+        fresh_run: false,
+    };
+    c.emit(
+        "worktree_closed",
+        None,
+        json!({
+            "landed": true,
+            "head": closed.head,
+            "branch": wt.branch,
+            "base_ref": wt.base_ref,
+            "worktree_removed": closed.worktree_removed,
+            "branch_deleted": closed.branch_deleted,
+            "cleanup_error": closed.cleanup_error,
+        }),
+    )?;
+    if closed.worktree_removed && closed.branch_deleted {
+        c.st.worktree = None;
+        c.save()?;
+    }
+    Ok(MergeOutcome {
+        run_id: run_id.to_owned(),
+        landed: true,
+        head: closed.head,
+        branch: wt.branch,
+        base_ref: wt.base_ref,
+        worktree_removed: closed.worktree_removed,
+        branch_deleted: closed.branch_deleted,
+        cleanup_error: closed.cleanup_error,
+    })
+}
+
 /// Read-only status for a serial run; `None` if the directory holds none.
 pub fn status(dir: &Path, run_id: &str) -> Result<Option<(Value, String)>> {
     let Some(st) = read_state(dir, run_id)? else {

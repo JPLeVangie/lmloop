@@ -116,6 +116,7 @@ pub struct Actions {
     pub resume: Available,
     pub approve: Available,
     pub request_changes: Available,
+    pub merge: Available,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -223,6 +224,9 @@ pub struct RunView {
     /// Isolated Git worktree branch name, if this run executed in an isolated worktree.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Bounded `git diff --stat` between the base branch and the run's worktree branch, when retained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diffstat: Option<String>,
     pub warnings: Vec<String>,
     /// Upfront plan review of an opted-in objective loop, else null.
     pub plan_review: Option<PlanReviewView>,
@@ -426,6 +430,13 @@ impl Operator {
                 .map(|text| clean(&text, true)),
             Loaded::Diagnostic(_) => None,
         };
+        let diffstat = match &ins.loaded {
+            Loaded::Serial(st) => st.worktree.as_ref().and_then(|w| {
+                crate::git::diffstat_between(&st.policy.repo, &w.base_ref, &w.branch, 4096)
+                    .map(|s| clean(&s, true))
+            }),
+            Loaded::Diagnostic(_) => None,
+        };
         Ok(RunView {
             findings,
             plan_review,
@@ -444,6 +455,7 @@ impl Operator {
             handoff,
             task_started_unix,
             branch,
+            diffstat,
             warnings,
         })
     }
@@ -590,6 +602,12 @@ impl Operator {
         })
     }
 
+    /// Merge a completed run's worktree branch onto its base branch (fast-forward only).
+    pub fn merge(&self, run_id: &str) -> Result<serial::MergeOutcome> {
+        let (id, _) = self.dir(run_id)?;
+        serial::merge_run(&self.store, &id)
+    }
+
     /// Continue a paused, stopped, or owner-lost run through the engine.
     /// BLOCKING for the whole resumed run; see the module note.
     pub fn resume(&self, run_id: &str) -> Result<ResumeOutcome> {
@@ -701,7 +719,8 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             stop_now: no.clone(),
             resume: no.clone(),
             approve: no.clone(),
-            request_changes: no,
+            request_changes: no.clone(),
+            merge: no,
         };
     };
     use RunPhase::*;
@@ -829,6 +848,22 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
             a
         }
     };
+    let merge = if held {
+        Available::no("run is owned by a live process")
+    } else if phase != Complete {
+        Available::no("run is not complete")
+    } else if let Some(w) = &st.worktree {
+        let base_label = w
+            .base_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&w.base_ref);
+        Available::yes(&format!(
+            "fast-forwards {base_label} to {} and removes the worktree; refuses without changing anything if {base_label} moved or the worktree is dirty",
+            w.branch
+        ))
+    } else {
+        Available::no("no worktree to merge (already merged or ran directly in base checkout)")
+    };
     Actions {
         pause: single_task_pilot(pause),
         stop: single_task_pilot(stop),
@@ -836,6 +871,7 @@ fn actions(loaded: &Loaded, held: bool, pending: &[String], decided: bool) -> Ac
         resume,
         approve,
         request_changes,
+        merge,
     }
 }
 

@@ -256,6 +256,31 @@ pub struct WorktreeClose {
     pub cleanup_error: Option<String>,
 }
 
+/// Return a bounded `git diff --stat` between `base_ref` and `branch` in `base_repo`.
+/// Read-only; returns `None` if either ref is missing, empty, or git fails.
+pub fn diffstat_between(
+    base_repo: &Path,
+    base_ref: &str,
+    branch: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let range = format!("{base_ref}..refs/heads/{branch}");
+    let out = ok(base_repo, None, &["diff", "--stat", &range], None).ok()?;
+    let raw = String::from_utf8_lossy(&out);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes.saturating_sub(16);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}\n…(truncated)", &trimmed[..end]))
+}
+
 /// Land a run's worktree into the base checkout and remove it: the base fast-forwards to the
 /// branch, then the worktree and branch go. Uncommitted edits, a diverged base or anything
 /// Git's own guards refuse keeps the worktree; nothing is forced.
@@ -267,7 +292,34 @@ pub fn close_worktree_detailed(
     worktree: &Path,
     branch: &str,
 ) -> Result<WorktreeClose> {
+    close_worktree_detailed_on(base_repo, None, worktree, branch)
+}
+
+/// Like `close_worktree_detailed`, additionally verifying that `base_repo` is currently checked
+/// out on `expected_base_ref` (e.g. `refs/heads/main`) when provided.
+pub fn close_worktree_detailed_on(
+    base_repo: &Path,
+    expected_base_ref: Option<&str>,
+    worktree: &Path,
+    branch: &str,
+) -> Result<WorktreeClose> {
     let base = Repo::open(base_repo)?;
+    if let Some(expected) = expected_base_ref {
+        let on_base = text(
+            &ok(&base.root, None, &["symbolic-ref", "-q", "HEAD"], None).map_err(|_| {
+                err(
+                    "worktree",
+                    format!("base checkout is detached; expected {expected}"),
+                )
+            })?,
+        );
+        if on_base != expected {
+            return Err(err(
+                "worktree",
+                format!("base checkout is on {on_base}, expected {expected}"),
+            ));
+        }
+    }
     let full = format!("refs/heads/{branch}");
     let branch_exists = git_command(
         &base.root,
@@ -298,7 +350,24 @@ pub fn close_worktree_detailed(
         .status()
         .is_ok_and(|s| s.success());
         if !already_landed {
-            ok(&base.root, None, &["merge", "--ff-only", "-q", &full], None)?;
+            ok(&base.root, None, &["merge", "--ff-only", "-q", &full], None).map_err(|e| {
+                let msg = if e
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("not possible to fast-forward")
+                    || e.message
+                        .to_ascii_lowercase()
+                        .contains("cannot fast-forward")
+                {
+                    format!(
+                        "base branch has moved and cannot fast-forward ({})",
+                        e.message
+                    )
+                } else {
+                    e.message
+                };
+                err("merge_refused", msg)
+            })?;
         }
     }
     let head = Repo::open(&base.root)?.head;
