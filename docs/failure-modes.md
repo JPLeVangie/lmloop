@@ -79,8 +79,8 @@ let me reconsider…" then `stopReason: length` at the same 8192.
 49152+16384; local-wide was 90112+8192 → 73728+24576 and is now 172032+24576 after its
 `--ctx-size` was raised); and `[agent] thinking` to lower deliberation.
 
-Those overrides now live in `~/.config/lmloop/model-budgets.json`, read by both
-the pi extension and `models.py`. They were written down separately in each and
+Those overrides lived in `~/.config/lmloop/model-budgets.json`, read by both
+the pi extension and the retired Python `models.py`. They were written down separately in each and
 had drifted -- see *One place to change it* in `docs/models.md`.
 
 ## The worktree has no environment
@@ -109,10 +109,10 @@ doing pure CSS. Six iterations committed a duplicated fragment — an orphaned
 declaration and an extra `}` closing a media query early — written by the
 iteration with ten context overflows.
 
-**Fixes.** `checks.py` runs on every iteration regardless of configuration and
-asks only "did the edit land intact": parse failures, conflict markers, and runs
-of lines pasted twice. When it finds something, repair becomes the iteration's
-job and the plan waits.
+**Fixes.** Structural checks (`src/serial/checks.rs`, formerly `checks.py`) run
+on every iteration regardless of configuration and ask only "did the edit land
+intact": parse failures, conflict markers, and runs of lines pasted twice. When
+it finds something, repair becomes the iteration's job and the plan waits.
 
 **Still open.** Structural checks cannot catch *semantic* breakage. The same run
 later moved rules into `components/_tables.css` and never added the `@import`,
@@ -249,12 +249,12 @@ puppeteer's `browserURL`, so a `?token=` credential is dropped both times.
 Against a token-authenticated endpoint the result is a five-second timeout with
 nothing said, and no amount of the agent retrying will change it.
 
-`browser.py` answers this once, when the run starts, and never opens a tab: a
-preflight that drives the browser is one that can disturb whatever else is using
-it. It is not fatal — the iteration still reads, edits, gates and commits. Every
-query value is redacted before the answer reaches the terminal or the event log,
-because a CDP endpoint is credentials: anything that can reach it can read every
-page that browser has open.
+The retired Python preflight (`browser.py`) answered this once when the run
+started and never opened a tab: a preflight that drives the browser is one that
+can disturb whatever else is using it. It is not fatal — the iteration still
+reads, edits, gates and commits. Every query value is redacted before the answer
+reaches the terminal or the event log, because a CDP endpoint is credentials:
+anything that can reach it can read every page that browser has open.
 
 ## Reporting failures honestly
 

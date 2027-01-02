@@ -232,7 +232,7 @@ everything else follows.
 ### 1. Nothing is ever discarded *(historical; Rust has kept this since `lm-1x4.8.5` and has no reset or clean)*
 
 There is no `git reset --hard` and no `git clean` anywhere in this codebase.
-Grep `gitops.py` for "reset" and you should find only its docstring saying so.
+Grep `src/git.rs` for "reset" and you should find only comments saying so.
 No worktree is ever removed automatically, including one that produced nothing —
 a run that failed still has to be diagnosable, and deleting its worktree takes
 the only record of *why* with it.
@@ -306,5 +306,6 @@ before writing anything.
   commits on a failing gate** by default. The gate result is
   recorded in the commit message and the next prompt. Work is never held hostage
   to a check.
-* **It does not judge correctness.** `checks.py` asks only "did the edit land
-  intact". Whether the program is *right* is what a project's own gate is for.
+* **It does not judge correctness.** `src/serial/checks.rs` (and the retired
+  Python `checks.py`) asks only "did the edit land intact". Whether the program
+  is *right* is what a project's own gate is for.

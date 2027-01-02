@@ -23,16 +23,16 @@ notification: the app reuses your active login session automatically.
 A device token (tap the ⚙ in the top-right corner any time) is **optional**
 and only needed for notifications while the app is fully closed if your
 deployment does not maintain a long-lived web session. To configure one,
-generate it on your server and add it to `LMLOOP_WEB_DEVICE_TOKENS` (see
-`web/deploy/web.env.example`):
+generate it on your server and add it to the edge device-tokens file configured
+via `LMLOOP_EDGE_DEVICE_TOKENS_FILE` (see `deploy/edge.env.example`):
 
 ```sh
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-then restart `lmloop-web` and paste the token into the app's settings
-screen. It's read-only by construction (see `web/device_auth.py`): it can
-never start, stop, pause, archive, delete, or open a PR on a run, however
+then restart `lmloop-edge` and paste the token into the app's settings
+screen. It's read-only by construction (see `src/edge/mod.rs`): it can
+never start, stop, pause, archive, delete, or merge a run, however
 it's configured.
 
 ## Building locally
