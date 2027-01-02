@@ -403,7 +403,8 @@ fn execute(c: &mut Ctx, prep: &Prepared) -> Result<std::result::Result<Executed,
     {
         return Ok(Err(Some(f)));
     }
-    let fresh_findings = previous != c.st.loop_state.as_ref().map(|ls| ls.findings_version);
+    let fresh_findings = previous != c.st.loop_state.as_ref().map(|ls| ls.findings_version)
+        || (prep.batching_checks && pending.as_ref().is_some_and(checks::Batch::is_finished));
     Ok(Ok(Executed {
         rec,
         stdout,
@@ -548,6 +549,7 @@ fn gate_stage(
                     id,
                     prep.plan_before,
                     fresh_findings,
+                    progress == Progress::Finished,
                 )?));
             }
             Progress::Advanced => {

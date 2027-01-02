@@ -2158,6 +2158,50 @@ fn run_check_batches(replace: bool) {
 }
 
 #[test]
+fn final_check_finished_batch_without_plan_tick_checkpoints_and_completes() {
+    let e = Env::new("final-check-finish-checkpoint");
+    let m = e.manifest(12);
+    let mut v: Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    v["loop"]["require_plan_approval"] = json!(true);
+    fs::write(&m, v.to_string()).unwrap();
+    e.act(
+        1,
+        &format!("{RPLAN}echo '- [ ] Final check, verify' >> $plan\n"),
+    );
+    e.act(
+        2,
+        "echo built > src/a.txt\necho built > $findings\nsed -i '1s/\\[ \\]/[x]/' $plan\n",
+    );
+    let start = "echo \"# Check v2 $(git rev-parse HEAD | cut -c1-12)\" > $findings\n";
+    // s3: finishes every row in findings.md, leaves plan.md untouched -> should check_checkpoint.
+    e.act(
+        3,
+        &format!(
+            "{start}printf '%s\\n' '- [x] A => observed' '- [x] B => observed' >> $findings\n"
+        ),
+    );
+    // s4: prompt tells worker all batch rows are [x]; worker ticks plan.md -> completes cleanly.
+    e.act(4, "sed -i '2s/\\[ \\]/[x]/' $plan\n");
+    assert_eq!(
+        e.lmloop(&["fixture-run", "r1", "--manifest", m.to_str().unwrap()])
+            .status
+            .code(),
+        Some(12)
+    );
+    e.op().plan_decision("r1", true, 1, "").unwrap();
+    e.op().resume("r1").unwrap();
+    let st = e.run_json();
+    assert_eq!(st["phase"], "complete", "{}", st["failure"]);
+    assert_eq!(e.kinds("check_checkpoint").len(), 1);
+    assert!(
+        e.prompt(4)
+            .contains("All rows in this final-check batch are already `[x]`"),
+        "{}",
+        e.prompt(4)
+    );
+}
+
+#[test]
 fn final_check_cutoff_gets_findings_and_resume_clears_cutoff_strike() {
     let e = Env::new("final-check-cutoff");
     let m = e.manifest(12);

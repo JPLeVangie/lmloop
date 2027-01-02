@@ -945,6 +945,7 @@ fn no_diff(
     id: &str,
     plan_before: u32,
     fresh_findings: bool,
+    checkpoint_on_findings: bool,
 ) -> Result<Option<Finish>> {
     match Repo::open(repo) {
         Ok(r) if r.head == head => {}
@@ -956,6 +957,16 @@ fn no_diff(
     }
     let version = c.st.plan.as_ref().map_or(0, |p| p.version);
     if version <= plan_before {
+        if checkpoint_on_findings && fresh_findings {
+            c.st.phase = RunPhase::Idle;
+            c.save()?;
+            c.emit(
+                "check_checkpoint",
+                Some(id),
+                json!({ "plan_version": plan_before }),
+            )?;
+            return Ok(None);
+        }
         return c.fail(id, "no_progress", "no changes and no new plan version");
     }
     if quality::stage(&c.st).is_some() {

@@ -105,13 +105,19 @@ pub(super) fn build_prompt(c: &mut Ctx, inp: &PromptInput<'_>) -> Result<String>
         }
     }
     if inp.batching_checks {
-        prompt.push_str(&format!("\nFinal-check batch: findings.md must start with this exact line:\n{}\nUse one `- [ ] label` per requirement. Preserve this batch's existing labels, order and observations. Check only the first four open rows through real defaults. Start a compact probe immediately; avoid broad reads and large outputs. After EACH observation immediately save `- [x] label => input and observed value` in findings.md. If rows remain after the batch, leave plan.md unchanged and end the session normally. Only tick the plan when all requirements pass; fixes require a fresh check.\n", inp.check_header));
+        prompt.push_str(&format!("\nFinal-check batch: findings.md must start with this exact line:\n{}\nUse one `- [ ] label` per requirement for THIS session's single Final check item only (do not list later Final check items from plan.md). Preserve this batch's existing labels, order and observations. Check only the first four open rows through real defaults. Start a compact probe immediately; avoid broad reads and large outputs. After EACH observation immediately save `- [x] label => input and observed value` in findings.md. If open rows remain in findings.md after the batch, leave plan.md unchanged and end the session normally. Once all rows in findings.md are `[x]` and no code changed, tick this session's Final check item `- [x]` in plan.md before ending; fixes require a fresh check.\n", inp.check_header));
         if let Some(batch) = inp.pending {
             let rows = &batch.open;
-            prompt.push_str(&format!(
-                "Continue without rebuilding the list. Next rows: {:?}\n",
-                &rows[..rows.len().min(4)]
-            ));
+            if rows.is_empty() {
+                prompt.push_str(
+                    "All rows in this final-check batch are already `[x]` in findings.md. Tick this session's Final check item `- [x]` in plan.md now (do not re-run passing checks unless you found a defect to fix).\n",
+                );
+            } else {
+                prompt.push_str(&format!(
+                    "Continue without rebuilding the list. Next rows: {:?}\n",
+                    &rows[..rows.len().min(4)]
+                ));
+            }
         }
     }
     Ok(prompt)

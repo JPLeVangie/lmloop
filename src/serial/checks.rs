@@ -56,6 +56,9 @@ impl<'a> Batch<'a> {
         }
         (!seen.is_empty()).then_some(batch)
     }
+    pub(super) fn is_finished(&self) -> bool {
+        self.open.is_empty() && !self.observed.is_empty()
+    }
 }
 
 fn normalize_label(label: &str) -> &str {
