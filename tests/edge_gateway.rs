@@ -399,7 +399,9 @@ impl HttpReply {
 
 fn raw_http_exchange_inner(port: u16, raw: &[u8], shutdown_write: bool) -> HttpReply {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // Launch and follow-up requests spawn a worker and wait up to LAUNCH_TIMEOUT (30s)
+    // for run publication; under parallel test load 10s can flake with WouldBlock.
+    s.set_read_timeout(Some(Duration::from_secs(35))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(raw).unwrap();
     if shutdown_write {
