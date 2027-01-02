@@ -32,6 +32,62 @@ fn a_refused_checklist_names_the_line_at_fault() {
 }
 
 #[test]
+fn rewriting_done_line_cannot_pay_for_dropping_open_item() {
+    // Rewording an existing done line while dropping an open line (with another open line
+    // still remaining) must be rejected instead of counting as ticking the dropped item.
+    let old = "- [x] step 1\n- [ ] step 2\n- [ ] Final check\n";
+    let dropped = "- [x] step 1 reworded\n- [ ] Final check\n";
+    let err = check_progress(old, dropped, true, false, false).unwrap_err();
+    assert!(
+        err.contains("open line removed without a tick: `- [ ] step 2`"),
+        "{err}"
+    );
+    // Final-check compaction (merging finished lines into the same count while closing the
+    // sole remaining open item) remains allowed.
+    let final_old = "- [x] st\n- [x] fixed a\n- [ ] journey\n";
+    let final_new = "- [x] s, fixed\n- [x] all checks pass\n";
+    assert!(check_progress(final_old, final_new, true, false, false).is_ok());
+}
+
+#[test]
+fn stall_clock_only_pauses_for_progressed_handoffs() {
+    let mut ls = LoopState {
+        sessions_started: 0,
+        start_head: None,
+        findings_version: 0,
+        seen_session_ids: Vec::new(),
+        session_id_overflow: false,
+        review: None,
+        context_tokens: Some(120_000),
+        plan_rejected: None,
+        fewest_open: None,
+        quality: None,
+        pair: None,
+        review_gen: 0,
+    };
+    // Empty handoffs (progressed_handoff = false) still advance the stall clock.
+    let mut tripped = false;
+    for s in 0..=notes::STALL_SESSIONS {
+        ls.sessions_started = s;
+        if notes::stalled(&mut ls, 2, false) {
+            tripped = true;
+            break;
+        }
+    }
+    assert!(tripped, "unprogressed handoffs must trip stall guard");
+
+    // Progressed handoffs (progressed_handoff = true) defer the stall clock.
+    ls.fewest_open = None;
+    for s in 0..=notes::STALL_SESSIONS {
+        ls.sessions_started = s;
+        assert!(
+            !notes::stalled(&mut ls, 2, true),
+            "progressed handoff should not trip stall guard at session {s}"
+        );
+    }
+}
+
+#[test]
 fn oversized_history_cannot_replace_a_readable_checkpoint() {
     let dir = tmp("history");
     let path = dir.join("run.json");

@@ -159,7 +159,8 @@ fn prepare(c: &mut Ctx) -> Result<std::result::Result<Prepared, Option<Finish>>>
             Ok(p) => p.map_or(0, |p| p.lines().filter(|l| l.starts_with("- [ ] ")).count()),
             Err(e) => return Ok(Err(c.fail(id, "plan_invalid", &e.message)?)),
         };
-        if notes::stalled(c.st.loop_state.as_mut().unwrap(), open) {
+        let progressed_handoff = c.st.partial_retry.is_some();
+        if notes::stalled(c.st.loop_state.as_mut().unwrap(), open, progressed_handoff) {
             return Ok(Err(c.fail(
                 id,
                 "stalled",

@@ -161,12 +161,14 @@ pub(super) fn batching(st: &RunState) -> bool {
 }
 
 /// Splitting an item and ticking the pieces must end with fewer open items than before, or a
-/// worker can add and tick "re-checked it" steps forever. Context handoffs do not count. A
-/// stalled run starts a fresh count, so the operator can resume it.
-pub(super) fn stalled(ls: &mut super::LoopState, open: usize) -> bool {
+/// worker can add and tick "re-checked it" steps forever. Context handoffs only pause the
+/// stall clock while the session actually changed files or advanced a final-check batch;
+/// churning cutoffs without progress still advance the counter. A stalled run starts a fresh
+/// count, so the operator can resume it.
+pub(super) fn stalled(ls: &mut super::LoopState, open: usize, progressed_handoff: bool) -> bool {
     let now = ls.sessions_started;
     let (fewest, mut since) = ls.fewest_open.unwrap_or((usize::MAX, now));
-    if ls.context_tokens.is_some() {
+    if ls.context_tokens.is_some() && progressed_handoff {
         since += 1;
     }
     let stalled = open >= fewest && now.saturating_sub(since) >= STALL_SESSIONS;
@@ -282,9 +284,23 @@ pub(super) fn check_progress(
         .count();
     let closed = old_open.len() - kept;
     let added = new_done.len().saturating_sub(old_done.len());
+    // A closed item must produce a net new ticked line unless finished lines were compacted
+    // (shorter done list) AND at least one genuinely new done line appeared. Rewriting an
+    // existing done line without shrinking or growing done count must never pay for a dropped
+    // open item.
     let fresh = new_done.iter().filter(|l| !old_done.contains(l)).count();
+    let compacted_with_fresh = new_done.len() < old_done.len() && fresh > 0;
+    let tick_budget = if compacted_with_fresh {
+        added.max(fresh)
+    } else if new_done.len() == old_done.len() && closed == 1 && new_open.is_empty() && fresh > 0 {
+        // Final check compaction: merging finished lines into the same line count while
+        // ticking the sole remaining open item (covered by rewording_finished_lines test).
+        1
+    } else {
+        added
+    };
     // A closed item must show up as a tick, or deleting it would count as finishing it.
-    if !in_order || (closed > 0 && new_open.len() > kept) || closed > added.max(fresh) {
+    if !in_order || (closed > 0 && new_open.len() > kept) || closed > tick_budget {
         // Name the line: the next worker overwrites the refused file (lm-3c6).
         let quote = |l: &str| l[..l.floor_char_boundary(FOCUS_LABEL_BYTES)].to_string();
         let at = |v: &[&str]| {
