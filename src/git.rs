@@ -245,26 +245,120 @@ pub fn create_worktree_at(
     })
 }
 
+/// Result of closing a run's worktree into the base checkout.
+/// Distinguishes full cleanup from a landed fast-forward whose follow-up cleanup was interrupted,
+/// so callers can safely report or retry cleanup without misreporting a failed merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeClose {
+    pub head: String,
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    pub cleanup_error: Option<String>,
+}
+
+/// Land a run's worktree into the base checkout and remove it: the base fast-forwards to the
+/// branch, then the worktree and branch go. Uncommitted edits, a diverged base or anything
+/// Git's own guards refuse keeps the worktree; nothing is forced.
+///
+/// Idempotent across interrupted cleanup: if the branch tip is already an ancestor of base HEAD
+/// (landed earlier) and the worktree or branch still lingers, finishes removing what remains.
+pub fn close_worktree_detailed(
+    base_repo: &Path,
+    worktree: &Path,
+    branch: &str,
+) -> Result<WorktreeClose> {
+    let base = Repo::open(base_repo)?;
+    let full = format!("refs/heads/{branch}");
+    let branch_exists = git_command(
+        &base.root,
+        None,
+        &["show-ref", "--verify", "--quiet", &full],
+    )
+    .status()
+    .is_ok_and(|s| s.success());
+    let wt_exists = worktree.exists();
+    if !branch_exists && !wt_exists {
+        return Err(err("worktree", "run branch and worktree are already gone"));
+    }
+    if wt_exists {
+        let on = text(&ok(worktree, None, &["symbolic-ref", "-q", "HEAD"], None)?);
+        if on != full {
+            return Err(err("worktree", "the worktree is not on its run branch"));
+        }
+        if !status(worktree, None)?.is_empty() {
+            return Err(err("worktree", "the worktree has uncommitted edits"));
+        }
+    }
+    if branch_exists {
+        let already_landed = git_command(
+            &base.root,
+            None,
+            &["merge-base", "--is-ancestor", &full, "HEAD"],
+        )
+        .status()
+        .is_ok_and(|s| s.success());
+        if !already_landed {
+            ok(&base.root, None, &["merge", "--ff-only", "-q", &full], None)?;
+        }
+    }
+    let head = Repo::open(&base.root)?.head;
+    let mut cleanup_errors = Vec::new();
+    let worktree_removed = if wt_exists {
+        match worktree.to_str() {
+            Some(wt) => match ok(&base.root, None, &["worktree", "remove", "--", wt], None) {
+                Ok(_) => true,
+                Err(e) => {
+                    cleanup_errors.push(format!("worktree remove: {}", e.message));
+                    false
+                }
+            },
+            None => {
+                cleanup_errors.push("worktree path is not UTF-8".into());
+                false
+            }
+        }
+    } else {
+        true
+    };
+    let branch_deleted = if branch_exists {
+        if worktree_removed {
+            match ok(&base.root, None, &["branch", "-d", "-q", branch], None) {
+                Ok(_) => true,
+                Err(e) => {
+                    cleanup_errors.push(format!("branch delete: {}", e.message));
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    let cleanup_error = (!cleanup_errors.is_empty()).then(|| cleanup_errors.join("; "));
+    Ok(WorktreeClose {
+        head,
+        worktree_removed,
+        branch_deleted,
+        cleanup_error,
+    })
+}
+
 /// Land a run's worktree into the base checkout and remove it: the base fast-forwards to the
 /// branch, then the worktree and branch go. Uncommitted edits, a diverged base or anything
 /// Git's own guards refuse keeps the worktree; nothing is forced. Returns the base's new HEAD.
 pub fn close_worktree(base_repo: &Path, worktree: &Path, branch: &str) -> Result<String> {
-    let base = Repo::open(base_repo)?;
-    let wt = worktree
-        .to_str()
-        .ok_or_else(|| err("worktree", "worktree path is not UTF-8"))?;
-    let on = text(&ok(worktree, None, &["symbolic-ref", "-q", "HEAD"], None)?);
-    if on != format!("refs/heads/{branch}") {
-        return Err(err("worktree", "the worktree is not on its run branch"));
+    let closed = close_worktree_detailed(base_repo, worktree, branch)?;
+    if let Some(msg) = closed.cleanup_error {
+        return Err(err(
+            "worktree_cleanup",
+            format!(
+                "branch landed at {} but cleanup incomplete: {msg}",
+                closed.head
+            ),
+        ));
     }
-    if !status(worktree, None)?.is_empty() {
-        return Err(err("worktree", "the worktree has uncommitted edits"));
-    }
-    let full = format!("refs/heads/{branch}");
-    ok(&base.root, None, &["merge", "--ff-only", "-q", &full], None)?;
-    ok(&base.root, None, &["worktree", "remove", "--", wt], None)?;
-    ok(&base.root, None, &["branch", "-d", "-q", branch], None)?;
-    Ok(Repo::open(&base.root)?.head)
+    Ok(closed.head)
 }
 
 /// Fast-forward a cloned project to its branch in `source`. A clone that is only ahead (runs

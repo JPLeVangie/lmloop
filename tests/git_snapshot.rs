@@ -635,6 +635,37 @@ fn close_worktree_lands_the_branch_and_removes_it_but_keeps_unfinished_work() {
     assert!(wt.path.exists());
 }
 
+#[test]
+fn close_worktree_detailed_recovers_after_interrupted_cleanup() {
+    let s = Scratch::new("close-wt-recover");
+    let root = s.0.join("worktrees");
+    mkdir_private(&root);
+    let wt = lmloop::git::create_worktree(&s.repo(), &root, "r1", "lmloop").unwrap();
+    fs::write(wt.path.join("src/a.txt"), "landed-recover\n").unwrap();
+    git_in(&wt.path, &["commit", "-q", "-am", "work"]);
+    let expected = git_in(&wt.path, &["rev-parse", "HEAD"]);
+
+    // Simulate an interrupted close: fast-forward landed on base, but worktree and branch linger.
+    s.git(&[
+        "merge",
+        "--ff-only",
+        "-q",
+        &format!("refs/heads/{}", wt.branch),
+    ]);
+    assert_eq!(s.git(&["rev-parse", "HEAD"]), expected);
+    assert!(wt.path.exists());
+    assert!(!s.git(&["branch", "--list", &wt.branch]).is_empty());
+
+    // Retrying close_worktree_detailed finishes cleanup cleanly without failing on already-landed branch.
+    let res = lmloop::git::close_worktree_detailed(&s.repo(), &wt.path, &wt.branch).unwrap();
+    assert_eq!(res.head, expected);
+    assert!(res.worktree_removed);
+    assert!(res.branch_deleted);
+    assert_eq!(res.cleanup_error, None);
+    assert!(!wt.path.exists());
+    assert!(s.git(&["branch", "--list", &wt.branch]).is_empty());
+}
+
 /// The export can sit under an unrelated repository (a state root inside some checkout).
 /// That repository's root may lack export paths (missing) or hold different bytes at the
 /// same paths (colliding); neither may substitute for the export's own files, and changed
